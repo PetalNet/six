@@ -1,37 +1,44 @@
-# Zig + Roc plan spike (throwaway)
+# Zig + Roc package-action spike (throwaway)
 
-Question: does it feel reasonable to write a **pure, inferred Roc plan** and let
-**Zig analyze its task graph**? This is a planning spike, not a build system.
+Question: can a pure, inferred Roc plan describe a package action that Zig
+executes from **declared workspace inputs only**, without taking over native
+Cargo workflows? This is a deliberately small Linux x86-64 spike.
 
-Install [Zig 0.16.0](https://ziglang.org/download/) and
-[Roc nightly-2026-09-12-220fd47](https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-09-12-220fd47)
-on `PATH`. From the repository root:
+Install [Zig 0.16.0](https://ziglang.org/download/),
+[Roc nightly-2026-09-12-220fd47](https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-09-12-220fd47),
+Cargo/Rust, and bubblewrap (`bwrap`). Then, from the repository root:
 
 ```sh
-bash prototype/run.sh          # runtime packages
-bash prototype/run.sh docs     # private doc tool and prerequisites
-bash prototype/run.sh test     # test and prerequisites, not doc tool
+bash prototype/run.sh          # build or reuse the runtime binary
+bash prototype/run.sh docs     # build server prerequisite; print docs task graph
+bash prototype/run.sh probe    # expected failure: undeclared private.txt
+cargo install --path prototype/demo --root /tmp/six-demo-install --offline
 ```
 
-The first run fetches the pinned [Zig-hosted Roc platform
+The first run downloads the pinned [Zig-hosted Roc platform
 bundle](https://github.com/lukewilliamboswell/roc-platform-template-zig/releases/tag/1.0.0)
-into ignored `.platform/`; compiled programs and the intermediate JSON plan
-live in ignored `.out/`. Roc defines the records and their dependencies in
-[`plan.roc`](plan.roc). Its `plan` and `encode` functions are pure; the sole
-effectful `main!` prints JSON. [`engine.zig`](engine.zig) parses that versioned
-plan, chooses a named group's roots, topologically orders their transitive
-dependencies, and displays each task's build/host/target roles. The docs
-tool is absent from the runtime and test selections. The output is a possible
-CI dependency order, **not** generated CI configuration.
+to ignored `.platform/`. Compiled programs, work directories, JSON plan, and
+cached artifacts live in ignored `.out/`. [`plan.roc`](plan.roc) defines a pure
+task graph with explicit source paths and build/host/target roles. Its only
+effectful function prints the plan. [`engine.zig`](engine.zig) selects the
+group and its prerequisite closure, then runs package actions via offline Cargo
+inside bubblewrap with network disabled. Only listed project files appear at
+`/work`; the output is copied into `.out/store/<input-key>/six-demo`. The key
+includes the selected inputs' paths and contents, action parameters, and
+Cargo/Rust version strings. Docs and test tasks are graph-only placeholders:
+they are **not** executed. This graph is not generated CI configuration.
 
-This does **not** build packages, resolve versions, create lockfiles, sandbox
-actions, execute tasks, cross-compile a program, or activate an OS. The
-"package closure" is only the selected task labels, not locked dependencies.
-The hand-written JSON encoder works only for this example's fixed labels;
-a real protocol needs a proper encoder and diagnostic/source location model.
-This uses a process/JSON boundary rather than embedding Roc in the Zig
-executable; that is the main integration question left open by this spike.
+[`demo`](demo/) remains a normal Cargo package. Its `probe` feature makes
+`build.rs` read `private.txt`. Native Cargo succeeds because the file exists;
+the isolated package action fails because it is not a declared input. Editing
+`demo/unrelated.txt` leaves the action key unchanged; editing the declared
+`demo/src/message.txt` gives a new key and a new binary.
 
-Verdict: the Roc-to-Zig boundary works and group selection is easy to inspect.
-It does not yet test whether Roc feels good for reusable package rules or
-whether a Zig host can execute the resulting actions hermetically.
+**Not fully hermetic yet:** the sandbox read-only binds the host's `/usr`,
+`/lib`, and `/lib64` as its toolchain/runtime, and the key includes only tool
+*version strings*, not those trees' contents. This demonstrates source-input
+isolation, not portable, reproducible package builds. There is no dependency
+resolution, scoped lockfile, cross-compilation, real docs/test execution,
+remote execution, OS activation, or CI emitter. The JSON encoder supports only
+fixed example labels; the Roc-to-Zig boundary is a subprocess, not an embedded
+compiler. Pinning the toolchain closure is the next hermeticity problem.

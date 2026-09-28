@@ -1,5 +1,6 @@
-// Throwaway Zig consumer of the pure Roc plan. Analysis only: no builds or sandbox.
+// Throwaway Zig consumer of the pure Roc plan. One Cargo package action runs in bwrap.
 const std = @import("std");
+const builtin = @import("builtin");
 
 const Task = struct {
     name: []const u8,
@@ -9,6 +10,9 @@ const Task = struct {
     host: []const u8,
     target: []const u8,
     deps: []const []const u8,
+    inputs: []const []const u8,
+    feature: []const u8,
+    artifact: []const u8,
 };
 
 const Plan = struct {
@@ -42,15 +46,87 @@ const Graph = struct {
     }
 };
 
+fn buildPackage(io: std.Io, allocator: std.mem.Allocator, task: Task) !void {
+    if (builtin.target.os.tag != .linux or builtin.target.cpu.arch != .x86_64 or
+        !std.mem.eql(u8, task.build, "linux-x86_64") or
+        !std.mem.eql(u8, task.host, "linux-x86_64") or
+        !std.mem.eql(u8, task.target, "linux-x86_64")) return error.UnsupportedPlatform;
+
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_][]const u8{ task.name, task.build, task.host, task.target, task.feature, task.artifact }) |value| {
+        hash.update(value);
+        hash.update(&.{0});
+    }
+    for ([_][]const u8{ "/usr/bin/rustc", "/usr/bin/cargo" }) |tool| {
+        const result = try std.process.run(allocator, io, .{ .argv = &.{ tool, "--version" } });
+        if (result.term != .exited or result.term.exited != 0) return error.ToolchainUnavailable;
+        hash.update(result.stdout);
+    }
+    for (task.inputs) |input| {
+        if (!std.mem.startsWith(u8, input, "demo/") or std.mem.indexOf(u8, input, "..") != null)
+            return error.InvalidInputPath;
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, input, allocator, .limited(1024 * 1024));
+        hash.update(input);
+        hash.update(&.{0});
+        const length: u64 = @intCast(bytes.len);
+        hash.update(std.mem.asBytes(&length));
+        hash.update(bytes);
+    }
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    const key = std.fmt.bytesToHex(digest, .lower);
+    const store = try std.fmt.allocPrint(allocator, ".out/store/{s}/{s}", .{ key, task.artifact });
+    if (std.Io.Dir.cwd().access(io, store, .{})) |_| {
+        std.debug.print("cache hit {s}: {s}\n", .{ task.name, store });
+        return;
+    } else |_| {}
+
+    const target_dir = try std.fmt.allocPrint(allocator, ".out/work/{s}/target", .{key});
+    try std.Io.Dir.cwd().createDirPath(io, target_dir);
+    const root = try std.process.currentPathAlloc(io, allocator);
+    const output = try std.fs.path.join(allocator, &.{ root, target_dir });
+    var command: std.ArrayList([]const u8) = .empty;
+    try command.appendSlice(allocator, &.{
+        "bwrap",     "--die-with-parent", "--unshare-all",
+        "--ro-bind", "/usr",              "/usr",
+        "--ro-bind", "/lib",              "/lib",
+        "--ro-bind", "/lib64",            "/lib64",
+        "--proc",    "/proc",             "--dev",
+        "/dev",      "--tmpfs",           "/tmp",
+        "--dir",     "/work",             "--dir",
+        "/work/src",
+    });
+    for (task.inputs) |input| {
+        const source = try std.fs.path.join(allocator, &.{ root, input });
+        const destination = try std.fmt.allocPrint(allocator, "/work/{s}", .{input["demo/".len..]});
+        try command.appendSlice(allocator, &.{ "--ro-bind", source, destination });
+    }
+    try command.appendSlice(allocator, &.{
+        "--bind",    output,             "/out",          "--chdir",  "/work",          "--clearenv",
+        "--setenv",  "HOME",             "/tmp",          "--setenv", "CARGO_HOME",     "/tmp/cargo",
+        "--setenv",  "CARGO_TARGET_DIR", "/out",          "--setenv", "RUSTFLAGS",      "-C linker=gcc",
+        "--setenv",  "PATH",             "/usr/bin:/bin", "--",       "/usr/bin/cargo", "build",
+        "--offline", "--locked",         "--release",
+    });
+    if (task.feature.len > 0) try command.appendSlice(allocator, &.{ "--features", task.feature });
+    std.debug.print("building {s} (network off, declared workspace files only)\n", .{task.name});
+    var child = try std.process.spawn(io, .{ .argv = command.items });
+    const term = try child.wait(io);
+    if (term != .exited or term.exited != 0) return error.BuildFailed;
+    const built = try std.fmt.allocPrint(allocator, "{s}/release/{s}", .{ target_dir, task.artifact });
+    try std.Io.Dir.cwd().copyFile(built, std.Io.Dir.cwd(), store, io, .{ .make_path = true });
+    std.debug.print("artifact {s}: {s}\n", .{ task.name, store });
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
     if (args.len < 2 or args.len > 3) {
-        std.debug.print("usage: engine PLAN.json [runtime|docs|test]\n", .{});
+        std.debug.print("usage: engine PLAN.json [runtime|docs|test|probe]\n", .{});
         return error.InvalidArguments;
     }
     const group = if (args.len == 3) args[2] else "runtime";
-    if (!std.mem.eql(u8, group, "runtime") and !std.mem.eql(u8, group, "docs") and !std.mem.eql(u8, group, "test"))
+    if (!std.mem.eql(u8, group, "runtime") and !std.mem.eql(u8, group, "docs") and !std.mem.eql(u8, group, "test") and !std.mem.eql(u8, group, "probe"))
         return error.UnknownGroup;
 
     const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], allocator, .limited(1024 * 1024));
@@ -89,11 +165,9 @@ pub fn main(init: std.process.Init) !void {
         }
         try w.writeAll("\n");
     }
-    try w.writeAll("Selected package closure (not a resolved lock):");
+    try w.flush();
     for (graph.order.items) |i| {
         const task = plan.tasks[i];
-        if (std.mem.eql(u8, task.kind, "package")) try w.print(" {s}", .{task.name});
+        if (std.mem.eql(u8, task.kind, "package")) try buildPackage(init.io, allocator, task);
     }
-    try w.writeAll("\n");
-    try w.flush();
 }
