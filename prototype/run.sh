@@ -10,6 +10,17 @@ if [[ ! -f .platform/main.roc ]]; then
 fi
 
 mkdir -p .out
+image=$(cat toolchain.lock)
+digest=${image##*@sha256:}
+base=".out/toolchains/$digest"
+if [[ ! -f "$base/.complete" ]]; then
+  mkdir -p "$base"
+  skopeo copy --override-os linux --override-arch amd64 \
+    "docker://$image" "oci:$base/oci:rust"
+  if [[ -d "$base/bundle" ]]; then rm -rf "$base/bundle"; fi
+  umoci unpack --rootless --image "$base/oci:rust" "$base/bundle"
+  touch "$base/.complete"
+fi
 roc build plan.roc --output=.out/plan
 zig build-exe engine.zig -O ReleaseSafe -femit-bin=.out/engine
 .out/plan > .out/plan.json
