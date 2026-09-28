@@ -10,16 +10,32 @@ if [[ ! -f .platform/main.roc ]]; then
 fi
 
 mkdir -p .out
-image=$(cat toolchain.lock)
-digest=${image##*@sha256:}
+digest=$(sha256sum toolchain.lock | cut -d ' ' -f 1)
 base=".out/toolchains/$digest"
 if [[ ! -f "$base/.complete" ]]; then
-  mkdir -p "$base"
-  skopeo copy --override-os linux --override-arch amd64 \
-    "docker://$image" "oci:$base/oci:rust"
-  if [[ -d "$base/bundle" ]]; then rm -rf "$base/bundle"; fi
-  umoci unpack --rootless --image "$base/oci:rust" "$base/bundle"
-  touch "$base/.complete"
+  staging=$(mktemp -d ".out/toolchains-$digest.XXXXXX")
+  trap 'rm -rf "$staging"' EXIT
+  mkdir -p "$staging/root"/{proc,dev,tmp}
+  while read -r checksum url; do
+    archive="$staging/${url##*/}"
+    curl -fL "$url" -o "$archive"
+    echo "$checksum  $archive" | sha256sum -c
+    case "$archive" in
+      *.apk) tar --warning=no-unknown-keyword -xf "$archive" -C "$staging/root" --exclude='.SIGN*' --exclude='.PKGINFO' ;;
+      *.tar.xz)
+        tar -xJf "$archive" -C "$staging"
+        component="${archive##*/}"
+        component="${component%.tar.xz}"
+        (cd "$staging/$component" && ./install.sh --destdir="$(realpath ../root)" --prefix=/usr/local --disable-ldconfig >/dev/null)
+        rm -rf "$staging/$component"
+        ;;
+      *) echo "unsupported toolchain archive: $archive" >&2; exit 1 ;;
+    esac
+    rm "$archive"
+  done < toolchain.lock
+  touch "$staging/.complete"
+  mv -T "$staging" "$base"
+  trap - EXIT
 fi
 roc build plan.roc --output=.out/plan
 zig build-exe engine.zig -O ReleaseSafe -femit-bin=.out/engine

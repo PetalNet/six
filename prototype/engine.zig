@@ -116,13 +116,11 @@ fn buildPackage(io: std.Io, allocator: std.mem.Allocator, task: Task) !void {
         !std.mem.eql(u8, task.host, "linux-x86_64") or
         !std.mem.eql(u8, task.target, "linux-x86_64")) return error.UnsupportedPlatform;
 
-    const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, "toolchain.lock", allocator, .limited(256));
-    const marker = "@sha256:";
-    const marker_pos = std.mem.lastIndexOf(u8, toolchain, marker) orelse return error.InvalidToolchainLock;
-    const image_digest = std.mem.trim(u8, toolchain[marker_pos + marker.len ..], "\r\n");
-    if (image_digest.len != 64) return error.InvalidToolchainLock;
-    const base = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}", .{image_digest});
-    const rootfs = try std.fmt.allocPrint(allocator, "{s}/bundle/rootfs", .{base});
+    const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, "toolchain.lock", allocator, .limited(2048));
+    var toolchain_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(toolchain, &toolchain_digest, .{});
+    const base = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}", .{std.fmt.bytesToHex(toolchain_digest, .lower)});
+    const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
     try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_][]const u8{ task.name, task.build, task.host, task.target, task.feature, task.artifact }) |value| {
@@ -153,11 +151,11 @@ fn buildPackage(io: std.Io, allocator: std.mem.Allocator, task: Task) !void {
     try std.Io.Dir.cwd().createDirPath(io, target_dir);
     const root = try std.process.currentPathAlloc(io, allocator);
     const output = try std.fs.path.join(allocator, &.{ root, target_dir });
-    const image = try std.fs.path.join(allocator, &.{ root, rootfs });
+    const toolchain_root = try std.fs.path.join(allocator, &.{ root, rootfs });
     var command: std.ArrayList([]const u8) = .empty;
     try command.appendSlice(allocator, &.{
         "bwrap",         "--die-with-parent", "--unshare-all",
-        "--ro-bind",     image,               "/",
+        "--ro-bind",     toolchain_root,      "/",
         "--proc",        "/proc",             "--dev",
         "/dev",          "--tmpfs",           "/tmp",
         "--dir",         "/tmp/work",         "--dir",
@@ -169,14 +167,15 @@ fn buildPackage(io: std.Io, allocator: std.mem.Allocator, task: Task) !void {
         try command.appendSlice(allocator, &.{ "--ro-bind", source, destination });
     }
     try command.appendSlice(allocator, &.{
-        "--bind",    output,       "/tmp/out",                           "--chdir",  "/tmp/work",                  "--clearenv",
-        "--setenv",  "HOME",       "/tmp",                               "--setenv", "RUSTUP_HOME",                "/usr/local/rustup",
-        "--setenv",  "CARGO_HOME", "/tmp/cargo",                         "--setenv", "CARGO_TARGET_DIR",           "/tmp/out",
-        "--setenv",  "PATH",       "/usr/local/cargo/bin:/usr/bin:/bin", "--",       "/usr/local/cargo/bin/cargo", "build",
+        "--bind",    output,       "/tmp/out",                          "--chdir",  "/tmp/work",       "--clearenv",
+        "--setenv",  "HOME",       "/tmp",                              "--setenv", "CARGO_HOME",      "/tmp/cargo",
+        "--setenv",  "CARGO_TARGET_DIR", "/tmp/out",                    "--setenv", "PATH",            "/usr/local/bin",
+        "--setenv",  "RUSTFLAGS",  "-C linker=/usr/local/lib/rustlib/x86_64-unknown-linux-musl/bin/rust-lld",
+        "--",       "/usr/local/bin/cargo", "build",
         "--offline", "--locked",   "--release",
     });
     if (task.feature.len > 0) try command.appendSlice(allocator, &.{ "--features", task.feature });
-    std.debug.print("building {s} (pinned image, network off, declared workspace files only)\n", .{task.name});
+    std.debug.print("building {s} (pinned toolchain, network off, declared workspace files only)\n", .{task.name});
     var child = try std.process.spawn(io, .{ .argv = command.items });
     const term = try child.wait(io);
     if (term != .exited or term.exited != 0) return error.BuildFailed;

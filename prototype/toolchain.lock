@@ -1,1 +1,5 @@
-docker.io/library/rust@sha256:4d6b7664f5292cdfbeaa7eb9f1f4eae01aa289a49e4f043cdf6f4f63d0cf8ca8
+b6566a9b1dafe03cf4a01b58b2db0e14a0044ae5773736827882bd549108277e https://static.rust-lang.org/dist/rustc-1.63.0-x86_64-unknown-linux-musl.tar.xz
+6f6ce044832a2433c250f4f27a61f69081e2b0f7e4e1f141492c2ce99ee8511e https://static.rust-lang.org/dist/cargo-1.63.0-x86_64-unknown-linux-musl.tar.xz
+6fcfa4f9a51d35bf2c5c92ac15c688baa8c98d9fded05ab6abfdae85cb5aed8c https://static.rust-lang.org/dist/rust-std-1.63.0-x86_64-unknown-linux-musl.tar.xz
+70705bdeb1a8d54ee1ec7ce3b06f176206f4f3b105d86cf5576d74b8277adfa0 https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/musl-1.2.5-r3.apk
+f348d99e10b5267566afe6f80861661b08cb5aa43a6d4d1c8f1792b5001d0995 https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/libgcc-13.2.1_git20240309-r1.apk
