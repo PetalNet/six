@@ -31,3 +31,7 @@ The hand-written JSON encoder works only for this example's fixed labels;
 a real protocol needs a proper encoder and diagnostic/source location model.
 This uses a process/JSON boundary rather than embedding Roc in the Zig
 executable; that is the main integration question left open by this spike.
+
+Verdict: the Roc-to-Zig boundary works and group selection is easy to inspect.
+It does not yet test whether Roc feels good for reusable package rules or
+whether a Zig host can execute the resulting actions hermetically.
