@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Throwaway spike: compile Roc plan, hand its JSON to the Zig graph runner.
+# Build the platform host, then link it with the pure Roc app.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [[ ! -f .platform/main.roc ]]; then
+if [[ ! -f .platform/targets/x64musl/libc.a ]]; then
   mkdir -p .platform
   curl -fL 'https://github.com/lukewilliamboswell/roc-platform-template-zig/releases/download/1.0.0/AnZoxzoGPtSGQ15EQh6pBeeaHJ7aizP9MQhK81dES3Uq.tar.zst' -o .platform/platform.tar.zst
+  echo 'dd5e3425fdcd60212925a3afe537cc98100f790a45d2699559992c0e56ab129a  .platform/platform.tar.zst' | sha256sum -c
   tar --zstd -xf .platform/platform.tar.zst -C .platform
 fi
 
@@ -37,7 +38,14 @@ if [[ ! -f "$base/.complete" ]]; then
   mv -T "$staging" "$base"
   trap - EXIT
 fi
-roc build plan.roc --output=.out/plan
-zig build-exe engine.zig -O ReleaseSafe -femit-bin=.out/engine
-.out/plan > .out/plan.json
-.out/engine .out/plan.json "$@"
+if [[ ! -f .out/ZigGlue.roc ]]; then
+  curl -fL https://raw.githubusercontent.com/roc-lang/roc/220fd47/src/glue/src/ZigGlue.roc -o .out/ZigGlue.roc
+fi
+echo 'dff9d8a4ea1d11f995b3683aba9e1d6b56b81d6ed123bb225456aaf637c0dba8  .out/ZigGlue.roc' | sha256sum -c
+roc glue .out/ZigGlue.roc .out platform/main.roc
+mkdir -p platform/targets/x64musl
+cp .platform/targets/x64musl/{crt1.o,libc.a} platform/targets/x64musl/
+zig build-lib host.zig -target x86_64-linux-musl -O ReleaseSafe -fPIC -fcompiler-rt \
+  -femit-bin=platform/targets/x64musl/libhost.a
+roc build plan.roc --output=.out/six
+.out/six "$@"

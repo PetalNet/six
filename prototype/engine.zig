@@ -2,22 +2,22 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const Input = struct {
+pub const Input = struct {
     path: []const u8,
     source: ?[]const u8 = null,
     producer: ?[]const u8 = null,
     output: ?[]const u8 = null,
 };
-const Output = struct { name: []const u8, path: []const u8 };
-const Env = struct { name: []const u8, value: []const u8 };
-const Action = struct {
+pub const Output = struct { name: []const u8, path: []const u8 };
+pub const Env = struct { name: []const u8, value: []const u8 };
+pub const Action = struct {
     toolchain: []const u8,
     argv: []const []const u8,
     env: []const Env,
     inputs: []const Input,
     outputs: []const Output,
 };
-const Task = struct {
+pub const Task = struct {
     name: []const u8,
     group: []const u8,
     build: []const u8,
@@ -25,11 +25,6 @@ const Task = struct {
     target: []const u8,
     deps: []const []const u8,
     action: ?Action,
-};
-
-const Plan = struct {
-    version: u32,
-    tasks: []const Task,
 };
 
 const Graph = struct {
@@ -252,35 +247,24 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, graph: *const Graph, resu
     return store;
 }
 
-pub fn main(init: std.process.Init) !void {
-    const allocator = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(allocator);
-    if (args.len < 2 or args.len > 3) {
-        std.debug.print("usage: engine PLAN.json [runtime|docs|test|probe]\n", .{});
-        return error.InvalidArguments;
-    }
-    const group = if (args.len == 3) args[2] else "runtime";
-
-    const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], allocator, .limited(1024 * 1024));
-    const parsed = try std.json.parseFromSlice(Plan, allocator, data, .{});
-    const plan = parsed.value;
-    if (plan.version != 2) return error.UnsupportedPlanVersion;
-
-    var graph = try graphFromPlan(init.io, allocator, plan.tasks, data);
+pub fn execute(io: std.Io, allocator: std.mem.Allocator, tasks: []const Task, group: []const u8) !void {
+    // Deterministic internal fingerprint, not a transport or an app-side encoder.
+    const data = try std.json.Stringify.valueAlloc(allocator, tasks, .{});
+    var graph = try graphFromPlan(io, allocator, tasks, data);
 
     // Only roots in the selected group enter this plan. Their transitive
     // prerequisites enter regardless of group (e.g. docs needs the server).
-    for (plan.tasks, 0..) |task, i| {
+    for (tasks, 0..) |task, i| {
         if (std.mem.eql(u8, task.group, group)) try graph.visit(i);
     }
     if (graph.order.items.len == 0) return error.UnknownGroup;
 
     var buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    var output = std.Io.File.stdout().writerStreaming(io, &buffer);
     const w = &output.interface;
-    try w.print("Selected group: {s}\nDependency order (CI candidate):\n", .{group});
+    try w.print("Selected group: {s}\nBuild order:\n", .{group});
     for (graph.order.items) |i| {
-        const task = plan.tasks[i];
+        const task = tasks[i];
         try w.print("  {s} [{s}:{s}] build={s} host={s} target={s}", .{
             task.name, task.group, if (task.action != null) "action" else "aggregate", task.build, task.host, task.target,
         });
@@ -294,10 +278,10 @@ pub fn main(init: std.process.Init) !void {
         try w.writeAll("\n");
     }
     try w.flush();
-    const results = try allocator.alloc(?[]const u8, plan.tasks.len);
+    const results = try allocator.alloc(?[]const u8, tasks.len);
     @memset(results, null);
     for (graph.order.items) |i| {
-        const task = plan.tasks[i];
-        if (task.action) |action| results[i] = try runAction(init.io, allocator, &graph, results, task, action);
+        const task = tasks[i];
+        if (task.action) |action| results[i] = try runAction(io, allocator, &graph, results, task, action);
     }
 }

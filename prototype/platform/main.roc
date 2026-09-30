@@ -1,0 +1,19 @@
+platform "six prototype"
+	requires {
+		plan : List(Build.Task)
+	}
+	exposes [Build, Cargo]
+	packages {}
+	provides { "roc_main": main_for_host! }
+	hosted { "roc_execute": Host.execute! }
+	targets: {
+		inputs_dir: "targets/",
+		x64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
+	}
+
+import Build
+import Cargo
+import Host
+
+main_for_host! : {} => I32
+main_for_host! = |{}| Host.execute!(plan)

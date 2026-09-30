@@ -10,9 +10,8 @@ bubblewrap (`bwrap`), and standard `curl`, `tar`, and `sha256sum` utilities.
 Native Cargo/Rust is optional for the direct Cargo example.
 
 In an Amp orb, executable [`.agents/setup`](../.agents/setup) installs these
-prerequisites, including native Cargo, and warms the prototype's pinned
-toolchain and build caches. It is safe to rerun and requires no secrets or
-background services.
+prerequisites, including native Cargo, and warms the platform and build caches.
+It is safe to rerun and requires no secrets or background services.
 
 From the repository root:
 
@@ -22,23 +21,37 @@ bash prototype/run.sh internal # run just the generator
 bash prototype/run.sh docs     # build server prerequisite; print docs task graph
 bash prototype/run.sh probe    # expected failure: undeclared private.txt
 cargo install --path prototype/demo --root /tmp/six-demo-install --offline
+# After building, run the linked app directly without rebuilding the platform:
+(cd prototype && .out/six runtime)
 ```
 
-The first run downloads the pinned [Zig-hosted Roc platform
+The first run downloads a checksum-pinned [Roc platform template
 bundle](https://github.com/lukewilliamboswell/roc-platform-template-zig/releases/tag/1.0.0)
-and five native archives identified by [`toolchain.lock`](toolchain.lock):
+for its Linux-musl CRT and libc archives, the matching compiler's checksum-pinned
+Zig glue generator, and five native archives identified by
+[`toolchain.lock`](toolchain.lock):
 official Rust compiler, Cargo, and standard-library installers, plus Alpine
 musl and libgcc runtime packages. Each archive is checked against its pinned
 SHA-256 before extraction. The assembled toolchain lives under ignored
 `.out/toolchains/<lockfile-sha256>/root/`; neither Docker/OCI nor a copy of the
 machine's `/usr` is involved. The toolchain is about 580 MB unpacked.
 
-[`plan.roc`](plan.roc) defines pure, inferred action values: `Run` or
-`Aggregate`, with `Source` or `Artifact` inputs. Each action declares its
-toolchain lock, argument vector, environment, input mount paths, and named
-outputs; each task declares its prerequisites and build/host/target roles.
-Cargo's conventions live in a Roc adapter, **not** the Zig executor. The only
-effectful Roc function prints the versioned JSON wire plan.
+[`plan.roc`](plan.roc) is a pure application configuration. It imports the
+platform's [`Build`](platform/Build.roc) and [`Cargo`](platform/Cargo.roc)
+modules and exports a `plan` value—no `main!`, command-line plumbing, JSON
+encoder, or stdout handoff. `Cargo.run` and `Cargo.binary` supply Cargo's
+command, environment, manifest inputs, and output conventions. `Build.artifact`
+refers to a producer's named output; `Build.task` derives prerequisite edges
+from those references, so the app does not repeat dependency lists.
+
+The custom [`platform/main.roc`](platform/main.roc) requires
+`List(Build.Task)` and hands it to the Zig host through a structured hosted
+function. [`host.zig`](host.zig) uses generated ABI layouts, copies values into
+Zig-owned storage, and recursively releases the transferred Roc values. Its
+Roc allocator checks for leaks on successful and failed builds.
+[`run.sh`](run.sh) regenerates glue, builds the host archive, and links it with
+the Roc app into **one executable**, `.out/six`. Output is human-facing build
+logging, not a data transport; the executor is called in-process.
 
 The runtime selection executes two independently cached actions:
 
@@ -57,9 +70,9 @@ demo/src/message.txt + generator sources
 
 [`engine.zig`](engine.zig) stores dependency edges as dense integer IDs with
 row offsets, and writes a versioned, pointer-free `.out/graph.bin` snapshot.
-It reuses that snapshot only for the same Roc plan bytes; this is an analysis
-cache, not an action result. The selected group and its prerequisites determine
-which actions run. For each action, bubblewrap mounts the pinned toolchain tree
+It reuses that snapshot only for the same declared plan values; this is an
+analysis cache, not an action result. The selected group and its prerequisites
+determine which actions run. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
 runs the declared command. Every miss gets fresh output scratch space. Only
@@ -97,7 +110,8 @@ trusted; checked archive digests do not mean the assembled tree is re-audited
 on every run. Host tools run the trusted installer scripts during provisioning;
 only the build action is filesystem- and network-isolated. There is no dependency
 resolution, scoped package lockfile, cross-compilation, real docs/test execution,
-remote execution, OS activation, or CI emitter. The JSON encoder supports only
-fixed example labels; the Roc-to-Zig boundary is a subprocess, not an embedded
-compiler. Memory-mapping the graph is intentionally deferred: its format is
-explicitly serializable without relying on process addresses.
+remote execution, OS activation, or CI emitter. The platform host is synchronous
+and Linux x86-64 only, not yet a long-running build server. Roc compiles the app
+into the linked executable; we do not embed its compiler. Memory-mapping the
+graph is intentionally deferred: its format is explicitly serializable without
+relying on process addresses.
