@@ -9,7 +9,7 @@ if [[ ! -f .platform/main.roc ]]; then
   tar --zstd -xf .platform/platform.tar.zst -C .platform
 fi
 
-mkdir -p .out
+mkdir -p .out/toolchains
 digest=$(sha256sum toolchain.lock | cut -d ' ' -f 1)
 base=".out/toolchains/$digest"
 if [[ ! -f "$base/.complete" ]]; then

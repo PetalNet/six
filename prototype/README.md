@@ -7,8 +7,14 @@ workflows? This is a deliberately small Linux x86-64 spike.
 Install [Zig 0.16.0](https://ziglang.org/download/),
 [Roc nightly-2026-09-12-220fd47](https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-09-12-220fd47),
 bubblewrap (`bwrap`), and standard `curl`, `tar`, and `sha256sum` utilities.
-Native Cargo/Rust is optional for the direct Cargo example. From the
-repository root:
+Native Cargo/Rust is optional for the direct Cargo example.
+
+In an Amp orb, executable [`.agents/setup`](../.agents/setup) installs these
+prerequisites, including native Cargo, and warms the prototype's pinned
+toolchain and build caches. It is safe to rerun and requires no secrets or
+background services.
+
+From the repository root:
 
 ```sh
 bash prototype/run.sh          # build or reuse the runtime binary
