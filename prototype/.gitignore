@@ -1,3 +1,4 @@
 .platform/
 .out/
 demo/target/
+generator/target/

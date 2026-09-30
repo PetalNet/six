@@ -1,18 +1,30 @@
-// Throwaway Zig consumer of the pure Roc plan. One Cargo package action runs in bwrap.
+// Throwaway generic action executor for the pure Roc plan.
 const std = @import("std");
 const builtin = @import("builtin");
 
+const Input = struct {
+    path: []const u8,
+    source: ?[]const u8 = null,
+    producer: ?[]const u8 = null,
+    output: ?[]const u8 = null,
+};
+const Output = struct { name: []const u8, path: []const u8 };
+const Env = struct { name: []const u8, value: []const u8 };
+const Action = struct {
+    toolchain: []const u8,
+    argv: []const []const u8,
+    env: []const Env,
+    inputs: []const Input,
+    outputs: []const Output,
+};
 const Task = struct {
     name: []const u8,
     group: []const u8,
-    kind: []const u8,
     build: []const u8,
     host: []const u8,
     target: []const u8,
     deps: []const []const u8,
-    inputs: []const []const u8,
-    feature: []const u8,
-    artifact: []const u8,
+    action: ?Action,
 };
 
 const Plan = struct {
@@ -110,78 +122,134 @@ fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, tasks: []const Task, 
     return .{ .tasks = tasks, .offsets = offsets, .edges = edges, .states = states, .allocator = allocator };
 }
 
-fn buildPackage(io: std.Io, allocator: std.mem.Allocator, task: Task) !void {
+fn checkPath(path: []const u8) !void {
+    if (std.fs.path.isAbsolute(path)) return error.InvalidPath;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPath;
+    }
+}
+
+fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, @intCast(bytes.len), .little);
+    hash.update(&length);
+    hash.update(bytes);
+}
+
+fn runAction(io: std.Io, allocator: std.mem.Allocator, graph: *const Graph, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
     if (builtin.target.os.tag != .linux or builtin.target.cpu.arch != .x86_64 or
         !std.mem.eql(u8, task.build, "linux-x86_64") or
         !std.mem.eql(u8, task.host, "linux-x86_64") or
         !std.mem.eql(u8, task.target, "linux-x86_64")) return error.UnsupportedPlatform;
 
-    const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, "toolchain.lock", allocator, .limited(2048));
+    if (action.argv.len == 0 or action.outputs.len == 0) return error.InvalidAction;
+    try checkPath(action.toolchain);
+    const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, action.toolchain, allocator, .limited(2048));
     var toolchain_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(toolchain, &toolchain_digest, .{});
     const base = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}", .{std.fmt.bytesToHex(toolchain_digest, .lower)});
     const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
     try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    for ([_][]const u8{ task.name, task.build, task.host, task.target, task.feature, task.artifact }) |value| {
-        hash.update(value);
-        hash.update(&.{0});
+    hashBytes(&hash, "six-action-v2"); // execution policy version, not ambient host state
+    hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, task, .{}));
+    hashBytes(&hash, toolchain);
+    const sources = try allocator.alloc([]const u8, action.inputs.len);
+    for (action.inputs, 0..) |input, i| {
+        try checkPath(input.path);
+        for (action.inputs[0..i]) |previous| {
+            if (std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
+        }
+        if (input.source) |source| {
+            if (input.producer != null or input.output != null) return error.InvalidInput;
+            try checkPath(source);
+            sources[i] = source;
+        } else {
+            const producer = graph.find(input.producer orelse return error.InvalidInput) orelse return error.UnknownDependency;
+            var declared = false;
+            for (task.deps) |dep| declared = declared or std.mem.eql(u8, dep, graph.tasks[producer].name);
+            if (!declared) return error.UndeclaredDependency;
+            const output_name = input.output orelse return error.InvalidInput;
+            const producer_action = graph.tasks[producer].action orelse return error.NoDependencyOutput;
+            var found = false;
+            for (producer_action.outputs) |output| found = found or std.mem.eql(u8, output.name, output_name);
+            if (!found) return error.UnknownOutput;
+            sources[i] = try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, output_name });
+        }
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, sources[i], allocator, .limited(1024 * 1024));
+        hashBytes(&hash, bytes);
     }
-    hash.update(toolchain);
-    for (task.inputs) |input| {
-        if (!std.mem.startsWith(u8, input, "demo/") or std.mem.indexOf(u8, input, "..") != null)
-            return error.InvalidInputPath;
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, input, allocator, .limited(1024 * 1024));
-        hash.update(input);
-        hash.update(&.{0});
-        const length: u64 = @intCast(bytes.len);
-        hash.update(std.mem.asBytes(&length));
-        hash.update(bytes);
+    for (action.outputs, 0..) |output, i| {
+        try checkPath(output.name);
+        try checkPath(output.path);
+        if (std.mem.eql(u8, output.name, ".complete") or std.mem.startsWith(u8, output.name, ".complete/"))
+            return error.InvalidOutputName;
+        for (action.outputs[0..i]) |previous| {
+            if (std.mem.eql(u8, previous.name, output.name)) return error.DuplicateOutputName;
+        }
     }
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     const key = std.fmt.bytesToHex(digest, .lower);
-    const store = try std.fmt.allocPrint(allocator, ".out/store/{s}/{s}", .{ key, task.artifact });
-    if (std.Io.Dir.cwd().access(io, store, .{})) |_| {
+    const store = try std.fmt.allocPrint(allocator, ".out/store/{s}", .{key});
+    const complete = try std.fmt.allocPrint(allocator, "{s}/.complete", .{store});
+    if (std.Io.Dir.cwd().access(io, complete, .{})) |_| {
+        for (action.outputs) |output| {
+            try std.Io.Dir.cwd().access(io, try std.fs.path.join(allocator, &.{ store, output.name }), .{});
+        }
         std.debug.print("cache hit {s}: {s}\n", .{ task.name, store });
-        return;
+        return store;
     } else |_| {}
 
-    const target_dir = try std.fmt.allocPrint(allocator, ".out/work/{s}/target", .{key});
-    try std.Io.Dir.cwd().createDirPath(io, target_dir);
+    const work = try std.fmt.allocPrint(allocator, ".out/work/{s}", .{key});
+    // A miss gets fresh scratch space, including after an interrupted failure.
+    try std.Io.Dir.cwd().deleteTree(io, work);
+    try std.Io.Dir.cwd().createDirPath(io, work);
     const root = try std.process.currentPathAlloc(io, allocator);
-    const output = try std.fs.path.join(allocator, &.{ root, target_dir });
+    const output_dir = try std.fs.path.join(allocator, &.{ root, work });
     const toolchain_root = try std.fs.path.join(allocator, &.{ root, rootfs });
     var command: std.ArrayList([]const u8) = .empty;
     try command.appendSlice(allocator, &.{
-        "bwrap",         "--die-with-parent", "--unshare-all",
-        "--ro-bind",     toolchain_root,      "/",
-        "--proc",        "/proc",             "--dev",
-        "/dev",          "--tmpfs",           "/tmp",
-        "--dir",         "/tmp/work",         "--dir",
-        "/tmp/work/src",
+        "bwrap",     "--die-with-parent", "--unshare-all",
+        "--ro-bind", toolchain_root,      "/",
+        "--proc",    "/proc",             "--dev",
+        "/dev",      "--tmpfs",           "/tmp",
+        "--dir",     "/tmp/work",
     });
-    for (task.inputs) |input| {
-        const source = try std.fs.path.join(allocator, &.{ root, input });
-        const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input["demo/".len..]});
+    for (action.inputs, sources) |input, resolved| {
+        const source = try std.fs.path.join(allocator, &.{ root, resolved });
+        const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
         try command.appendSlice(allocator, &.{ "--ro-bind", source, destination });
     }
     try command.appendSlice(allocator, &.{
-        "--bind",    output,       "/tmp/out",                          "--chdir",  "/tmp/work",       "--clearenv",
-        "--setenv",  "HOME",       "/tmp",                              "--setenv", "CARGO_HOME",      "/tmp/cargo",
-        "--setenv",  "CARGO_TARGET_DIR", "/tmp/out",                    "--setenv", "PATH",            "/usr/local/bin",
-        "--setenv",  "RUSTFLAGS",  "-C linker=/usr/local/lib/rustlib/x86_64-unknown-linux-musl/bin/rust-lld",
-        "--",       "/usr/local/bin/cargo", "build",
-        "--offline", "--locked",   "--release",
+        "--bind", output_dir, "/tmp/out", "--chdir", "/tmp/work", "--clearenv",
     });
-    if (task.feature.len > 0) try command.appendSlice(allocator, &.{ "--features", task.feature });
+    for (action.env) |entry| try command.appendSlice(allocator, &.{ "--setenv", entry.name, entry.value });
+    try command.append(allocator, "--");
+    try command.appendSlice(allocator, action.argv);
     std.debug.print("building {s} (pinned toolchain, network off, declared workspace files only)\n", .{task.name});
     var child = try std.process.spawn(io, .{ .argv = command.items });
     const term = try child.wait(io);
     if (term != .exited or term.exited != 0) return error.BuildFailed;
-    const built = try std.fmt.allocPrint(allocator, "{s}/release/{s}", .{ target_dir, task.artifact });
-    try std.Io.Dir.cwd().copyFile(built, std.Io.Dir.cwd(), store, io, .{ .make_path = true });
-    std.debug.print("artifact {s}: {s}\n", .{ task.name, store });
+    for (action.outputs) |output| {
+        const built = try std.fs.path.join(allocator, &.{ work, output.path });
+        // This file-only spike must not follow output symlinks back into the
+        // host filesystem when collecting artifacts after the sandbox exits.
+        for (output.path, 0..) |byte, i| {
+            if (byte != '/') continue;
+            const parent = try std.fs.path.join(allocator, &.{ work, output.path[0..i] });
+            if ((try std.Io.Dir.cwd().statFile(io, parent, .{ .follow_symlinks = false })).kind != .directory)
+                return error.NonRegularOutput;
+        }
+        if ((try std.Io.Dir.cwd().statFile(io, built, .{ .follow_symlinks = false })).kind != .file)
+            return error.NonRegularOutput;
+        const artifact = try std.fs.path.join(allocator, &.{ store, output.name });
+        try std.Io.Dir.cwd().copyFile(built, std.Io.Dir.cwd(), artifact, io, .{ .make_path = true });
+        std.debug.print("artifact {s}/{s}: {s}\n", .{ task.name, output.name, artifact });
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = complete, .data = "complete\n" });
+    return store;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -192,13 +260,11 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArguments;
     }
     const group = if (args.len == 3) args[2] else "runtime";
-    if (!std.mem.eql(u8, group, "runtime") and !std.mem.eql(u8, group, "docs") and !std.mem.eql(u8, group, "test") and !std.mem.eql(u8, group, "probe"))
-        return error.UnknownGroup;
 
     const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], allocator, .limited(1024 * 1024));
     const parsed = try std.json.parseFromSlice(Plan, allocator, data, .{});
     const plan = parsed.value;
-    if (plan.version != 1) return error.UnsupportedPlanVersion;
+    if (plan.version != 2) return error.UnsupportedPlanVersion;
 
     var graph = try graphFromPlan(init.io, allocator, plan.tasks, data);
 
@@ -207,6 +273,7 @@ pub fn main(init: std.process.Init) !void {
     for (plan.tasks, 0..) |task, i| {
         if (std.mem.eql(u8, task.group, group)) try graph.visit(i);
     }
+    if (graph.order.items.len == 0) return error.UnknownGroup;
 
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &buffer);
@@ -215,7 +282,7 @@ pub fn main(init: std.process.Init) !void {
     for (graph.order.items) |i| {
         const task = plan.tasks[i];
         try w.print("  {s} [{s}:{s}] build={s} host={s} target={s}", .{
-            task.name, task.group, task.kind, task.build, task.host, task.target,
+            task.name, task.group, if (task.action != null) "action" else "aggregate", task.build, task.host, task.target,
         });
         if (task.deps.len > 0) {
             try w.writeAll(" after ");
@@ -227,8 +294,10 @@ pub fn main(init: std.process.Init) !void {
         try w.writeAll("\n");
     }
     try w.flush();
+    const results = try allocator.alloc(?[]const u8, plan.tasks.len);
+    @memset(results, null);
     for (graph.order.items) |i| {
         const task = plan.tasks[i];
-        if (std.mem.eql(u8, task.kind, "package")) try buildPackage(init.io, allocator, task);
+        if (task.action) |action| results[i] = try runAction(init.io, allocator, &graph, results, task, action);
     }
 }

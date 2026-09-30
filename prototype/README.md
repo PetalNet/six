@@ -1,8 +1,8 @@
-# Zig + Roc package-action spike (throwaway)
+# Zig + Roc action-graph spike (throwaway)
 
-Question: can a pure, inferred Roc plan describe a package action that Zig
-executes from **explicit inputs only**, without taking over native Cargo
-workflows? This is a deliberately small Linux x86-64 spike.
+Question: can a pure, inferred Roc plan describe a **generator → compiler**
+graph with explicit artifact inputs and granular cache reuse, without taking
+over native Cargo workflows? This is a deliberately small Linux x86-64 spike.
 
 Install [Zig 0.16.0](https://ziglang.org/download/),
 [Roc nightly-2026-09-12-220fd47](https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-09-12-220fd47),
@@ -18,6 +18,7 @@ From the repository root:
 
 ```sh
 bash prototype/run.sh          # build or reuse the runtime binary
+bash prototype/run.sh internal # run just the generator
 bash prototype/run.sh docs     # build server prerequisite; print docs task graph
 bash prototype/run.sh probe    # expected failure: undeclared private.txt
 cargo install --path prototype/demo --root /tmp/six-demo-install --offline
@@ -32,26 +33,62 @@ SHA-256 before extraction. The assembled toolchain lives under ignored
 `.out/toolchains/<lockfile-sha256>/root/`; neither Docker/OCI nor a copy of the
 machine's `/usr` is involved. The toolchain is about 580 MB unpacked.
 
-[`plan.roc`](plan.roc) defines a pure task graph with source paths and
-build/host/target roles. Its only effectful function prints the plan.
+[`plan.roc`](plan.roc) defines pure, inferred action values: `Run` or
+`Aggregate`, with `Source` or `Artifact` inputs. Each action declares its
+toolchain lock, argument vector, environment, input mount paths, and named
+outputs; each task declares its prerequisites and build/host/target roles.
+Cargo's conventions live in a Roc adapter, **not** the Zig executor. The only
+effectful Roc function prints the versioned JSON wire plan.
+
+The runtime selection executes two independently cached actions:
+
+```text
+demo/src/message.txt + generator sources
+                 │
+                 ▼
+        //app:generate (uppercase text)
+                 │ named output: message
+                 ▼
+        //app:server (Cargo compile) + demo sources
+                 │
+                 ▼
+              six-demo
+```
+
 [`engine.zig`](engine.zig) stores dependency edges as dense integer IDs with
 row offsets, and writes a versioned, pointer-free `.out/graph.bin` snapshot.
 It reuses that snapshot only for the same Roc plan bytes; this is an analysis
 cache, not an action result. The selected group and its prerequisites determine
-which package actions run. For the Rust package, bubblewrap mounts the pinned
-toolchain tree read-only as the root, mounts only declared project files under
-`/tmp/work`, disables network access, and runs Cargo offline with Rust's bundled
-`rust-lld` linker. The output goes into `.out/store/<input-key>/six-demo`; the
-key includes the toolchain lockfile, declared source paths and contents, and
-action parameters. No live host `/usr` is mounted. Docs and test tasks remain
-graph-only placeholders, **not** executed; the graph is not generated CI
-configuration.
+which actions run. For each action, bubblewrap mounts the pinned toolchain tree
+read-only as the root, mounts only declared source files and dependency outputs
+under `/tmp/work`, disables network access, clears the ambient environment, and
+runs the declared command. Every miss gets fresh output scratch space. Only
+named outputs are copied into `.out/store/<input-key>/<output-name>`; a completion
+receipt is written after successful execution and output collection. This is
+not a hardened concurrent or atomic store.
+
+The key includes the task/action specification, toolchain lockfile, a versioned
+execution policy, and framed bytes of each source or dependency artifact. A
+consumer hashes the **artifact bytes it uses**, not its producer's action key
+or unrelated graph nodes. Artifact inputs must name outputs of explicit
+prerequisites. No live host `/usr` is mounted. Docs and test tasks remain
+graph-only placeholders, **not** executed; this is not generated CI configuration.
 
 [`demo`](demo/) remains a normal Cargo package. Its `probe` feature makes
 `build.rs` read `private.txt`. Native Cargo succeeds because the file exists;
-the isolated package action fails because it is not a declared input. Editing
-`demo/unrelated.txt` leaves the action key unchanged; editing the declared
-`demo/src/message.txt` gives a new key and a new binary.
+the isolated action fails because it is not a declared input. Native Cargo
+generates uppercase text locally in `build.rs`. The graph instead supplies the
+separately cached generator output via `SIX_GENERATED_MESSAGE`; the compiler
+consumes those bytes as-is. Both default workflows print
+`HELLO FROM A DECLARED SOURCE INPUT`.
+
+Editing `demo/unrelated.txt` leaves both action keys unchanged. Changing the
+template's generated bytes rebuilds generator and compiler; changing only its
+letter case can rebuild the uppercase generator while leaving the compiler
+cached. Changing a compiler-only source leaves the generator cached. This
+spike treats inputs as files capped at 1 MiB, not general filesystem trees.
+Collected outputs must be regular files with no symlinks in their output paths,
+so collection cannot follow a sandbox-created link into the host filesystem.
 
 The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
