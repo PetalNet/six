@@ -43,9 +43,10 @@ if [[ ! -f .out/ZigGlue.roc ]]; then
 fi
 echo 'dff9d8a4ea1d11f995b3683aba9e1d6b56b81d6ed123bb225456aaf637c0dba8  .out/ZigGlue.roc' | sha256sum -c
 roc glue .out/ZigGlue.roc .out platform/main.roc
-mkdir -p platform/targets/x64musl
+mkdir -p platform/targets/{x64musl,x64v1musl}
 cp .platform/targets/x64musl/{crt1.o,libc.a} platform/targets/x64musl/
-zig build-lib host.zig -target x86_64-linux-musl -O ReleaseSafe -fPIC -fcompiler-rt \
+zig build-lib host.zig -target x86_64-linux-musl -mcpu=baseline -O ReleaseSafe -fPIC -fcompiler-rt \
   -femit-bin=platform/targets/x64musl/libhost.a
+cp platform/targets/x64musl/{crt1.o,libc.a,libhost.a} platform/targets/x64v1musl/
 roc build plan.roc --output=.out/six
 .out/six "$@"

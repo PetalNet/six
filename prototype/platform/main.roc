@@ -9,6 +9,7 @@ platform "six prototype"
 	targets: {
 		inputs_dir: "targets/",
 		x64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
+		x64v1musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
 	}
 
 import Build
