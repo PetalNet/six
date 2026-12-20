@@ -2,6 +2,7 @@
 const std = @import("std");
 const abi = @import(".out/roc_platform_abi.zig");
 const engine = @import("engine.zig");
+const executor = @import("executor.zig");
 
 const Context = struct { io: std.Io, allocator: std.mem.Allocator, group: []const u8 };
 var context: *Context = undefined;
@@ -79,11 +80,31 @@ export fn roc_execute(values: abi.RocList(abi.HostExecuteArg0)) callconv(.c) i32
         std.debug.print("six: {s}\n", .{@errorName(err)});
         return 1;
     };
-    engine.execute(context.io, context.allocator, tasks, context.group) catch |err| {
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(context.io, &buffer);
+    const log = &stdout.interface;
+    // A running executor keeps its process and retained plan across
+    // configuration changes; this configurer only submits the replacement.
+    if (submit(tasks, log)) |status| return status;
+    std.debug.print("six: no executor at {s}; building in-process\n", .{executor.socket_path});
+    engine.execute(context.io, context.allocator, log, tasks, context.group) catch |err| {
+        log.flush() catch {};
         std.debug.print("six: {s}\n", .{@errorName(err)});
         return 1;
     };
+    log.flush() catch {};
     return 0;
+}
+
+fn submit(tasks: []const engine.Task, log: *std.Io.Writer) ?i32 {
+    const payload = std.json.Stringify.valueAlloc(context.allocator, tasks, .{}) catch |err| {
+        std.debug.print("six: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return executor.request(context.io, .plan, context.group, payload, log) catch |err| {
+        std.debug.print("six: {s}\n", .{@errorName(err)});
+        return 1;
+    };
 }
 
 export fn roc_alloc(length: usize, alignment: usize) callconv(.c) ?*anyopaque {

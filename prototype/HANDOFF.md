@@ -84,18 +84,51 @@ instance just because warm cache-hit tests pass. Roc values must also be copied
 before release: inline strings cannot safely supply retained borrowed slices,
 and generated recursive teardown handles nested/shared ownership.
 
-## Suggested next direction (not yet implemented)
+## Persistent executor spike (2026-12-20)
 
-The [June 30 Zig devlog](https://ziglang.org/devlog/2026/#2026-06-30) is relevant:
-Zig moved package management into a maker process that owns the configurer,
-allowing the build server to survive configuration changes. Borrow the
-configuration/execution separation, not a claim that it provides hermeticity.
+Following the [June 30 Zig devlog](https://ziglang.org/devlog/2026/#2026-06-30)'s
+configurer/maker split (borrowed for process separation, not as a hermeticity
+claim), `.out/six-exec serve` is a separate process that retains the last
+accepted plan and accepts replacement plans from the linked Roc configurer over
+`.out/executor.sock`. The README describes the protocol, recovery behavior, and
+limitations. Unlike Zig's maker, the executor does not spawn or rebuild the
+configurer; the user reruns `roc build` after `plan.roc` edits. The host keeps
+its initialized `std.Io.Threaded` and copy-before-release ownership; the
+executor owns its own initialized `std.Io.Threaded` and checks its allocator
+for leaks on `stop`.
 
-A possible next spike is a persistent executor accepting replacement plans,
-with cache reuse across source and configuration changes. The current platform
-executes synchronously in one linked process; it is not already such a server.
-Keep isolation and ordinary ecosystem adapters intact. No next implementation
-has been authorized in this handoff request.
+Alpine dropped the pinned `musl-1.2.5-r3.apk` from v3.20 and its mirrors, so
+`toolchain.lock` pins `musl-1.2.5-r4.apk` by a digest recorded on first
+download. The lockfile digest is part of every action key, so toolchains and
+action caches built from the r3 lock do not carry over.
+
+Verified in an orb on 2026-12-20 (sudo available, 4 vCPUs with AVX2):
+
+- `bash .agents/setup` passed from empty tool and action caches.
+- `roc check`, `roc fmt --check`, `zig fmt --check`, `bash -n`, and
+  `git diff --check` passed; `run.sh docs`, the `probe` isolation failure,
+  unknown-group failure, and native offline `cargo install` behaved as before.
+  The refactor left both default action keys unchanged.
+- A scratch end-to-end script (kept outside the repository; not a committed
+  suite) ran 50 checks against one executor PID in a copied workspace: cold
+  builds and demo output through the executor; identical resubmission keeping
+  its generation; `six-exec build` after unrelated, content, case-only, and
+  compiler-only edits with the expected per-action hits and rebuilds; a
+  `plan.roc` env change accepted as generation 2 (2 changed, 4 unchanged) that
+  rebuilt only the compiler, and its revert reusing the original compiler
+  entry; a plan omitting the generator rejected with `UnknownDependency` while
+  generation 3 kept building; the `private.txt` probe failing inside the
+  sandbox with the executor still serving; a malformed request dropped; a
+  killed client's build completing into the cache; `SIGKILL` of the executor
+  mid-build taking its sandbox with it, followed by in-process fallback over
+  the stale socket, a restart that removed it, disk-cache hits, and a
+  leak-free `stop`.
+- `run.sh` rebuilt `six-exec` while an executor was running and submitted
+  through it.
+
+Possible next steps, none authorized yet: let the executor own and re-run the
+configurer, bound or time out stalled requests, and make the store safe for
+concurrent writers.
 
 ## Suggested skills
 

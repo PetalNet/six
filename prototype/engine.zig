@@ -27,37 +27,51 @@ pub const Task = struct {
     action: ?Action,
 };
 
-const Graph = struct {
+/// An analyzed plan: the declared tasks plus dense dependency rows. A
+/// persistent executor retains one of these between builds and replacements.
+pub const Plan = struct {
     tasks: []const Task,
     // Compressed sparse rows: offsets[i]..offsets[i+1] are task i's edge IDs.
     offsets: []u32,
     edges: []u32,
-    states: []u8,
-    order: std.ArrayList(usize) = .empty,
-    allocator: std.mem.Allocator,
+    digest: [32]u8,
 
-    fn find(self: *const Graph, name: []const u8) ?usize {
+    fn find(self: *const Plan, name: []const u8) ?usize {
         for (self.tasks, 0..) |task, i| {
             if (std.mem.eql(u8, task.name, name)) return i;
         }
         return null;
     }
 
-    fn visit(self: *Graph, i: usize) !void {
-        if (self.states[i] == 1) return error.DependencyCycle;
-        if (self.states[i] == 2) return;
-        self.states[i] = 1;
+    fn visit(self: *const Plan, states: []u8, order: *std.ArrayList(usize), allocator: std.mem.Allocator, i: usize) !void {
+        if (states[i] == 1) return error.DependencyCycle;
+        if (states[i] == 2) return;
+        states[i] = 1;
         for (self.edges[self.offsets[i]..self.offsets[i + 1]]) |dep| {
-            try self.visit(dep);
+            try self.visit(states, order, allocator, dep);
         }
-        self.states[i] = 2;
-        try self.order.append(self.allocator, i);
+        states[i] = 2;
+        try order.append(allocator, i);
+    }
+
+    /// Resolves an artifact input to its producer's task ID.
+    fn producerOf(self: *const Plan, task: Task, input: Input) !usize {
+        const producer = self.find(input.producer orelse return error.InvalidInput) orelse return error.UnknownDependency;
+        var declared = false;
+        for (task.deps) |dep| declared = declared or std.mem.eql(u8, dep, self.tasks[producer].name);
+        if (!declared) return error.UndeclaredDependency;
+        const output_name = input.output orelse return error.InvalidInput;
+        const producer_action = self.tasks[producer].action orelse return error.NoDependencyOutput;
+        var found = false;
+        for (producer_action.outputs) |output| found = found or std.mem.eql(u8, output.name, output_name);
+        if (!found) return error.UnknownOutput;
+        return producer;
     }
 };
 
-fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, tasks: []const Task, plan_bytes: []const u8) !Graph {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(plan_bytes, &digest, .{});
+pub const Stats = struct { hits: u32 = 0, misses: u32 = 0 };
+
+fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, tasks: []const Task, digest: [32]u8) !Plan {
     const path = ".out/graph.bin";
     // A versioned, pointer-free snapshot: magic, plan digest, counts, offsets,
     // then dependency IDs. It caches analysis, never an action's output.
@@ -79,10 +93,8 @@ fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, tasks: []const Task, 
                 for (tasks, 0..) |_, i| valid = valid and offsets[i] <= offsets[i + 1] and offsets[i + 1] <= edge_count;
                 for (edges) |edge| valid = valid and edge < tasks.len;
                 if (valid) {
-                    std.debug.print("graph snapshot hit\n", .{});
-                    const states = try allocator.alloc(u8, tasks.len);
-                    @memset(states, 0);
-                    return .{ .tasks = tasks, .offsets = offsets, .edges = edges, .states = states, .allocator = allocator };
+                    try log.print("graph snapshot hit\n", .{});
+                    return .{ .tasks = tasks, .offsets = offsets, .edges = edges, .digest = digest };
                 }
             }
         }
@@ -111,10 +123,8 @@ fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, tasks: []const Task, 
     const start = 44 + offsets.len * 4;
     for (edges, 0..) |edge, i| std.mem.writeInt(u32, snapshot[start + i * 4 ..][0..4], edge, .little);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = snapshot });
-    std.debug.print("graph snapshot rebuilt\n", .{});
-    const states = try allocator.alloc(u8, tasks.len);
-    @memset(states, 0);
-    return .{ .tasks = tasks, .offsets = offsets, .edges = edges, .states = states, .allocator = allocator };
+    try log.print("graph snapshot rebuilt\n", .{});
+    return .{ .tasks = tasks, .offsets = offsets, .edges = edges, .digest = digest };
 }
 
 fn checkPath(path: []const u8) !void {
@@ -132,7 +142,7 @@ fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     hash.update(bytes);
 }
 
-fn runAction(io: std.Io, allocator: std.mem.Allocator, graph: *const Graph, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
+fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
     if (builtin.target.os.tag != .linux or builtin.target.cpu.arch != .x86_64 or
         !std.mem.eql(u8, task.build, "linux-x86_64") or
         !std.mem.eql(u8, task.host, "linux-x86_64") or
@@ -161,16 +171,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, graph: *const Graph, resu
             try checkPath(source);
             sources[i] = source;
         } else {
-            const producer = graph.find(input.producer orelse return error.InvalidInput) orelse return error.UnknownDependency;
-            var declared = false;
-            for (task.deps) |dep| declared = declared or std.mem.eql(u8, dep, graph.tasks[producer].name);
-            if (!declared) return error.UndeclaredDependency;
-            const output_name = input.output orelse return error.InvalidInput;
-            const producer_action = graph.tasks[producer].action orelse return error.NoDependencyOutput;
-            var found = false;
-            for (producer_action.outputs) |output| found = found or std.mem.eql(u8, output.name, output_name);
-            if (!found) return error.UnknownOutput;
-            sources[i] = try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, output_name });
+            const producer = try plan.producerOf(task, input);
+            sources[i] = try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, input.output.? });
         }
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, sources[i], allocator, .limited(1024 * 1024));
         hashBytes(&hash, bytes);
@@ -193,7 +195,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, graph: *const Graph, resu
         for (action.outputs) |output| {
             try std.Io.Dir.cwd().access(io, try std.fs.path.join(allocator, &.{ store, output.name }), .{});
         }
-        std.debug.print("cache hit {s}: {s}\n", .{ task.name, store });
+        try log.print("cache hit {s}: {s}\n", .{ task.name, store });
+        stats.hits += 1;
         return store;
     } else |_| {}
 
@@ -223,9 +226,25 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, graph: *const Graph, resu
     for (action.env) |entry| try command.appendSlice(allocator, &.{ "--setenv", entry.name, entry.value });
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
-    std.debug.print("building {s} (pinned toolchain, network off, declared workspace files only)\n", .{task.name});
-    var child = try std.process.spawn(io, .{ .argv = command.items });
-    const term = try child.wait(io);
+    try log.print("building {s} (pinned toolchain, network off, declared workspace files only)\n", .{task.name});
+    stats.misses += 1;
+    // Tool output goes to a host-side log beside (not inside) the scratch
+    // directory, then to the caller's log, which may be a remote client.
+    const log_path = try std.fmt.allocPrint(allocator, "{s}.log", .{work});
+    const term = blk: {
+        const log_file = try std.Io.Dir.cwd().createFile(io, log_path, .{});
+        defer log_file.close(io);
+        var child = try std.process.spawn(io, .{
+            .argv = command.items,
+            .stdin = .ignore,
+            .stdout = .{ .file = log_file },
+            .stderr = .{ .file = log_file },
+        });
+        break :blk try child.wait(io);
+    };
+    if (std.Io.Dir.cwd().readFileAlloc(io, log_path, allocator, .limited(1024 * 1024))) |bytes| {
+        try log.writeAll(bytes);
+    } else |err| try log.print("(tool log {s} unavailable: {s})\n", .{ log_path, @errorName(err) });
     if (term != .exited or term.exited != 0) return error.BuildFailed;
     for (action.outputs) |output| {
         const built = try std.fs.path.join(allocator, &.{ work, output.path });
@@ -241,29 +260,54 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, graph: *const Graph, resu
             return error.NonRegularOutput;
         const artifact = try std.fs.path.join(allocator, &.{ store, output.name });
         try std.Io.Dir.cwd().copyFile(built, std.Io.Dir.cwd(), artifact, io, .{ .make_path = true });
-        std.debug.print("artifact {s}/{s}: {s}\n", .{ task.name, output.name, artifact });
+        try log.print("artifact {s}/{s}: {s}\n", .{ task.name, output.name, artifact });
     }
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = complete, .data = "complete\n" });
     return store;
 }
 
-pub fn execute(io: std.Io, allocator: std.mem.Allocator, tasks: []const Task, group: []const u8) !void {
+/// Validates a whole plan without running it: every dependency resolves, no
+/// cycle exists anywhere, and artifact inputs name declared producers' outputs.
+pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, tasks: []const Task) !Plan {
     // Deterministic internal fingerprint, not a transport or an app-side encoder.
     const data = try std.json.Stringify.valueAlloc(allocator, tasks, .{});
-    var graph = try graphFromPlan(io, allocator, tasks, data);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    for (tasks, 0..) |task, i| {
+        for (tasks[0..i]) |previous| {
+            if (std.mem.eql(u8, previous.name, task.name)) return error.DuplicateTaskName;
+        }
+    }
+    const plan = try graphFromPlan(io, allocator, log, tasks, digest);
+    const states = try allocator.alloc(u8, tasks.len);
+    @memset(states, 0);
+    var order: std.ArrayList(usize) = .empty;
+    for (tasks, 0..) |task, i| {
+        try plan.visit(states, &order, allocator, i);
+        const action = task.action orelse continue;
+        for (action.inputs) |input| {
+            if (input.source == null) _ = try plan.producerOf(task, input);
+        }
+    }
+    return plan;
+}
 
-    // Only roots in the selected group enter this plan. Their transitive
+/// Builds the selected group from an analyzed plan.
+pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8) !void {
+    const tasks = plan.tasks;
+    const states = try allocator.alloc(u8, tasks.len);
+    @memset(states, 0);
+    var order: std.ArrayList(usize) = .empty;
+    // Only roots in the selected group enter this build. Their transitive
     // prerequisites enter regardless of group (e.g. docs needs the server).
     for (tasks, 0..) |task, i| {
-        if (std.mem.eql(u8, task.group, group)) try graph.visit(i);
+        if (std.mem.eql(u8, task.group, group)) try plan.visit(states, &order, allocator, i);
     }
-    if (graph.order.items.len == 0) return error.UnknownGroup;
+    if (order.items.len == 0) return error.UnknownGroup;
 
-    var buffer: [4096]u8 = undefined;
-    var output = std.Io.File.stdout().writerStreaming(io, &buffer);
-    const w = &output.interface;
+    const w = log;
     try w.print("Selected group: {s}\nBuild order:\n", .{group});
-    for (graph.order.items) |i| {
+    for (order.items) |i| {
         const task = tasks[i];
         try w.print("  {s} [{s}:{s}] build={s} host={s} target={s}", .{
             task.name, task.group, if (task.action != null) "action" else "aggregate", task.build, task.host, task.target,
@@ -280,8 +324,16 @@ pub fn execute(io: std.Io, allocator: std.mem.Allocator, tasks: []const Task, gr
     try w.flush();
     const results = try allocator.alloc(?[]const u8, tasks.len);
     @memset(results, null);
-    for (graph.order.items) |i| {
+    for (order.items) |i| {
         const task = tasks[i];
-        if (task.action) |action| results[i] = try runAction(io, allocator, &graph, results, task, action);
+        if (task.action) |action| results[i] = try runAction(io, allocator, log, stats, plan, results, task, action);
+        try log.flush();
     }
+}
+
+/// One-shot, in-process analysis and build.
+pub fn execute(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, tasks: []const Task, group: []const u8) !void {
+    const plan = try analyze(io, allocator, log, tasks);
+    var stats: Stats = .{};
+    try build(io, allocator, log, &stats, &plan, group);
 }

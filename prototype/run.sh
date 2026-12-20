@@ -48,5 +48,9 @@ cp .platform/targets/x64musl/{crt1.o,libc.a} platform/targets/x64musl/
 zig build-lib host.zig -target x86_64-linux-musl -mcpu=baseline -O ReleaseSafe -fPIC -fcompiler-rt \
   -femit-bin=platform/targets/x64musl/libhost.a
 cp platform/targets/x64musl/{crt1.o,libc.a,libhost.a} platform/targets/x64v1musl/
+# The persistent executor is a separate static process; it never links the app.
+zig build-exe executor.zig -target x86_64-linux-musl -mcpu=baseline -O ReleaseSafe \
+  -femit-bin=.out/six-exec.next
+mv -f .out/six-exec.next .out/six-exec
 roc build plan.roc --output=.out/six
 .out/six "$@"
