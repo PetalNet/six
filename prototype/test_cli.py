@@ -1,12 +1,16 @@
 """Exercise the installed executor against isolated workspaces and empty stores."""
 
 import hashlib
+import http.server
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -34,8 +38,8 @@ class Six(unittest.TestCase):
         self.plan = self.work / 'plan.roc'
         self.sock = self.out / 'executor.sock'
 
-    def cli(self, *args, code=0):
-        result = subprocess.run([SIX, *args], cwd=self.work, stdout=subprocess.PIPE,
+    def cli(self, *args, code=0, env=None):
+        result = subprocess.run([SIX, *args], cwd=self.work, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=180)
         self.assertEqual(result.returncode, code, result.stdout)
         return result.stdout
@@ -56,6 +60,112 @@ class Six(unittest.TestCase):
                     return server
             time.sleep(0.01)
         self.fail('server did not start with owner-only permissions')
+
+    def test_https_sources(self):
+        cert, key = self.out / 'cert.pem', self.out / 'key.pem'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                        '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
+                        '-keyout', key, '-out', cert], stderr=subprocess.PIPE, check=True)
+        payload = b'"from HTTPS"\n'
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        env = dict(os.environ, CURL_CA_BUNDLE=str(cert), NO_PROXY='127.0.0.1')
+        url = f'https://127.0.0.1:{server.server_port}/message.c'
+        digest = hashlib.sha256(payload).hexdigest()
+        source = {'path': 'message.c', 'url': url, 'sha256': digest}
+        manifest = self.work / 'packages/world/six.json'
+        spec = json.loads(manifest.read_text())
+        spec['downloads'] = [source]
+        manifest.write_text(json.dumps(spec))
+        (self.work / 'six.json').write_text(json.dumps({
+            'members': ['packages/world'], 'root': {'name': 'world', 'version': '0.2.3'}}))
+        self.cli('lock', env=env)
+        lock = self.work / 'six.lock'
+        self.assertEqual(json.loads(lock.read_text())['packages'][0]['downloads'], [source])
+        cached = self.out / 'sources' / digest
+        self.assertEqual(cached.read_bytes(), payload)
+        cached.write_bytes(b'corrupt')
+        log = self.cli('package', '--locked', env=env)
+        result = self.work / log.split('artifact world@0.2.3/result: ')[1].splitlines()[0]
+        self.assertEqual(result.read_bytes().strip(), payload.strip())
+        self.assertEqual(requests, ['/message.c', '/message.c'])
+        source['sha256'] = '0' * 64
+        manifest.write_text(json.dumps(spec))
+        self.assertIn('StaleLock', self.cli('package', '--locked', code=1, env=env))
+        self.assertEqual(len(requests), 2)
+        self.assertIn('SourceChecksumMismatch', self.cli('lock', code=1, env=env))
+        self.assertEqual(list(cached.parent.iterdir()), [cached])
+        server.shutdown()
+        server.server_close()
+        source['sha256'] = digest
+        source['url'] = 'http://127.0.0.1/message.c'
+        manifest.write_text(json.dumps(spec))
+        self.assertIn('InvalidSourceUrl', self.cli('package', code=1))
+        source['url'] = url
+        manifest.write_text(json.dumps(spec))
+        self.assertIn('cache hit world@', self.cli('package', '--locked'))
+
+    def test_parallel_discovery(self):
+        # Both scanners must reach the sandbox launcher before either may run.
+        wrapper = self.work / 'bwrap'
+        wrapper.write_text(f'''#!/bin/bash
+set -eu
+case "$*" in
+  *-DSCAN*)
+    touch .out/arrived-$$
+    for i in {{1..200}}; do
+      arrivals=(.out/arrived-*)
+      if (( ${{#arrivals[@]}} == 2 )); then break; fi
+      sleep .025
+    done
+    (( ${{#arrivals[@]}} == 2 )) || exit 1;;
+esac
+exec {shutil.which('bwrap')} "$@"
+''')
+        wrapper.chmod(0o755)
+        env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}")
+        root = self.work / 'packages/welcome/six.json'
+        spec = json.loads(root.read_text())
+        del spec['discover']
+        spec['dependencies'] = [{'name': name, 'version': '^1.0.0'} for name in ('hello', 'goodbye')]
+        spec['build'] = json.loads((self.work / 'packages/world/six.json').read_text())['build']
+        (root.parent / 'message.c').write_text('#include "deps/hello"\n#include "deps/goodbye"\n')
+        root.write_text(json.dumps(spec))
+        other = self.work / 'packages/goodbye/six.json'
+        spec = json.loads(other.read_text())
+        spec['discover'] = json.loads((self.work / 'packages/hello/six.json').read_text())['discover']
+        other.write_text(json.dumps(spec))
+        (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n"Goodbye!"\n#endif\n')
+        cold = self.cli('package', env=env)
+        self.assertEqual(len(list(self.out.glob('arrived-*'))), 2)
+        self.assertEqual(cold.count('building world@'), 1)
+        result = self.work / cold.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
+        self.assertEqual(result.read_text().strip().splitlines(), ['"Hello, "', '"world!"', '"Goodbye!"'])
+        self.assertEqual(self.cli('package').count('cache hit '), 6)
+        self.serve()
+        (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n#error broken\n#endif\n')
+        failed = self.cli('package', code=1)
+        self.assertIn('BuildFailed', failed)
+        self.assertNotIn('building welcome@', failed)
+        self.assertFalse(list((self.out / 'work').glob('*.inputs')))
+        (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n"Fixed!"\n#endif\n')
+        self.assertIn('building welcome@', self.cli('package'))
 
     def test_dynamic_packages(self):
         self.serve()

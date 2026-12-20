@@ -11,9 +11,58 @@ const Workspace = struct { root: Requirement, members: []const Str };
 const Manifest = struct {
     name: Str,
     version: Str,
+    downloads: []const Download = &.{},
     dependencies: []const Requirement = &.{},
     discover: ?Recipe = null,
     build: Recipe,
+};
+const Download = struct {
+    path: Str,
+    url: Str,
+    sha256: Str,
+
+    fn cachePath(self: Download, a: Allocator) !Str {
+        return std.fmt.allocPrint(a, ".out/sources/{s}", .{self.sha256});
+    }
+
+    fn verify(self: Download, io: std.Io, path: Str) !void {
+        try engine.requireRegular(io, path);
+        const a = std.heap.page_allocator;
+        const bytes = try cwd.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
+        defer a.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), self.sha256)) return error.SourceChecksumMismatch;
+    }
+
+    fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
+        try engine.checkPath(self.path);
+        if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
+        if (self.sha256.len != 64) return error.InvalidChecksum;
+        for (self.sha256) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidChecksum;
+        const dest = try self.cachePath(a);
+        if (self.verify(io, dest)) |_| {
+            return log.print("source hit {s}: {s}\n", .{ self.path, dest });
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.SourceChecksumMismatch, error.StreamTooLong => try cwd.deleteFile(io, dest),
+            else => return err,
+        }
+        try cwd.createDirPath(io, ".out/sources");
+        const tmp = ".out/sources/.partial";
+        try cwd.deleteTree(io, tmp);
+        defer cwd.deleteFile(io, tmp) catch {};
+        try log.print("fetching {s}: {s}\n", .{ self.path, dest });
+        try log.flush();
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "curl", "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
+            .stdin = .ignore,
+        });
+        const term = try child.wait(io);
+        if (term != .exited or term.exited != 0) return error.SourceFetchFailed;
+        try self.verify(io, tmp);
+        try cwd.rename(tmp, cwd, dest, io);
+    }
 };
 const Recipe = struct {
     toolchain: Str,
@@ -64,14 +113,19 @@ const Package = struct {
     manifest: Manifest,
     id: Str,
     version: Version,
-    state: enum { pending, visiting, ready } = .pending,
+    state: enum { pending, visiting, waiting, ready } = .pending,
+    scan: ?usize = null,
+    requests: ?[]Requirement = null,
 
     fn task(self: Package, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str) !engine.Task {
         const inputs = try a.alloc(engine.Input, recipe.sources.len + deps.len);
         for (recipe.sources, 0..) |source, i| {
             try engine.checkPath(source);
             if (std.mem.startsWith(u8, source, "deps/") or std.mem.eql(u8, source, "deps")) return error.ReservedInputPath;
-            inputs[i] = .{ .path = source, .source = try std.fs.path.join(a, &.{ self.dir, source }) };
+            const path = for (self.manifest.downloads) |download| {
+                if (std.mem.eql(u8, download.path, source)) break try download.cachePath(a);
+            } else try std.fs.path.join(a, &.{ self.dir, source });
+            inputs[i] = .{ .path = source, .source = path };
         }
         for (deps, inputs[recipe.sources.len..]) |id, *input| {
             const name = id[0..std.mem.indexOfScalar(u8, id, '@').?];
@@ -105,6 +159,7 @@ const Lock = struct {
         id: Str,
         path: Str,
         dependencies: []const Str,
+        downloads: ?[]const Download = null,
 
         fn dependency(self: Entry, name: Str) !Str {
             for (self.dependencies) |id| {
@@ -147,51 +202,78 @@ const Resolver = struct {
         return if (pin != null) error.StaleLock else error.UnresolvedPackage;
     }
 
-    fn resolve(self: *Resolver, requests: []Requirement, pin: ?Lock.Entry, depth: usize) anyerror![]const Str {
+    fn resolve(self: *Resolver, requests: []Requirement, pin: ?Lock.Entry, depth: usize) anyerror!?[]const Str {
         // Scanner iteration order must not affect lock bytes or action keys.
         std.mem.sort(Requirement, requests, {}, Requirement.lessThan);
         const deps = try self.a.alloc(Str, requests.len);
+        var ready = true;
         for (requests, 0..) |req, i| {
             if (i != 0 and std.mem.eql(u8, requests[i - 1].name, req.name)) return error.DuplicateDependency;
             const child = try self.select(req, if (pin) |p| try p.dependency(req.name) else null);
             try self.visit(child, depth + 1);
+            if (child.state != .ready) ready = false;
             deps[i] = child.id;
         }
-        return deps;
+        return if (ready) deps else null;
     }
 
-    fn discover(self: *Resolver, scan: engine.Task) ![]const Requirement {
-        const index = self.tasks.items.len;
-        try self.tasks.append(self.a, scan);
-        // Partial analyses are disposable; keep only the task list and results.
+    // Finish a wave of independent scanners before adding their edges. No
+    // worker holds a slice of the task list while the resolver grows it.
+    fn discover(self: *Resolver, first: usize) !void {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         const plan = try engine.analyze(self.io, scratch.allocator(), self.log, self.tasks.items);
-        try engine.buildInto(self.io, self.a, self.log, self.stats, &plan, scan.group, self.results[0 .. index + 1]);
-        const path = try std.fs.path.join(self.a, &.{ self.results[index].?, "deps.json" });
-        return readJson([]const Requirement, self.io, self.a, self.log, path);
+        try engine.buildInto(self.io, self.a, self.log, self.stats, &plan, "discovery", self.results[0..plan.tasks.len]);
+        for (self.members) |*pkg| {
+            if (pkg.state != .waiting) continue;
+            pkg.state = .pending;
+            const index = pkg.scan orelse continue;
+            if (index < first) continue;
+            const path = try std.fs.path.join(self.a, &.{ self.results[index].?, "deps.json" });
+            const found = try readJson([]const Requirement, self.io, self.a, self.log, path);
+            pkg.requests = try std.mem.concat(self.a, Requirement, &.{ pkg.manifest.dependencies, found });
+        }
     }
 
     fn visit(self: *Resolver, pkg: *Package, depth: usize) !void {
         errdefer self.log.print("required by {s}\n", .{pkg.id}) catch {};
         switch (pkg.state) {
-            .ready => return,
+            .ready, .waiting => return,
             .visiting => return error.DependencyCycle,
             .pending => pkg.state = .visiting,
         }
         if (depth >= 256) return error.PackageGraphTooDeep;
         const pin = if (self.pins) |pins| try pins.entry(pkg.id) else null;
         if (pin) |p| if (!std.mem.eql(u8, p.path, pkg.dir)) return error.StaleLock;
+        const downloads = pkg.manifest.downloads;
+        if (pin) |p| {
+            const locked = p.downloads orelse &.{};
+            if (locked.len != downloads.len) return error.StaleLock;
+            for (locked, downloads) |old, d| {
+                if (!std.mem.eql(u8, old.path, d.path) or !std.mem.eql(u8, old.url, d.url) or
+                    !std.mem.eql(u8, old.sha256, d.sha256)) return error.StaleLock;
+            }
+        }
+        if (pkg.requests == null) {
+            for (downloads, 0..) |d, i| {
+                for (downloads[0..i]) |other| if (std.mem.eql(u8, other.path, d.path)) return error.DuplicateInputPath;
+                try d.fetch(self.io, self.a, self.log);
+            }
+            pkg.requests = try self.a.dupe(Requirement, pkg.manifest.dependencies);
+        }
 
-        const declared = try self.a.dupe(Requirement, pkg.manifest.dependencies);
-        var deps = try self.resolve(declared, pin, depth);
-        if (pkg.manifest.discover) |recipe| {
-            const found = try self.discover(try pkg.task(self.a, recipe, true, deps));
-            const combined = try std.mem.concat(self.a, Requirement, &.{ declared, found });
-            deps = try self.resolve(combined, pin, depth);
+        const deps = try self.resolve(pkg.requests.?, pin, depth) orelse {
+            pkg.state = .waiting;
+            return;
+        };
+        if (pkg.manifest.discover != null and pkg.scan == null) {
+            pkg.scan = self.tasks.items.len;
+            try self.tasks.append(self.a, try pkg.task(self.a, pkg.manifest.discover.?, true, deps));
+            pkg.state = .waiting;
+            return;
         }
         if (pin) |p| if (p.dependencies.len != deps.len) return error.StaleLock;
-        try self.entries.append(self.a, .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps });
+        try self.entries.append(self.a, .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps, .downloads = if (downloads.len == 0) null else downloads });
         try self.tasks.append(self.a, try pkg.task(self.a, pkg.manifest.build, false, deps));
         pkg.state = .ready;
     }
@@ -220,12 +302,16 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
     @memset(results, null);
     var resolver = Resolver{ .io = io, .a = a, .log = log, .stats = stats, .members = members, .pins = pins, .results = results };
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
-    try resolver.visit(root, 0);
+    while (root.state != .ready) {
+        const first = resolver.tasks.items.len;
+        try resolver.visit(root, 0);
+        if (root.state == .waiting) try resolver.discover(first);
+    }
     const closure = Lock{ .format = 1, .root = root.id, .packages = resolver.entries.items };
     if (pins) |lock| if (lock.packages.len != closure.packages.len) return error.StaleLock;
     const plan = try engine.analyze(io, a, log, resolver.tasks.items);
     if (mode == .lock) {
-        const data = try std.json.Stringify.valueAlloc(a, closure, .{ .whitespace = .indent_2 });
+        const data = try std.json.Stringify.valueAlloc(a, closure, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
         if (data.len >= 1024 * 1024) return error.LockTooLarge;
         const tmp = ".out/six.lock.tmp";
         try cwd.writeFile(io, .{ .sub_path = tmp, .data = try std.mem.concat(a, u8, &.{ data, "\n" }) });

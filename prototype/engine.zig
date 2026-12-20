@@ -150,9 +150,13 @@ fn syncDir(io: std.Io, path: []const u8) !void {
     if (std.os.linux.errno(std.os.linux.fsync(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
 }
 
-// Only the workspace lock holder uses this staging directory. A process killed
-// before rename leaves no visible cache entry, even for multi-output actions.
+// Workers share one staging directory under the executor's workspace lock.
+// Serialize publication, not sandbox execution.
+var publication: std.Io.Mutex = .init;
+
 fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []const u8, outputs: []const Output) !void {
+    publication.lockUncancelable(io);
+    defer publication.unlock(io);
     const cwd = std.Io.Dir.cwd();
     const pending = ".out/store/.pending";
     try cwd.deleteTree(io, pending);
@@ -268,12 +272,12 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         "--dir",     "/tmp/work",
     });
     // Never reopen an editor's live path after hashing it.
-    const snapshots = ".out/work/.inputs";
+    const snapshots = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});
     try cwd.deleteTree(io, snapshots);
     try cwd.createDirPath(io, snapshots);
     defer cwd.deleteTree(io, snapshots) catch {};
     for (action.inputs, contents, 0..) |input, bytes, i| {
-        const source = try std.fmt.allocPrint(allocator, "{s}/" ++ snapshots ++ "/{d}", .{ root, i });
+        const source = try std.fmt.allocPrint(allocator, "{s}/{s}/{d}", .{ root, snapshots, i });
         try cwd.writeFile(io, .{ .sub_path = source, .data = bytes });
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
         try command.appendSlice(allocator, &.{ "--ro-bind", source, destination });
@@ -380,9 +384,67 @@ pub fn buildInto(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
         try w.writeAll("\n");
     }
     try w.flush();
-    for (order.items) |i| {
-        const task = tasks[i];
-        if (task.action) |action| results[i] = try runAction(io, allocator, log, stats, plan, results, task, action);
+    // Only the coordinator writes results. Workers read completed dependencies
+    // and keep their own allocators, logs and counters until they finish.
+    const Event = union(enum) { finished: *Job };
+    var buffer: [2]Event = undefined;
+    var workers = std.Io.Select(Event).init(io, &buffer);
+    const jobs = try std.heap.page_allocator.alloc(Job, tasks.len);
+    defer std.heap.page_allocator.free(jobs);
+    for (jobs) |*job| job.* = .{};
+    defer for (jobs) |*job| job.arena.deinit();
+    defer workers.group.await(io) catch unreachable;
+    for (order.items) |i| states[i] = 0;
+    var running: usize = 0;
+    var failure: ?anyerror = null;
+    while (true) {
+        if (failure == null) for (order.items) |i| {
+            if (running == buffer.len) break;
+            if (states[i] != 0) continue;
+            for (plan.edges[plan.offsets[i]..plan.offsets[i + 1]]) |dep| {
+                if (states[dep] != 2) break;
+            } else {
+                if (tasks[i].action == null) {
+                    states[i] = 2;
+                    continue;
+                }
+                states[i] = 1;
+                jobs[i].index = i;
+                workers.concurrent(.finished, Job.run, .{ &jobs[i], io, plan, results }) catch |err| {
+                    failure = err;
+                    break;
+                };
+                running += 1;
+            }
+        };
+        if (running == 0) break;
+        const job = (try workers.await()).finished;
+        running -= 1;
+        stats.hits += job.stats.hits;
+        stats.misses += job.stats.misses;
+        try log.writeAll(job.output.written());
         try log.flush();
+        if (job.result) |path| {
+            results[job.index] = try allocator.dupe(u8, path);
+            states[job.index] = 2;
+        } else |err| failure = failure orelse err;
+        _ = job.arena.reset(.free_all);
     }
+    if (failure) |err| return err;
 }
+
+const Job = struct {
+    index: usize = undefined,
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    stats: Stats = .{},
+    output: std.Io.Writer.Allocating = undefined,
+    result: anyerror![]const u8 = undefined,
+
+    fn run(job: *Job, io: std.Io, plan: *const Plan, results: []const ?[]const u8) *Job {
+        const task = plan.tasks[job.index];
+        const a = job.arena.allocator();
+        job.output = .init(a);
+        job.result = runAction(io, a, &job.output.writer, &job.stats, plan, results, task, task.action.?);
+        return job;
+    }
+};

@@ -7,7 +7,7 @@ Use a trusted checkout on a local filesystem with Linux user namespaces,
 
 Install Bash, bubblewrap (`bwrap`), curl, GNU tar, xz, zstd, coreutils,
 `cmp` and `flock`. No system Zig or Roc is required. The checks also use
-Python 3.9+, native Cargo/Rust and a C linker.
+Python 3.9+, OpenSSL, native Cargo/Rust and a C linker.
 
 In an Amp orb, executable [`.agents/setup`](../.agents/setup) installs these
 prerequisites, including native Cargo, and warms the platform and build caches.
@@ -74,7 +74,7 @@ Package requests read manifests directly and leave the server's Roc generation a
 
 The workspace [six.json](six.json) lists member directories and a root requirement.
 Each member has a [six.json](packages/welcome/six.json) with a unique `name@version`,
-a `build` recipe and optional `dependencies` and `discover`. Names match
+a `build` recipe and optional `dependencies`, `discover` and `downloads`. Names match
 `[a-z][a-z0-9_-]{0,127}`. Versions are numeric `major.minor.patch` releases.
 Each edge selects the highest local match independently. An exact version pins
 all three numbers. A caret allows compatible upgrades: `^1.2.3` stops before
@@ -93,8 +93,33 @@ are limited to 1 MiB and package paths through the graph to 256 levels.
 Unlike the [evaluation-time Nix example](https://fzakaria.com/2026/12/12/poor-mans-dynamic-derivations),
 discovery runs as a cached, network-isolated action. Its inputs can come from
 the same build, even with an empty store. A scanner can select workspace packages;
-it cannot supply commands or host paths. Six waits for each scanner and analyzes
-the expanded graph before continuing. It does not emulate a deterministic VM.
+it cannot supply commands, URLs or host paths. Six runs independent scanners
+and their prerequisites in parallel, then incorporates each round of results
+before scheduling the next round. It does not emulate a deterministic VM.
+
+### Pin remote source files in the package manifest
+
+List each file under `downloads` and include its `path` in the `sources` of
+each recipe that needs it. The download takes precedence over a local file at
+the same path. For example, this pins the Roc glue generator from `bootstrap.lock`:
+
+```json
+{
+  "downloads": [{
+    "path": "ZigGlue.roc",
+    "url": "https://raw.githubusercontent.com/roc-lang/roc/0.1.0/src/glue/src/ZigGlue.roc",
+    "sha256": "1863ef8ed10f4222f8ca4147fe8548c69cdb6618e380f7029df235704c1ca33b"
+  }]
+}
+```
+
+For reachable packages, the host fetches missing files with curl over HTTPS
+and verifies their SHA-256 before publishing to `.out/sources/<sha256>`.
+Six checks cached bytes on reuse and can build offline with a warm source
+cache. `six lock` records the paths, URLs and hashes; `--locked` rejects
+changes to those declarations before fetching them. Keep secrets out of URLs.
+Manifests and recipes stay local. Six treats downloads as files and does not
+extract archives or execute downloaded installers on the host.
 
 ## The seed builds a sandboxed copy of six
 
@@ -198,7 +223,10 @@ demo/src/message.txt + generator sources
 row offsets, and writes a versioned, pointer-free `.out/graph.bin` snapshot.
 It reuses that snapshot only for the same declared plan values; this is an
 analysis cache, not an action result. The selected group and its prerequisites
-determine which actions run. For each action, bubblewrap mounts the pinned toolchain tree
+determine which actions run. Up to two ready actions run concurrently, with
+separate input snapshots and logs. The executor prints each log on completion
+and serializes publication. After a failure it drains active workers without
+starting more actions. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
 runs the declared command. On a miss the executor mounts snapshots of the bytes
@@ -238,8 +266,7 @@ non-deterministic tools still matter. Six trusts the checkout, local action stor
 and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
 on every run. Host tools run the trusted installer scripts during provisioning;
 build and discovery actions are filesystem- and network-isolated. There is no
-registry or remote package fetcher, scoped lockfile, parallel scheduling,
-cross-compilation, real docs/test execution,
+registry, scoped lockfile, cross-compilation, real docs/test execution,
 remote execution, OS activation, or CI emitter. Everything is Linux x86-64 only.
 
 Keep `.out` private. The advisory lock covers cooperating executors in one
