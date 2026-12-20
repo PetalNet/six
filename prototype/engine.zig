@@ -1,4 +1,4 @@
-// Throwaway generic action executor for the pure Roc plan.
+// Generic action executor for the pure Roc plan.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -128,11 +128,54 @@ fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
 }
 
 fn checkPath(path: []const u8) !void {
-    if (std.fs.path.isAbsolute(path)) return error.InvalidPath;
+    if (std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.InvalidPath;
     }
+}
+
+fn requireRegular(io: std.Io, path: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    for (path, 0..) |byte, i| {
+        if (byte == '/' and (try cwd.statFile(io, path[0..i], .{ .follow_symlinks = false })).kind != .directory)
+            return error.NonRegularFile;
+    }
+    if ((try cwd.statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return error.NonRegularFile;
+}
+
+fn syncDir(io: std.Io, path: []const u8) !void {
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    if (std.os.linux.errno(std.os.linux.fsync(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
+}
+
+// Only the workspace lock holder uses this staging directory. A process killed
+// before rename leaves no visible cache entry, even for multi-output actions.
+fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []const u8, outputs: []const Output) !void {
+    const cwd = std.Io.Dir.cwd();
+    const pending = ".out/store/.pending";
+    try cwd.deleteTree(io, pending);
+    try cwd.createDirPath(io, pending);
+    errdefer cwd.deleteTree(io, pending) catch {};
+    for (outputs) |output| {
+        const built = try std.fs.path.join(allocator, &.{ work, output.path });
+        try requireRegular(io, built);
+        const staged = try std.fs.path.join(allocator, &.{ pending, output.name });
+        try cwd.copyFile(built, cwd, staged, io, .{ .make_path = true });
+        const file = try cwd.openFile(io, staged, .{});
+        defer file.close(io);
+        try file.sync(io);
+        var parent = std.fs.path.dirname(staged).?;
+        while (parent.len > pending.len) : (parent = std.fs.path.dirname(parent).?) try syncDir(io, parent);
+    }
+    const receipt = try cwd.createFile(io, pending ++ "/.complete", .{});
+    defer receipt.close(io);
+    try receipt.writeStreamingAll(io, "complete\n");
+    try receipt.sync(io);
+    try syncDir(io, pending);
+    try cwd.rename(pending, cwd, store, io);
+    try syncDir(io, ".out/store");
 }
 
 fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
@@ -157,25 +200,31 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
     try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hashBytes(&hash, "six-action-v2"); // execution policy version, not ambient host state
+    hashBytes(&hash, "six-action-v3"); // inputs are read-only snapshots with normalized modes
     hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, task, .{}));
     hashBytes(&hash, toolchain);
-    const sources = try allocator.alloc([]const u8, action.inputs.len);
+    const cwd = std.Io.Dir.cwd();
+    var inputs = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer inputs.deinit();
+    const contents = try allocator.alloc([]const u8, action.inputs.len);
+    var remaining: usize = 64 * 1024 * 1024;
     for (action.inputs, 0..) |input, i| {
         try checkPath(input.path);
         for (action.inputs[0..i]) |previous| {
             if (std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
         }
-        if (input.source) |source| {
+        const path = if (input.source) |source| blk: {
             if (input.producer != null or input.output != null) return error.InvalidInput;
             try checkPath(source);
-            sources[i] = source;
-        } else {
+            break :blk source;
+        } else blk: {
             const producer = try plan.producerOf(task, input);
-            sources[i] = try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, input.output.? });
-        }
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, sources[i], allocator, .limited(1024 * 1024));
-        hashBytes(&hash, bytes);
+            break :blk try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, input.output.? });
+        };
+        try requireRegular(io, path);
+        contents[i] = try cwd.readFileAlloc(io, path, inputs.allocator(), .limited(remaining));
+        remaining -= contents[i].len;
+        hashBytes(&hash, contents[i]);
     }
     for (action.outputs, 0..) |output, i| {
         try checkPath(output.name);
@@ -191,14 +240,17 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const key = std.fmt.bytesToHex(digest, .lower);
     const store = try std.fmt.allocPrint(allocator, ".out/store/{s}", .{key});
     const complete = try std.fmt.allocPrint(allocator, "{s}/.complete", .{store});
-    if (std.Io.Dir.cwd().access(io, complete, .{})) |_| {
+    if (cwd.access(io, complete, .{})) |_| {
         for (action.outputs) |output| {
-            try std.Io.Dir.cwd().access(io, try std.fs.path.join(allocator, &.{ store, output.name }), .{});
+            try requireRegular(io, try std.fs.path.join(allocator, &.{ store, output.name }));
         }
         try log.print("cache hit {s}: {s}\n", .{ task.name, store });
         stats.hits += 1;
         return store;
-    } else |_| {}
+    } else |err| switch (err) {
+        error.FileNotFound => try cwd.deleteTree(io, store),
+        else => return err,
+    }
 
     const work = try std.fmt.allocPrint(allocator, ".out/work/{s}", .{key});
     // A miss gets fresh scratch space, including after an interrupted failure.
@@ -215,8 +267,14 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         "/dev",      "--tmpfs",           "/tmp",
         "--dir",     "/tmp/work",
     });
-    for (action.inputs, sources) |input, resolved| {
-        const source = try std.fs.path.join(allocator, &.{ root, resolved });
+    // Never reopen an editor's live path after hashing it.
+    const snapshots = ".out/work/.inputs";
+    try cwd.deleteTree(io, snapshots);
+    try cwd.createDirPath(io, snapshots);
+    defer cwd.deleteTree(io, snapshots) catch {};
+    for (action.inputs, contents, 0..) |input, bytes, i| {
+        const source = try std.fmt.allocPrint(allocator, "{s}/" ++ snapshots ++ "/{d}", .{ root, i });
+        try cwd.writeFile(io, .{ .sub_path = source, .data = bytes });
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
         try command.appendSlice(allocator, &.{ "--ro-bind", source, destination });
     }
@@ -227,6 +285,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
     try log.print("building {s} (pinned toolchain, network off, declared workspace files only)\n", .{task.name});
+    try log.flush();
     stats.misses += 1;
     // Tool output goes to a host-side log beside (not inside) the scratch
     // directory, then to the caller's log, which may be a remote client.
@@ -246,23 +305,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try log.writeAll(bytes);
     } else |err| try log.print("(tool log {s} unavailable: {s})\n", .{ log_path, @errorName(err) });
     if (term != .exited or term.exited != 0) return error.BuildFailed;
+    try publish(io, allocator, work, store, action.outputs);
     for (action.outputs) |output| {
-        const built = try std.fs.path.join(allocator, &.{ work, output.path });
-        // This file-only spike must not follow output symlinks back into the
-        // host filesystem when collecting artifacts after the sandbox exits.
-        for (output.path, 0..) |byte, i| {
-            if (byte != '/') continue;
-            const parent = try std.fs.path.join(allocator, &.{ work, output.path[0..i] });
-            if ((try std.Io.Dir.cwd().statFile(io, parent, .{ .follow_symlinks = false })).kind != .directory)
-                return error.NonRegularOutput;
-        }
-        if ((try std.Io.Dir.cwd().statFile(io, built, .{ .follow_symlinks = false })).kind != .file)
-            return error.NonRegularOutput;
         const artifact = try std.fs.path.join(allocator, &.{ store, output.name });
-        try std.Io.Dir.cwd().copyFile(built, std.Io.Dir.cwd(), artifact, io, .{ .make_path = true });
         try log.print("artifact {s}/{s}: {s}\n", .{ task.name, output.name, artifact });
     }
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = complete, .data = "complete\n" });
     return store;
 }
 

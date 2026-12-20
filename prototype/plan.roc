@@ -29,7 +29,68 @@ server = Build.task("//app:server", "runtime", server_action([]))
 
 docgen = Build.group("//tools:docgen", "docs", [])
 
+sources = |paths| paths.map(|path| Build.source(path, path))
+
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Host.roc"])
+
+bootstrap = |name, argv, inputs, output| Build.task(
+	"//six:${name}",
+	"self",
+	Run({
+		toolchain: "bootstrap.lock",
+		argv,
+		env: [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }],
+		inputs,
+		outputs: [Build.output(output, output)],
+	}),
+)
+
+glue = bootstrap("glue", ["/roc", "glue", "/ZigGlue.roc", "/tmp/out", "platform/main.roc"], platform_files, "roc_platform_abi.zig")
+
+zig_flags = ["-target", "x86_64-linux-musl", "-mcpu=baseline", "-O", "ReleaseSafe", "-fstrip"]
+
+# build-lib embeds a random temporary path in the member name.
+host_object = bootstrap(
+	"host-object",
+	["/zig", "build-obj", "host.zig", "-fPIC", "-fcompiler-rt", "-femit-bin=/tmp/out/host.o"].concat(zig_flags),
+	sources(["host.zig", "engine.zig"]).concat([Build.artifact(glue, "roc_platform_abi.zig", ".out/roc_platform_abi.zig")]),
+	"host.o",
+)
+
+host = bootstrap(
+	"host",
+	["/zig", "ar", "rcsD", "/tmp/out/libhost.a", "host.o"],
+	[Build.artifact(host_object, "host.o", "host.o")],
+	"libhost.a",
+)
+
+executor = bootstrap(
+	"executor",
+	["/zig", "build-exe", "executor.zig", "-femit-bin=/tmp/out/six"].concat(zig_flags),
+	sources(["executor.zig", "engine.zig"]),
+	"six",
+)
+
+link_inputs = ["x64musl", "x64v1musl"].map(
+	|target| {
+		dir = "platform/targets/${target}"
+		[Build.artifact(host, "libhost.a", "${dir}/libhost.a"), Build.source("${dir}/crt1.o", "${dir}/crt1.o"), Build.source("${dir}/libc.a", "${dir}/libc.a")]
+	},
+).join()
+
+configurer = bootstrap(
+	"configurer",
+	["/roc", "build", "plan.roc", "--output=/tmp/out/six-configure"],
+	platform_files.concat(sources(["plan.roc"])).concat(link_inputs),
+	"six-configure",
+)
+
 plan = [
+	glue,
+	host_object,
+	host,
+	executor,
+	configurer,
 	generate,
 	server,
 	Build.task("//app:probe", "probe", server_action(["probe"])),

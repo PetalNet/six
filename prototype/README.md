@@ -1,13 +1,12 @@
-# Zig + Roc action-graph spike (throwaway)
+# Six: a self-hosting Linux x86-64 build executor
 
-Question: can a pure, inferred Roc plan describe a **generator → compiler**
-graph with explicit artifact inputs and granular cache reuse, without taking
-over native Cargo workflows? This is a deliberately small Linux x86-64 spike.
+Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
+Use a trusted checkout on a local filesystem with Linux user namespaces,
+`flock`, and atomic directory rename. The executor and server share a store.
 
-Install [Zig 0.16.0](https://ziglang.org/download/),
-[Roc nightly-2026-09-12-220fd47](https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-09-12-220fd47),
-bubblewrap (`bwrap`), and standard `curl`, `tar`, and `sha256sum` utilities.
-Native Cargo/Rust is optional for the direct Cargo example.
+Install Bash, bubblewrap (`bwrap`), curl, GNU tar, xz, zstd, coreutils,
+`cmp` and `flock`. No system Zig or Roc is required. The checks also use
+Python 3.9+, native Cargo/Rust and a C linker.
 
 In an Amp orb, executable [`.agents/setup`](../.agents/setup) installs these
 prerequisites, including native Cargo, and warms the platform and build caches.
@@ -17,6 +16,8 @@ From the repository root:
 
 ```sh
 bash prototype/run.sh          # build or reuse the runtime binary
+bash prototype/run.sh self     # build six with six
+bash prototype/check.sh        # verify bootstrap, CLI contracts and native Cargo
 bash prototype/run.sh internal # run just the generator
 bash prototype/run.sh docs     # build server prerequisite; print docs task graph
 bash prototype/run.sh probe    # expected failure: undeclared private.txt
@@ -40,16 +41,33 @@ cd prototype
 .out/six stop
 ```
 
-The first run downloads a checksum-pinned [Roc platform template
-bundle](https://github.com/lukewilliamboswell/roc-platform-template-zig/releases/tag/1.0.0)
-for its Linux-musl CRT and libc archives, the matching compiler's checksum-pinned
-Zig glue generator, and five native archives identified by
-[`toolchain.lock`](toolchain.lock):
-official Rust compiler, Cargo, and standard-library installers, plus Alpine
-musl and libgcc runtime packages. Each archive is checked against its pinned
-SHA-256 before extraction. The assembled toolchain lives under ignored
-`.out/toolchains/<lockfile-sha256>/root/`; neither Docker/OCI nor a copy of the
-machine's `/usr` is involved. The toolchain is about 580 MB unpacked.
+## The seed builds a sandboxed copy of six
+
+[`provision.sh`](provision.sh) verifies each download against a SHA-256 pin
+before extraction. [`bootstrap.lock`](bootstrap.lock) supplies Zig 0.16.0,
+Roc nightly-2026-09-12-220fd47, its glue generator, and the platform's musl CRT
+and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, the Rust
+standard library, Alpine musl and libgcc. Each lock selects its own read-only
+action root at `.out/toolchains/<lockfile-sha256>/root/`.
+
+1. [`run.sh`](run.sh) uses the pinned tools on the host to compile a temporary
+   seed executor and host archive. This is the trusted stage zero.
+2. The seed runs `build self` with an empty store. Five ordinary sandboxed
+   actions generate the ABI glue, compile the host object, archive it, build
+   the executor and link the configurer. The installer compares the plans from
+   the seed and sandbox-built configurers, then installs the sandbox-built
+   executor and host. It records the output hashes in `.out/stage1.sha256`.
+3. [`check.sh`](check.sh) tests a clean bootstrap, then runs the installed
+   executor against another empty store. All five output hashes must match
+   stage one. A warm rebuild must hit all five entries.
+
+Stop the server before reinstalling after Zig, platform or bootstrap toolchain
+changes. An interrupted installation or mismatched link file fails closed;
+rerun `bash run.sh` to repair it. `plan.roc` edits only require `six build`.
+To reinstall after changing the self-build recipe inside that plan, remove
+`.out/bootstrap.sha256` and rerun `bash run.sh`.
+
+## The Roc app exports values
 
 [`plan.roc`](plan.roc) is a pure application configuration. It imports the
 platform's [`Build`](platform/Build.roc) and [`Cargo`](platform/Cargo.roc)
@@ -64,24 +82,19 @@ The custom [`platform/main.roc`](platform/main.roc) requires
 function. [`host.zig`](host.zig) uses generated ABI layouts, copies values into
 Zig-owned storage, and recursively releases the transferred Roc values. Its
 Roc allocator checks for leaks on every configuration.
-[`run.sh`](run.sh) regenerates glue, builds the host archive, and builds
-[`executor.zig`](executor.zig) into the static `.out/six` executor, which never
-links the app. The executor runs `roc build` to link the host archive with the
-Roc app into **one configurer executable**, `.out/six-configure`. Output is
-human-facing build logging, not a data transport.
 
 ## The executor owns the configurer
 
 Following the configurer/maker split from the
 [June 30 Zig devlog](https://ziglang.org/devlog/2026/#2026-06-30), every build
-goes through the executor. It runs `roc build` on `plan.roc` (about 0.1 s
-warm), then runs `.out/six-configure`, passing the number of an inherited pipe
+goes through the [executor](executor.zig). It verifies the installed link inputs,
+runs the pinned `roc build` on `plan.roc`, then runs `.out/six-configure`, passing the number of an inherited pipe
 descriptor, much as Zig passes `ZIG_PROGRESS` to children. The configurer
 writes the host's Zig-owned copies of the plan to that pipe, copied before the
 Roc values are released; the Roc app never encodes anything, and the
 configurer's stdout and stderr stay human-facing, forwarded with Roc's
 diagnostics from `.out/configure.log`. Configuration runs on the host with the
-caller's environment, like running `roc` directly; only actions are sandboxed.
+executor's environment, like running `roc` directly; only actions are sandboxed.
 There is no in-process build path: the linked Roc executable cannot run
 actions.
 
@@ -100,7 +113,16 @@ Whichever process executes, a server for its lifetime or a one-shot `six build`
 for one build, holds an exclusive lock on `.out/executor.lock`. A second
 one-shot build waits for it, and `six serve` refuses to start while it is held.
 The kernel releases the lock when its holder dies, so after a crash the next
-`six build` or `six serve` proceeds and replaces the stale socket.
+`six build` can proceed. `six serve` replaces any stale socket.
+
+The server creates the Unix socket with mode 0600 and checks the `SXR2`
+protocol version. Each incoming request and each outgoing frame has a two-second
+transfer deadline. Groups are limited to 4 KiB and plans to 16 MiB. The server
+handles one request at a time. A running compiler or action has no wall-clock
+deadline; a stuck tool can still block the queue. The server does not start
+automatically, watch files or reload its own binary.
+
+## Actions consume named artifacts
 
 The runtime selection executes two independently cached actions:
 
@@ -124,10 +146,11 @@ analysis cache, not an action result. The selected group and its prerequisites
 determine which actions run. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
-runs the declared command. Every miss gets fresh output scratch space. Only
-named outputs are copied into `.out/store/<input-key>/<output-name>`; a completion
-receipt is written after successful execution and output collection. This is
-not a hardened concurrent or atomic store.
+runs the declared command. On a miss the executor mounts snapshots of the bytes
+it hashed and gives the action fresh output space. It copies named outputs to
+`.out/store/.pending`, syncs the files, directories and receipt, then publishes
+the whole directory by rename to `.out/store/<input-key>` and syncs the store.
+A failed collection publishes nothing. The next publication clears abandoned staging.
 
 The key includes the task/action specification, toolchain lockfile, a versioned
 execution policy, and framed bytes of each source or dependency artifact. A
@@ -147,29 +170,24 @@ consumes those bytes as-is. Both default workflows print
 Editing `demo/unrelated.txt` leaves both action keys unchanged. Changing the
 template's generated bytes rebuilds generator and compiler; changing only its
 letter case can rebuild the uppercase generator while leaving the compiler
-cached. Changing a compiler-only source leaves the generator cached. This
-spike treats inputs as files capped at 1 MiB, not general filesystem trees.
+cached. Changing a compiler-only source leaves the generator cached. Inputs
+are regular files totaling at most 64 MiB per action.
 Collected outputs must be regular files with no symlinks in their output paths,
 so collection cannot follow a sandbox-created link into the host filesystem.
 
+## Trust and limits
+
 The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
-non-deterministic tools still matter. The unpacked local toolchain cache is
-trusted; checked archive digests do not mean the assembled tree is re-audited
+non-deterministic tools still matter. Six trusts the checkout, local action store
+and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
 on every run. Host tools run the trusted installer scripts during provisioning;
 only the build action is filesystem- and network-isolated. There is no dependency
 resolution, scoped package lockfile, cross-compilation, real docs/test execution,
 remote execution, OS activation, or CI emitter. Everything is Linux x86-64 only.
 
-The server is a spike, not a build server. It serves one request at a time, so
-a client that connects and stalls blocks others; there is no request timeout,
-authentication beyond the socket file's permissions, file watching, or
-automatic start. It reconfigures and re-reads and hashes every declared input
-on each build rather than trusting timestamps, so its reuse across edits comes
-from the on-disk action store, which one-shot builds share; it keeps only the
-analyzed plan and counters in memory. The store lock is advisory and covers
-only executors in this workspace. A server does not reload its own binary:
-after `run.sh` rebuilds `.out/six`, restart it. Roc compiles the app into the
-configurer executable; we do not embed its compiler. Memory-mapping the
-graph is intentionally deferred: its format is explicitly serializable without
-relying on process addresses.
+Keep `.out` private. The advisory lock covers cooperating executors in one
+workspace. Do not share the store across workspaces or use this server as a
+multi-user service. The [GitHub Actions workflow](../.github/workflows/ci.yml)
+runs `bash prototype/check.sh` on GitHub; an Amp-only remote needs a separate
+CI runner to invoke the same command.

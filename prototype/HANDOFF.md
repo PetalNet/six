@@ -1,7 +1,7 @@
 # Continuation context
 
-This is a for-fun, throwaway Zig-engine/Roc-DSL prototype of a Nix alternative,
-not a production build system. Work lives on **`prototype/zig-roc-plan`** in
+Six is a self-hosting Zig executor with a pure Roc build plan for trusted
+Linux x86-64 workspaces. Work lives on **`prototype/zig-roc-plan`** in
 <https://ampcode.com/@lishaduck/six>. Fetch and check out that branch in a fresh
 orb; it has not been merged into the default branch.
 
@@ -14,10 +14,13 @@ Source conversation: <https://ampcode.com/threads/T-01a0e976-68b9-72cc-8b66-d69c
 - [Prior-art research](../research/build-system-prior-art.md): dated primary-source
   comparison. Its conservative unknowns describe the sources reviewed then,
   not a reopening of the user's settled choice of strict Roc evaluation.
-- [Setup](../.agents/setup): executable, idempotent orb bootstrap. It installs
-  Zig 0.16.0 and Roc nightly-2026-09-12-220fd47 plus prerequisites, then builds
-  and warms the prototype. Generated glue, linked platform archives, and caches
-  are ignored and must be regenerated in each fresh environment.
+- [Setup](../.agents/setup): idempotent orb bootstrap. The pinned tools live at
+  `prototype/.out/zig` and `prototype/.out/roc`. Generated glue, linked
+  platform archives, executables and caches are ignored.
+- [Checks](check.sh): `bash prototype/check.sh` runs the maintained CLI tests
+  in disposable workspaces, including the two-stage byte comparison. Use this
+  instead of the historical scratch commands below. Stop `six serve` before
+  changing the executor or reinstalling link inputs.
 
 ## Settled intent
 
@@ -134,9 +137,20 @@ Verified in an orb on 2026-12-20 (sudo available, 4 vCPUs with AVX2):
   v3.20 `APKINDEX` lists the same control checksum, and the whole file matches
   the lock's SHA-256.
 
-Possible next steps, none authorized yet: watch `plan.roc` and declared inputs
-from the server, bound or time out stalled requests, and make the store safe
-for concurrent writers rather than serialized by a lock.
+## Bootstrap and recovery contracts
+
+The `self` group in `plan.roc` uses ordinary actions and a dedicated
+`bootstrap.lock` so compiler pin changes do not invalidate Cargo inputs.
+Keep the host object and archive as separate actions: Zig's `build-lib`
+embeds a random temporary path in the archive. Stage zero uses that command
+only to seed the build; the installed archive comes from `zig ar rcsD`.
+
+The workspace lock protects link installation and action publication. The
+executor checks `.out/link.sha256` before compiling the plan, snapshots the
+bytes hashed for each action, and renames complete output sets into the store.
+The socket is owner-only. The two-second deadlines cover incoming requests
+and outgoing frames, not compiler or action execution. The README describes
+the trust boundary and repair commands.
 
 ## Suggested skills
 

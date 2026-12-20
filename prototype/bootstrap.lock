@@ -1,0 +1,4 @@
+70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+c2ba90f59bedf0b3617c085f5aec7854cf5fe8127a7cdca6d0509c3525a73b78 https://github.com/roc-lang/nightlies/releases/download/nightly-2026-09-12-220fd47/roc_nightly-linux_x86_64-2026-09-12-220fd47.tar.gz
+dd5e3425fdcd60212925a3afe537cc98100f790a45d2699559992c0e56ab129a https://github.com/lukewilliamboswell/roc-platform-template-zig/releases/download/1.0.0/AnZoxzoGPtSGQ15EQh6pBeeaHJ7aizP9MQhK81dES3Uq.tar.zst
+dff9d8a4ea1d11f995b3683aba9e1d6b56b81d6ed123bb225456aaf637c0dba8 https://raw.githubusercontent.com/roc-lang/roc/220fd47/src/glue/src/ZigGlue.roc

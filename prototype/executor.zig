@@ -12,27 +12,34 @@ const socket_path = ".out/executor.sock";
 const lock_path = ".out/executor.lock";
 const configurer_path = ".out/six-configure";
 const configure_log_path = ".out/configure.log";
-const magic = "SXR2";
+const magic = "SXR";
+const version = "2";
+const max_group_bytes = 4096;
 const max_plan_bytes = 16 * 1024 * 1024;
 
-/// Request: magic, kind, u32 group length, group. Response: frames of tag +
+/// Request: magic, ASCII version, kind, u32 group length, group. Response: frames of tag +
 /// u32 length + bytes: 'L' log text, then one 'E' frame with the i32 status.
 const Kind = enum(u8) { build = 'B', status = 'S', stop = 'Q' };
 
 /// Sends one request to a server and streams its log to `out`. Returns null
 /// when no server accepts connections (absent or stale socket).
 fn request(io: std.Io, kind: Kind, group: []const u8, out: *std.Io.Writer) !?i32 {
+    if (group.len > max_group_bytes) return error.BadRequest;
     const address = try std.Io.net.UnixAddress.init(socket_path);
-    const stream = address.connect(io) catch return null;
+    const stream = address.connect(io) catch |err| switch (err) {
+        // Zig 0.16 maps ECONNREFUSED on a stale Unix socket to Unexpected.
+        error.FileNotFound, error.Unexpected => return null,
+        else => return err,
+    };
     defer stream.close(io);
-    var write_buffer: [4096]u8 = undefined;
-    var stream_writer = stream.writer(io, &write_buffer);
-    const w = &stream_writer.interface;
-    w.writeAll(magic) catch return error.ExecutorDisconnected;
-    w.writeByte(@intFromEnum(kind)) catch return error.ExecutorDisconnected;
-    w.writeInt(u32, @intCast(group.len), .little) catch return error.ExecutorDisconnected;
-    w.writeAll(group) catch return error.ExecutorDisconnected;
-    w.flush() catch return error.ExecutorDisconnected;
+    var write_buffer: [9 + max_group_bytes]u8 = undefined;
+    var w = std.Io.Writer.fixed(&write_buffer);
+    try w.writeAll(magic ++ version);
+    try w.writeByte(@intFromEnum(kind));
+    try w.writeInt(u32, @intCast(group.len), .little);
+    try w.writeAll(group);
+    const tx = Transfer.start(io, stream.socket.handle);
+    tx.all(.send, w.buffered()) catch return error.ExecutorDisconnected;
     var read_buffer: [4096]u8 = undefined;
     var stream_reader = stream.reader(io, &read_buffer);
     const r = &stream_reader.interface;
@@ -53,10 +60,55 @@ fn request(io: std.Io, kind: Kind, group: []const u8, out: *std.Io.Writer) !?i32
     }
 }
 
+/// One deadline for the entire request or one outgoing frame, never for a
+/// build. Use nonblocking syscalls: Threaded assumes blocking streams can't
+/// return EAGAIN, which rules out SO_RCVTIMEO and SO_SNDTIMEO.
+const Transfer = struct {
+    io: std.Io,
+    fd: i32,
+    deadline: std.Io.Timestamp,
+
+    fn start(io: std.Io, fd: i32) Transfer {
+        return .{ .io = io, .fd = fd, .deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromSeconds(2)) };
+    }
+
+    fn all(self: Transfer, comptime direction: enum { send, receive }, bytes: if (direction == .send) []const u8 else []u8) !void {
+        const send = direction == .send;
+        var pollfds = [_]linux.pollfd{.{ .fd = self.fd, .events = if (send) linux.POLL.OUT else linux.POLL.IN, .revents = 0 }};
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const ms = std.Io.Timestamp.now(self.io, .awake).durationTo(self.deadline).toMilliseconds();
+            if (ms <= 0) return error.SocketTimeout;
+            const rest = bytes[offset..];
+            const n = if (send)
+                linux.sendto(self.fd, rest.ptr, rest.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0)
+            else
+                linux.recvfrom(self.fd, rest.ptr, rest.len, linux.MSG.DONTWAIT, null, null);
+            switch (linux.errno(n)) {
+                .SUCCESS => {
+                    if (n == 0) return error.EndOfStream;
+                    offset += n;
+                },
+                .INTR => continue,
+                .AGAIN => {
+                    const ready = linux.poll(&pollfds, 1, @intCast(ms));
+                    if (ready == 0) return error.SocketTimeout;
+                    switch (linux.errno(ready)) {
+                        .SUCCESS, .INTR => continue,
+                        else => return error.PollFailed,
+                    }
+                },
+                else => return error.ClientDisconnected,
+            }
+        }
+    }
+};
+
 /// Log sink that frames text for one client. A vanished client must not abort
 /// the build, so send failures only stop forwarding.
 const FrameWriter = struct {
-    stream: std.Io.net.Stream.Writer,
+    io: std.Io,
+    fd: i32,
     interface: std.Io.Writer,
     gone: bool = false,
 
@@ -70,12 +122,19 @@ const FrameWriter = struct {
 
     fn send(self: *FrameWriter, tag: u8, head: []const u8, tail: []const u8) void {
         if (self.gone or head.len + tail.len == 0 and tag == 'L') return;
-        const out = &self.stream.interface;
-        out.writeByte(tag) catch return self.disconnect();
-        out.writeInt(u32, @intCast(head.len + tail.len), .little) catch return self.disconnect();
-        out.writeAll(head) catch return self.disconnect();
-        out.writeAll(tail) catch return self.disconnect();
-        out.flush() catch return self.disconnect();
+        const out = Transfer.start(self.io, self.fd);
+        var header: [5]u8 = undefined;
+        header[0] = tag;
+        std.mem.writeInt(u32, header[1..], @intCast(head.len + tail.len), .little);
+        out.all(.send, &header) catch return self.disconnect();
+        out.all(.send, head) catch return self.disconnect();
+        out.all(.send, tail) catch return self.disconnect();
+    }
+
+    fn finish(self: *FrameWriter, code: i32) void {
+        var status: [4]u8 = undefined;
+        std.mem.writeInt(i32, &status, code, .little);
+        self.send('E', &status, "");
     }
 
     fn disconnect(self: *FrameWriter) void {
@@ -104,14 +163,45 @@ fn succeeded(term: std.process.Child.Term) bool {
     return term == .exited and term.exited == 0;
 }
 
+// The installer publishes this receipt last. Check both CPU variants even
+// when the current CPU only selects one, since the self-build consumes both.
+fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    const receipt = try cwd.readFileAlloc(io, ".out/link.sha256", allocator, .limited(2048));
+    var lines = std.mem.tokenizeScalar(u8, receipt, '\n');
+    const files = [_][]const u8{
+        "bootstrap.lock",
+        "platform/targets/x64musl/crt1.o",
+        "platform/targets/x64musl/libc.a",
+        "platform/targets/x64musl/libhost.a",
+        "platform/targets/x64v1musl/crt1.o",
+        "platform/targets/x64v1musl/libc.a",
+        "platform/targets/x64v1musl/libhost.a",
+    };
+    for (files) |path| {
+        const line = lines.next() orelse return error.IncompleteInstall;
+        if (line.len < 66 or !std.mem.eql(u8, line[66..], path)) return error.IncompleteInstall;
+        const bytes = try cwd.readFileAlloc(io, path, std.heap.page_allocator, .limited(16 * 1024 * 1024));
+        defer std.heap.page_allocator.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        if (!std.mem.eql(u8, line[0..64], &std.fmt.bytesToHex(digest, .lower))) return error.IncompleteInstall;
+    }
+    return std.fmt.allocPrint(allocator, ".out/toolchains/{s}/root/roc", .{receipt[0..64]});
+}
+
 /// Compiles plan.roc into the configurer, runs it with the write end of a
 /// pipe, and decodes the plan it sends. Configuration runs on the host like
 /// `roc build` itself; only actions are sandboxed.
 fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]engine.Task {
+    const roc = installedCompiler(io, allocator) catch |err| {
+        try log.print("Invalid bootstrap installation ({s}); stop the server and run bash run.sh\n", .{@errorName(err)});
+        return error.IncompleteInstall;
+    };
     const log_file = try std.Io.Dir.cwd().createFile(io, configure_log_path, .{});
     defer log_file.close(io);
     var compiler = try std.process.spawn(io, .{
-        .argv = &.{ "roc", "build", "plan.roc", "--output=" ++ configurer_path },
+        .argv = &.{ roc, "build", "plan.roc", "--output=" ++ configurer_path },
         .stdin = .ignore,
         .stdout = .{ .file = log_file },
         .stderr = .{ .file = log_file },
@@ -141,11 +231,17 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
     write_end = null;
     var buffer: [4096]u8 = undefined;
     var reader = plan_pipe.readerStreaming(io, &buffer);
-    const payload = reader.interface.allocRemaining(allocator, .limited(max_plan_bytes));
+    const payload = reader.interface.allocRemaining(allocator, .limited(max_plan_bytes)) catch |err| {
+        // Waiting without draining can deadlock a writer stuck on a full pipe.
+        _ = linux.kill(configurer.id.?, .KILL);
+        _ = try configurer.wait(io);
+        try forwardLog(io, allocator, log);
+        return err;
+    };
     const ok = succeeded(try configurer.wait(io));
     try forwardLog(io, allocator, log);
     if (!ok) return error.ConfigureFailed;
-    return std.json.parseFromSliceLeaky([]engine.Task, allocator, try payload, .{ .allocate = .alloc_always });
+    return std.json.parseFromSliceLeaky([]engine.Task, allocator, payload, .{ .allocate = .alloc_always });
 }
 
 /// Configures and validates a replacement plan before swapping it in; a
@@ -238,56 +334,60 @@ fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, grou
 
 /// Serves one connection. Returns true when the client asked to stop.
 fn handle(io: std.Io, gpa: std.mem.Allocator, state: *State, stream: std.Io.net.Stream) !bool {
-    var read_buffer: [4096]u8 = undefined;
-    var stream_reader = stream.reader(io, &read_buffer);
-    const r = &stream_reader.interface;
-    if (!std.mem.eql(u8, try r.take(magic.len), magic)) return error.BadRequest;
-    const kind = std.enums.fromInt(Kind, try r.takeByte()) orelse return error.BadRequest;
-    const group_length = try r.takeInt(u32, .little);
-    if (group_length > 4096) return error.BadRequest;
-    var group_buffer: [4096]u8 = undefined;
-    const group = group_buffer[0..group_length];
-    try r.readSliceAll(group);
-
-    var write_buffer: [4096]u8 = undefined;
     var log_buffer: [4096]u8 = undefined;
     var frames: FrameWriter = .{
-        .stream = stream.writer(io, &write_buffer),
+        .io = io,
+        .fd = stream.socket.handle,
         .interface = .{ .vtable = &.{ .drain = FrameWriter.drain }, .buffer = &log_buffer },
     };
+    const input = Transfer.start(io, stream.socket.handle);
+    var prefix: [4]u8 = undefined;
+    try input.all(.receive, &prefix);
+    if (!std.mem.startsWith(u8, &prefix, magic)) return error.BadRequest;
+    if (prefix[3] != version[0]) {
+        frames.send('L', "six: unsupported protocol version; expected " ++ magic ++ version ++ "\n", "");
+        frames.finish(1);
+        return error.UnsupportedProtocolVersion;
+    }
+    var header: [5]u8 = undefined;
+    try input.all(.receive, &header);
+    const kind = std.enums.fromInt(Kind, header[0]) orelse return error.BadRequest;
+    const group_length = std.mem.readInt(u32, header[1..], .little);
+    var group_buffer: [max_group_bytes]u8 = undefined;
+    if (group_length > group_buffer.len) return error.BadRequest;
+    const group = group_buffer[0..group_length];
+    try input.all(.receive, group);
     const code = runLogged(io, gpa, state, kind, group, &frames.interface);
-    var status: [4]u8 = undefined;
-    std.mem.writeInt(i32, &status, code, .little);
-    frames.send('E', &status, "");
+    frames.finish(code);
     std.debug.print("six: {s} request{s}{s} -> {d}\n", .{
         @tagName(kind), if (group.len > 0) " " else "", group, code,
     });
     return kind == .stop;
 }
 
-/// Takes the store lock, waiting for another executor when `wait` is set.
-fn lockStore(io: std.Io, wait: bool) !?std.Io.File {
+fn lockStore(io: std.Io) !?std.Io.File {
     try std.Io.Dir.cwd().createDirPath(io, ".out");
     const file = try std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false });
     errdefer file.close(io);
     if (try file.tryLock(io, .exclusive)) return file;
-    if (!wait) {
-        file.close(io);
-        return null;
-    }
-    std.debug.print("six: waiting for another executor to release {s}\n", .{lock_path});
-    try file.lock(io, .exclusive);
-    return file;
+    file.close(io);
+    return null;
 }
 
 fn serve(io: std.Io, gpa: std.mem.Allocator) !void {
     // The kernel releases the lock if this process dies, however it dies.
-    const lock = try lockStore(io, false) orelse return error.ExecutorAlreadyRunning;
+    const lock = try lockStore(io) orelse return error.ExecutorAlreadyRunning;
     defer lock.close(io);
     // Holding the lock means any socket file is stale.
     std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
     const address = try std.Io.net.UnixAddress.init(socket_path);
-    var server = try address.listen(io, .{});
+    var server = blk: {
+        // Restrict the socket from bind onward, then restore the caller's
+        // umask before any builds or subprocesses run.
+        const old = linux.syscall1(.umask, 0o177);
+        defer _ = linux.syscall1(.umask, old);
+        break :blk try address.listen(io, .{});
+    };
     defer {
         server.deinit(io);
         std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
@@ -329,13 +429,20 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     const group = if (args.len == 3) args[2] else if (kind == .build) "runtime" else "";
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
-    if (try request(io, kind, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
-    if (kind != .build) {
-        std.debug.print("six: no executor serving {s}\n", .{socket_path});
-        return 1;
-    }
-    // No server: this process is the executor for one build.
-    const lock = (try lockStore(io, true)).?;
+    // A starting server holds the lock before it listens, and won't release
+    // it until shutdown. Retry both paths instead of blocking on the lock.
+    var waiting = false;
+    const lock = while (true) {
+        if (try request(io, kind, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
+        if (kind != .build) {
+            std.debug.print("six: no executor serving {s}\n", .{socket_path});
+            return 1;
+        }
+        if (try lockStore(io)) |lock| break lock;
+        if (!waiting) std.debug.print("six: waiting for another executor to release {s}\n", .{lock_path});
+        waiting = true;
+        try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+    };
     defer lock.close(io);
     var state: State = .{ .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();

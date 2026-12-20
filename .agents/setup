@@ -10,7 +10,7 @@ fi
 started=$SECONDS
 echo 'Checking system prerequisites...'
 missing=()
-for package in ca-certificates curl tar xz-utils zstd bubblewrap cargo build-essential; do
+for package in ca-certificates curl tar xz-utils zstd bubblewrap cargo build-essential util-linux python3; do
   if [[ $(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true) != 'install ok installed' ]]; then
     missing+=("$package")
   fi
@@ -21,32 +21,6 @@ if (( ${#missing[@]} )); then
 fi
 echo "System prerequisites ready (${SECONDS}s elapsed)."
 
-tools="$HOME/.local/share/six/toolchains"
-mkdir -p "$tools"
-install_tool() (
-  name=$1 directory=$2 url=$3 checksum=$4
-  if [[ ! -x "$tools/$directory/$name" ]]; then
-    echo "Installing $directory..."
-    staging=$(mktemp -d "$tools/.install.XXXXXX")
-    trap 'rm -rf "$staging"' EXIT
-    curl -fL "$url" -o "$staging/archive"
-    echo "$checksum  $staging/archive" | sha256sum -c
-    tar -xf "$staging/archive" -C "$staging"
-    mv -T "$staging/$directory" "$tools/$directory"
-  fi
-  sudo -n ln -sfn "$tools/$directory/$name" "/usr/local/bin/$name"
-)
-
-install_tool zig zig-x86_64-linux-0.16.0 \
-  https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
-  70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
-install_tool roc roc_nightly-linux_x86_64-2026-09-12-220fd47 \
-  https://github.com/roc-lang/nightlies/releases/download/nightly-2026-09-12-220fd47/roc_nightly-linux_x86_64-2026-09-12-220fd47.tar.gz \
-  c2ba90f59bedf0b3617c085f5aec7854cf5fe8127a7cdca6d0509c3525a73b78
-
-export PATH="/usr/local/bin:$PATH"
-zig version
-roc --version
-echo "Toolchains ready (${SECONDS}s elapsed); warming and checking the prototype..."
+echo 'Bootstrapping six and warming the runtime actions...'
 bash prototype/run.sh runtime
 echo "Setup complete ($((SECONDS - started))s)."
