@@ -1,6 +1,6 @@
 import Build
 
-## Private, structured in-process interface to the Zig host.
+## Private, structured interface to the Zig host, which hands the plan to the executor.
 Host := [].{
-	execute! : List(Build.Task) => I32
+	configure! : List(Build.Task) => I32
 }

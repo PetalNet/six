@@ -1,10 +1,11 @@
-// Zig host for the six Roc platform. Generated glue owns the ABI layouts.
+// Zig host for the six Roc platform: the configurer. The executor (`six`)
+// compiles and runs it, then reads the plan from the pipe it was handed.
+// Generated glue owns the ABI layouts.
 const std = @import("std");
 const abi = @import(".out/roc_platform_abi.zig");
 const engine = @import("engine.zig");
-const executor = @import("executor.zig");
 
-const Context = struct { io: std.Io, allocator: std.mem.Allocator, group: []const u8 };
+const Context = struct { io: std.Io, allocator: std.mem.Allocator, plan: std.Io.File };
 var context: *Context = undefined;
 var roc_host: *abi.RocHost = undefined;
 
@@ -58,7 +59,7 @@ fn copyAction(value: abi.AggregateOrRun) !?engine.Action {
     };
 }
 
-fn copyTasks(values: abi.RocList(abi.HostExecuteArg0)) ![]const engine.Task {
+fn copyTasks(values: abi.RocList(abi.HostConfigureArg0)) ![]const engine.Task {
     const tasks = try context.allocator.alloc(engine.Task, values.length);
     for (values.items(), tasks) |value, *task| task.* = .{
         .name = try copyString(value.name),
@@ -72,39 +73,27 @@ fn copyTasks(values: abi.RocList(abi.HostExecuteArg0)) ![]const engine.Task {
     return tasks;
 }
 
-export fn roc_execute(values: abi.RocList(abi.HostExecuteArg0)) callconv(.c) i32 {
+export fn roc_configure(values: abi.RocList(abi.HostConfigureArg0)) callconv(.c) i32 {
     // Hosted calls transfer ownership. Generated recursive teardown handles
     // nested/shared lists, tag payloads, static data, and inline strings.
     defer values.deinit(roc_host);
     const tasks = copyTasks(values) catch |err| {
-        std.debug.print("six: {s}\n", .{@errorName(err)});
+        std.debug.print("six-configure: {s}\n", .{@errorName(err)});
         return 1;
     };
+    // The host, not the app, serializes its Zig-owned copies onto the
+    // executor's private pipe; stdout and stderr stay human-facing.
     var buffer: [4096]u8 = undefined;
-    var stdout = std.Io.File.stdout().writerStreaming(context.io, &buffer);
-    const log = &stdout.interface;
-    // A running executor keeps its process and retained plan across
-    // configuration changes; this configurer only submits the replacement.
-    if (submit(tasks, log)) |status| return status;
-    std.debug.print("six: no executor at {s}; building in-process\n", .{executor.socket_path});
-    engine.execute(context.io, context.allocator, log, tasks, context.group) catch |err| {
-        log.flush() catch {};
-        std.debug.print("six: {s}\n", .{@errorName(err)});
+    var writer = context.plan.writerStreaming(context.io, &buffer);
+    std.json.Stringify.value(tasks, .{}, &writer.interface) catch |err| {
+        std.debug.print("six-configure: {s}\n", .{@errorName(err)});
         return 1;
     };
-    log.flush() catch {};
+    writer.interface.flush() catch |err| {
+        std.debug.print("six-configure: {s}\n", .{@errorName(err)});
+        return 1;
+    };
     return 0;
-}
-
-fn submit(tasks: []const engine.Task, log: *std.Io.Writer) ?i32 {
-    const payload = std.json.Stringify.valueAlloc(context.allocator, tasks, .{}) catch |err| {
-        std.debug.print("six: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    return executor.request(context.io, .plan, context.group, payload, log) catch |err| {
-        std.debug.print("six: {s}\n", .{@errorName(err)});
-        return 1;
-    };
 }
 
 export fn roc_alloc(length: usize, alignment: usize) callconv(.c) ?*anyopaque {
@@ -127,10 +116,15 @@ export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
 }
 
 fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
-    if (argc > 2) {
-        std.debug.print("usage: six [GROUP]\n", .{});
+    const fd = if (argc == 3 and std.mem.eql(u8, std.mem.span(argv[1]), "--plan-fd"))
+        std.fmt.parseInt(std.posix.fd_t, std.mem.span(argv[2]), 10) catch null
+    else
+        null;
+    if (fd == null or fd.? <= 2) {
+        std.debug.print("six-configure is run by the executor; use `.out/six build [GROUP]`\n", .{});
         return 2;
     }
+    const plan: std.Io.File = .{ .handle = fd.?, .flags = .{ .nonblocking = false } };
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var io = std.Io.Threaded.init(arena.allocator(), .{ .async_limit = .nothing });
@@ -138,8 +132,9 @@ fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
     var ctx = Context{
         .io = io.io(),
         .allocator = arena.allocator(),
-        .group = if (argc == 2) std.mem.span(argv[1]) else "runtime",
+        .plan = plan,
     };
+    defer plan.close(ctx.io);
     context = &ctx;
     var roc_gpa: std.heap.DebugAllocator(.{}) = .init;
     var roc_env = abi.RocEnv{ .allocator = roc_gpa.allocator(), .roc_io = abi.RocIo.default() };

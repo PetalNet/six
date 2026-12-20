@@ -5,7 +5,7 @@ platform "six prototype"
 	exposes [Build, Cargo]
 	packages {}
 	provides { "roc_main": main_for_host! }
-	hosted { "roc_execute": Host.execute! }
+	hosted { "roc_configure": Host.configure! }
 	targets: {
 		inputs_dir: "targets/",
 		x64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
@@ -17,4 +17,4 @@ import Cargo
 import Host
 
 main_for_host! : {} => I32
-main_for_host! = |{}| Host.execute!(plan)
+main_for_host! = |{}| Host.configure!(plan)

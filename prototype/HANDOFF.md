@@ -88,18 +88,20 @@ and generated recursive teardown handles nested/shared ownership.
 
 Following the [June 30 Zig devlog](https://ziglang.org/devlog/2026/#2026-06-30)'s
 configurer/maker split (borrowed for process separation, not as a hermeticity
-claim), `.out/six-exec serve` is a separate process that retains the last
-accepted plan and accepts replacement plans from the linked Roc configurer over
-`.out/executor.sock`. The README describes the protocol, recovery behavior, and
-limitations. Unlike Zig's maker, the executor does not spawn or rebuild the
-configurer; the user reruns `roc build` after `plan.roc` edits. The host keeps
-its initialized `std.Io.Threaded` and copy-before-release ownership; the
-executor owns its own initialized `std.Io.Threaded` and checks its allocator
-for leaks on `stop`.
+claim), `.out/six` is the executor and entry point. Each `six build` compiles
+`plan.roc` into `.out/six-configure`, runs it, and reads the plan from an
+inherited pipe; there is no in-process build path. `six serve` keeps one
+executor alive across builds and retains the last accepted plan; without a
+server, `six build` is a one-shot executor. An exclusive `.out/executor.lock`
+serializes executors on the store. The README describes the protocol, recovery
+behavior, and limitations. The configurer keeps the initialized
+`std.Io.Threaded` and copy-before-release ownership; the executor owns its own
+initialized `std.Io.Threaded`, which must receive the process environment or
+spawned `roc` loses `HOME`, and checks its allocator for leaks on exit.
 
 Alpine dropped the pinned `musl-1.2.5-r3.apk` from v3.20 and its mirrors, so
-`toolchain.lock` pins `musl-1.2.5-r4.apk` by a digest recorded on first
-download. The lockfile digest is part of every action key, so toolchains and
+`toolchain.lock` pins `musl-1.2.5-r4.apk`; its SHA-256 matches the
+signature-verified archive (see below). The lockfile digest is part of every action key, so toolchains and
 action caches built from the r3 lock do not carry over.
 
 Verified in an orb on 2026-12-20 (sudo available, 4 vCPUs with AVX2):
@@ -110,25 +112,31 @@ Verified in an orb on 2026-12-20 (sudo available, 4 vCPUs with AVX2):
   unknown-group failure, and native offline `cargo install` behaved as before.
   The refactor left both default action keys unchanged.
 - A scratch end-to-end script (kept outside the repository; not a committed
-  suite) ran 50 checks against one executor PID in a copied workspace: cold
-  builds and demo output through the executor; identical resubmission keeping
-  its generation; `six-exec build` after unrelated, content, case-only, and
-  compiler-only edits with the expected per-action hits and rebuilds; a
-  `plan.roc` env change accepted as generation 2 (2 changed, 4 unchanged) that
-  rebuilt only the compiler, and its revert reusing the original compiler
-  entry; a plan omitting the generator rejected with `UnknownDependency` while
-  generation 3 kept building; the `private.txt` probe failing inside the
-  sandbox with the executor still serving; a malformed request dropped; a
-  killed client's build completing into the cache; `SIGKILL` of the executor
-  mid-build taking its sandbox with it, followed by in-process fallback over
-  the stale socket, a restart that removed it, disk-cache hits, and a
-  leak-free `stop`.
-- `run.sh` rebuilt `six-exec` while an executor was running and submitted
-  through it.
+  suite) ran 56 checks in a copied workspace, mostly against one server PID:
+  cold builds and demo output; identical plans keeping their generation;
+  unrelated, content, case-only, and compiler-only source edits with the
+  expected per-action hits and rebuilds; a `plan.roc` env change picked up by
+  plain `six build` as generation 2 (2 changed, 4 unchanged) that rebuilt only
+  the compiler, and its revert reusing the original compiler entry; a plan
+  omitting the generator rejected with `UnknownDependency` and a Roc type
+  error rejected with its diagnostic forwarded, each keeping generation 3; the
+  `private.txt` probe failing inside the sandbox with the server still
+  serving; a malformed request dropped; a killed client's build completing
+  into the cache; `SIGKILL` of the server mid-build taking its sandbox with
+  it, then a one-shot build over the stale socket, a second concurrent
+  one-shot build waiting on the lock and reusing the first one's results, a
+  restarted server reusing the disk cache, and a leak-free `stop`.
+- `run.sh` rebuilt `.out/six` while a server was running and built through it.
+- `musl-1.2.5-r4.apk` verified against Alpine's
+  `alpine-devel@lists.alpinelinux.org-6165ee59.rsa.pub` (identical copies from
+  alpinelinux.org/keys and the aports GitHub mirror): the signature over the
+  control segment verifies, its `datahash` matches the data segment, the signed
+  v3.20 `APKINDEX` lists the same control checksum, and the whole file matches
+  the lock's SHA-256.
 
-Possible next steps, none authorized yet: let the executor own and re-run the
-configurer, bound or time out stalled requests, and make the store safe for
-concurrent writers.
+Possible next steps, none authorized yet: watch `plan.roc` and declared inputs
+from the server, bound or time out stalled requests, and make the store safe
+for concurrent writers rather than serialized by a lock.
 
 ## Suggested skills
 

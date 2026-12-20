@@ -330,10 +330,3 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try log.flush();
     }
 }
-
-/// One-shot, in-process analysis and build.
-pub fn execute(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, tasks: []const Task, group: []const u8) !void {
-    const plan = try analyze(io, allocator, log, tasks);
-    var stats: Stats = .{};
-    try build(io, allocator, log, &stats, &plan, group);
-}
