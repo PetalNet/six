@@ -27,15 +27,14 @@ fn request(io: std.Io, kind: Kind, group: []const u8, out: *std.Io.Writer) !?i32
     if (group.len > max_group_bytes) return error.BadRequest;
     const address = try std.Io.net.UnixAddress.init(socket_path);
     const stream = address.connect(io) catch |err| switch (err) {
-        // Zig 0.16 maps ECONNREFUSED on a stale Unix socket to Unexpected.
-        error.FileNotFound, error.Unexpected => return null,
+        error.FileNotFound, error.ConnectionRefused => return null,
         else => return err,
     };
     defer stream.close(io);
     var write_buffer: [9 + max_group_bytes]u8 = undefined;
     var w = std.Io.Writer.fixed(&write_buffer);
     try w.writeAll(magic ++ version);
-    try w.writeByte(@intFromEnum(kind));
+    try w.writeByte(@backingInt(kind));
     try w.writeInt(u32, @intCast(group.len), .little);
     try w.writeAll(group);
     const tx = Transfer.start(io, stream.socket.handle);
@@ -171,10 +170,10 @@ fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
     var lines = std.mem.tokenizeScalar(u8, receipt, '\n');
     const files = [_][]const u8{
         "bootstrap.lock",
-        "platform/targets/x64musl/crt1.o",
+        "platform/targets/x64musl/rcrt1.o",
         "platform/targets/x64musl/libc.a",
         "platform/targets/x64musl/libhost.a",
-        "platform/targets/x64v1musl/crt1.o",
+        "platform/targets/x64v1musl/rcrt1.o",
         "platform/targets/x64v1musl/libc.a",
         "platform/targets/x64v1musl/libhost.a",
     };

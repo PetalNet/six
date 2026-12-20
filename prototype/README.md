@@ -44,8 +44,8 @@ cd prototype
 ## The seed builds a sandboxed copy of six
 
 [`provision.sh`](provision.sh) verifies each download against a SHA-256 pin
-before extraction. [`bootstrap.lock`](bootstrap.lock) supplies Zig 0.16.0,
-Roc nightly-2026-09-12-220fd47, its glue generator, and the platform's musl CRT
+before extraction. [`bootstrap.lock`](bootstrap.lock) supplies [Zig 0.17.1](https://github.com/roc-lang/roc/blob/0.1.0/build.zig.zon#L4),
+Roc 0.1.0, its glue generator, and the platform's musl CRT
 and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, the Rust
 standard library, Alpine musl and libgcc. Each lock selects its own read-only
 action root at `.out/toolchains/<lockfile-sha256>/root/`.

@@ -8,7 +8,7 @@ fingerprint() {
 }
 
 link_receipt() {
-  sha256sum bootstrap.lock platform/targets/{x64musl,x64v1musl}/{crt1.o,libc.a,libhost.a} >.out/link.sha256
+  sha256sum bootstrap.lock platform/targets/{x64musl,x64v1musl}/{rcrt1.o,libc.a,libhost.a} >.out/link.sha256
 }
 
 # Stage zero breaks the cycle. Keep its host archive and store separate from
@@ -31,7 +31,7 @@ bootstrap() (
     flags=(-target x86_64-linux-musl -mcpu=baseline -O ReleaseSafe -fstrip)
     "$tools/zig" build-lib host.zig "${flags[@]}" -fPIC -fcompiler-rt -femit-bin=.out/libhost.a
     for target in platform/targets/*; do
-      cp "$tools"/targets/x64musl/{crt1.o,libc.a} .out/libhost.a "$target/"
+      cp "$tools"/targets/x64musl/{rcrt1.o,libc.a} .out/libhost.a "$target/"
     done
     "$tools/zig" build-exe executor.zig "${flags[@]}" -femit-bin=.out/seed
     link_receipt

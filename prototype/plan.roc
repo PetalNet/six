@@ -1,5 +1,5 @@
 # Pure application configuration. The platform owns the host and execution.
-app [plan] { pf: platform "platform/main.roc", roc: "nightly-2026-09-12-220fd47" }
+app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Cargo
@@ -74,7 +74,7 @@ executor = bootstrap(
 link_inputs = ["x64musl", "x64v1musl"].map(
 	|target| {
 		dir = "platform/targets/${target}"
-		[Build.artifact(host, "libhost.a", "${dir}/libhost.a"), Build.source("${dir}/crt1.o", "${dir}/crt1.o"), Build.source("${dir}/libc.a", "${dir}/libc.a")]
+		[Build.artifact(host, "libhost.a", "${dir}/libhost.a"), Build.source("${dir}/rcrt1.o", "${dir}/rcrt1.o"), Build.source("${dir}/libc.a", "${dir}/libc.a")]
 	},
 ).join()
 

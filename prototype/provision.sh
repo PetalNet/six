@@ -20,10 +20,10 @@ assemble() (
     curl --compressed --retry 3 --proto '=https' -fsSL "$url" -o "$archive"
     echo "$checksum  $archive" | sha256sum -c
     case "${url##*/}" in
-      zig-*.tar.xz|roc_*.tar.gz)
+      zig-*.tar.xz|roc-*.tar.gz)
         tar -xf "$archive" -C "$root" --strip-components=1 ;;
       *.tar.zst)
-        tar --zstd -xf "$archive" -C "$root" targets/x64musl/{crt1.o,libc.a} ;;
+        tar --zstd -xf "$archive" -C "$root" targets/x64musl/{rcrt1.o,libc.a} ;;
       ZigGlue.roc) cp "$archive" "$root/" ;;
       *.apk) tar --warning=no-unknown-keyword -xf "$archive" -C "$root" --exclude='.SIGN*' --exclude='.PKGINFO' ;;
       *.tar.xz)

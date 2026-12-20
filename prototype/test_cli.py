@@ -73,7 +73,7 @@ class Six(unittest.TestCase):
         self.assertEqual(warm.count(b'cache hit //six:'), 5)
 
     def test_incomplete_install(self):
-        (self.work / 'platform/targets/x64v1musl/crt1.o').write_bytes(b'incomplete')
+        (self.work / 'platform/targets/x64v1musl/rcrt1.o').write_bytes(b'incomplete')
         self.assertIn('IncompleteInstall', self.cli('build', code=1))
         self.assertFalse((self.out / 'six-configure').exists())
 

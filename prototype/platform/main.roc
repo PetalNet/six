@@ -8,8 +8,8 @@ platform "six prototype"
 	hosted { "roc_configure": Host.configure! }
 	targets: {
 		inputs_dir: "targets/",
-		x64musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
-		x64v1musl: { inputs: ["crt1.o", "libhost.a", app, "libc.a"] },
+		x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+		x64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
 	}
 
 import Build

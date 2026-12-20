@@ -21,10 +21,10 @@ Build := [].{
 	}
 
 	source : Str, Str -> Input
-	source = |source, path| Source({ source, path })
+	source = |src, path| Source({ source: src, path })
 
 	artifact : Task, Str, Str -> Input
-	artifact = |producer, output, path| Artifact({ producer: producer.name, output, path })
+	artifact = |producer, output_name, path| Artifact({ producer: producer.name, output: output_name, path })
 
 	output : Str, Str -> Output
 	output = |name, path| { name, path }
@@ -35,7 +35,7 @@ Build := [].{
 	output_path = |path| "/tmp/out/${path}"
 
 	task : Str, Str, Action -> Task
-	task = |name, group, action| {
+	task = |name, group_name, action| {
 		deps = match action {
 			Aggregate(names) => names
 			Run(spec) => spec.inputs.map(
@@ -45,9 +45,9 @@ Build := [].{
 				},
 			).join()
 		}
-		{ name, group, deps, action, build: "linux-x86_64", host: "linux-x86_64", target: "linux-x86_64" }
+		{ name, group: group_name, deps, action, build: "linux-x86_64", host: "linux-x86_64", target: "linux-x86_64" }
 	}
 
 	group : Str, Str, List(Task) -> Task
-	group = |name, group, dependencies| task(name, group, Aggregate(dependencies.map(|dep| dep.name)))
+	group = |name, group_name, dependencies| task(name, group_name, Aggregate(dependencies.map(|dep| dep.name)))
 }

@@ -14,7 +14,7 @@ Cargo := [].{
 
 	binary : { root : Str, sources : List(Str), inputs : List(Build.Input), env : List(Build.Env), features : List(Str), binary : Str } -> Build.Action
 	binary = |spec| {
-		features = if spec.features.is_empty() [] else ["--features", Str.join_with(spec.features, ",")]
+		features = if (spec.features.is_empty()) [] else ["--features", Str.join_with(spec.features, ",")]
 		command(
 			spec.root,
 			spec.sources,
