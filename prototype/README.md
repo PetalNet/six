@@ -1,6 +1,7 @@
 # Six: a self-hosting Linux x86-64 build executor
 
 Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
+It also builds [local packages](six.json) that discover dependencies at build time.
 Use a trusted checkout on a local filesystem with Linux user namespaces,
 `flock`, and atomic directory rename. The executor and server share a store.
 
@@ -40,6 +41,60 @@ cd prototype
 .out/six status   # pid, plan generation, request and cache counters
 .out/six stop
 ```
+
+## A build can decide what to build next
+
+After `bash prototype/run.sh`, try this from `prototype/`:
+
+```sh
+.out/six package --locked  # build the checked-in graph; run the printed welcome result
+.out/six package --locked  # six cache hits, including both discovery actions
+```
+
+`config` produces the string `"hello"`. The C preprocessor reads that artifact
+in [welcome](packages/welcome/main.c) and requests `hello` at `^1.0.0`.
+The selected `hello` package runs its own scanner, which requests `world`.
+Six builds the selected packages and links a program that prints `Hello, world!`.
+Change `ARRIVING` to `0` in [config.c](packages/config/config.c) and run
+`.out/six package` to get `Goodbye!` without building `hello` or `world`.
+Restore `ARRIVING` to `1` to reuse the original graph.
+
+- `six package` resolves from the workspace without reading or writing `six.lock`.
+- `six lock` runs discovery and its prerequisites, then atomically replaces
+  [six.lock](six.lock) with the reachable package IDs, directories and edges.
+- `six package --locked` checks discovery against those pins. An added compatible
+  release cannot displace a pin. A missing member, moved package or changed edge
+  fails the build. Local source edits remain possible: the lock pins resolution,
+  while action keys track file contents.
+
+All three commands work with `six serve` and share the action store and counters.
+Package requests read manifests directly and leave the server's Roc generation alone.
+
+### Workspace and package contracts
+
+The workspace [six.json](six.json) lists member directories and a root requirement.
+Each member has a [six.json](packages/welcome/six.json) with a unique `name@version`,
+a `build` recipe and optional `dependencies` and `discover`. Names match
+`[a-z][a-z0-9_-]{0,127}`. Versions are numeric `major.minor.patch` releases.
+Each edge selects the highest local match independently. An exact version pins
+all three numbers. A caret allows compatible upgrades: `^1.2.3` stops before
+`2.0.0`, `^0.2.3` before `0.3.0`, and `^0.0.3` matches only `0.0.3`.
+Two consumers may use different releases. Direct dependencies need distinct names.
+
+Recipes give a workspace-relative `toolchain` lock, `argv`, optional `env`
+entries and package-relative `sources`. Six mounts sources at their relative
+paths and direct dependencies at `deps/<name>`. `discover` sees declared
+dependencies and writes `/tmp/out/deps.json`, an array such as
+`[{"name":"world","version":"^0.2.0"}]`. Six sorts the requests by name,
+resolves them recursively and rejects cycles. `build` sees both declared and
+discovered dependencies and writes one file, `/tmp/out/result`. JSON documents
+are limited to 1 MiB and package paths through the graph to 256 levels.
+
+Unlike the [evaluation-time Nix example](https://fzakaria.com/2026/12/12/poor-mans-dynamic-derivations),
+discovery runs as a cached, network-isolated action. Its inputs can come from
+the same build, even with an empty store. A scanner can select workspace packages;
+it cannot supply commands or host paths. Six waits for each scanner and analyzes
+the expanded graph before continuing. It does not emulate a deterministic VM.
 
 ## The seed builds a sandboxed copy of six
 
@@ -182,8 +237,9 @@ bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
 non-deterministic tools still matter. Six trusts the checkout, local action store
 and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
 on every run. Host tools run the trusted installer scripts during provisioning;
-only the build action is filesystem- and network-isolated. There is no dependency
-resolution, scoped package lockfile, cross-compilation, real docs/test execution,
+build and discovery actions are filesystem- and network-isolated. There is no
+registry or remote package fetcher, scoped lockfile, parallel scheduling,
+cross-compilation, real docs/test execution,
 remote execution, OS activation, or CI emitter. Everything is Linux x86-64 only.
 
 Keep `.out` private. The advisory lock covers cooperating executors in one

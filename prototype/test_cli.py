@@ -1,6 +1,7 @@
 """Exercise the installed executor against isolated workspaces and empty stores."""
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import socket
@@ -25,8 +26,9 @@ class Six(unittest.TestCase):
             (self.out / name).symlink_to(ROOT / '.out' / name)
         for name in ('bootstrap.sha256', 'link.sha256'):
             shutil.copy(ROOT / '.out' / name, self.out)
-        for name in ('platform', 'demo', 'generator'):
+        for name in ('platform', 'demo', 'generator', 'packages'):
             shutil.copytree(ROOT / name, self.work / name, ignore=shutil.ignore_patterns('target'))
+        shutil.copy(ROOT / 'six.json', self.work)
         for source in [*ROOT.glob('*.zig'), *ROOT.glob('*.lock'), *ROOT.glob('*.sh'), ROOT / 'plan.roc']:
             shutil.copy(source, self.work)
         self.plan = self.work / 'plan.roc'
@@ -54,6 +56,120 @@ class Six(unittest.TestCase):
                     return server
             time.sleep(0.01)
         self.fail('server did not start with owner-only permissions')
+
+    def test_dynamic_packages(self):
+        self.serve()
+        self.plan.unlink()  # No host configuration or evaluation-time command.
+        cold = self.cli('package')
+        self.assertEqual(cold.count('building '), 6, cold)
+        self.assertNotIn('goodbye@', cold)
+        binary = self.work / cold.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
+        self.assertEqual(subprocess.check_output([binary]), b'Hello, world!\n')
+        warm = self.cli('package', '--locked')
+        self.assertEqual(warm.count('cache hit '), 6, warm)
+        self.assertIn('cache hit discover:hello@1.2.0', warm)
+        self.assertIn('6 cache hits, 6 actions run', self.cli('status'))
+
+        config = self.work / 'packages/config/config.c'
+        original = config.read_text()
+        config.write_text(original + '// same generated selection\n')
+        log = self.cli('package', '--locked')
+        self.assertEqual(log.count('cache hit '), 5, log)
+        self.assertIn('building config@', log)
+
+        config.write_text(original.replace('ARRIVING 1', 'ARRIVING 0'))
+        lock = self.work / 'six.lock'
+        before = lock.read_bytes()
+        stale = self.cli('package', '--locked', code=1)
+        self.assertIn('StaleLock', stale)
+        self.assertNotIn('building welcome@', stale)
+        self.assertEqual(lock.read_bytes(), before)
+        self.assertIn('locked 3 packages', self.cli('lock'))
+        changed = self.cli('package', '--locked')
+        self.assertNotIn('hello@', changed)
+        self.assertNotIn('world@', changed)
+        binary = self.work / changed.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
+        self.assertEqual(subprocess.check_output([binary]), b'Goodbye!\n')
+        config.write_text(original)
+        self.cli('lock')
+        self.assertEqual(lock.read_bytes(), before)
+
+    def test_version_selection_and_pins(self):
+        workspace = self.work / 'six.json'
+        spec = json.loads(workspace.read_text())
+        lock = self.work / 'six.lock'
+        pinned = lock.read_bytes()
+        for version in ['0.2.10', '0.3.0', '0.2.9']:
+            directory = f'packages/world-{version}'
+            spec['members'].append(directory)
+            shutil.copytree(self.work / 'packages/world', self.work / directory)
+            path = self.work / directory / 'six.json'
+            path.write_text(path.read_text().replace('0.2.3', version))
+        spec['members'].reverse()
+        workspace.write_text(json.dumps(spec))
+        # Resolve the same diamond through two independent constraints.
+        path = self.work / 'packages/welcome/six.json'
+        manifest = json.loads(path.read_text())
+        manifest['dependencies'].append({'name': 'world', 'version': '0.2.3'})
+        path.write_text(json.dumps(manifest))
+        self.assertIn('StaleLock', self.cli('package', '--locked', code=1))
+        self.assertEqual(lock.read_bytes(), pinned)
+        self.cli('lock')
+        ids = [p['id'] for p in json.loads(lock.read_text())['packages']]
+        self.assertEqual(ids, ['config@1.0.0', 'world@0.2.3', 'world@0.2.10', 'hello@1.2.0', 'welcome@1.0.0'])
+        manifest['dependencies'].pop()
+        path.write_text(json.dumps(manifest))
+        lock.write_bytes(pinned)
+        log = self.cli('package', '--locked')
+        self.assertIn('after world@0.2.3', log)
+        self.assertIn('cache hit world@0.2.3', log)
+        self.assertNotIn('world@0.2.10', log)
+
+    def test_bad_discovery(self):
+        self.serve()
+        source = self.work / 'packages/hello/message.c'
+        lock = self.work / 'six.lock'
+        pinned = lock.read_bytes()
+        (source.parent / 'private.h').write_text('[]')
+        for output, reason in [
+                ('[{"name":"welcome","version":"1.0.0"}]', 'DependencyCycle'),
+                ('[{"name":"world","version":"^0.3.0"}]', 'UnresolvedPackage'),
+                ('[{"name":"world","version":"0.2.3"},{"name":"world","version":"^0.2.0"}]', 'DuplicateDependency'),
+                ('[{"name":"world","version":"0.2.3","argv":[]}]', 'UnknownField'),
+                ('[{"name":"../world","version":"0.2.3"}]', 'InvalidPackageName'),
+                ('#include "private.h"', 'BuildFailed')]:
+            source.write_text(output)
+            self.assertIn(reason, self.cli('lock', code=1))
+            self.assertEqual(lock.read_bytes(), pinned)
+        source.write_text('[]')
+        self.assertIn('locked 3 packages', self.cli('lock'))
+
+    def test_discovery_order_and_shared_dependency(self):
+        source = self.work / 'packages/hello/message.c'
+        deps = [{'name': 'world', 'version': '^0.2.0'}, {'name': 'config', 'version': '1.0.0'}]
+        source.write_text(json.dumps(deps))
+        self.cli('lock')
+        lock = self.work / 'six.lock'
+        first = lock.read_bytes()
+        entries = json.loads(first)['packages']
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(entries[2]['dependencies'], ['config@1.0.0', 'world@0.2.3'])
+        source.write_text(json.dumps(deps[::-1]))
+        self.cli('lock')
+        self.assertEqual(lock.read_bytes(), first)
+
+    def test_invalid_manifests(self):
+        path = self.work / 'packages/goodbye/six.json'
+        manifest = json.loads(path.read_text())
+        for fields, reason in [({'version': '01.0.0'}, 'InvalidVersion'),
+                               ({'name': 'welcome'}, 'DuplicatePackage'),
+                               ({'name': 'bad/name'}, 'InvalidPackageName'),
+                               ({'typo': True}, 'UnknownField')]:
+            path.write_text(json.dumps({**manifest, **fields}))
+            self.assertIn(reason, self.cli('lock', code=1))
+        path.unlink()
+        path.symlink_to('../hello/six.json')
+        self.assertIn('NonRegularFile', self.cli('package', code=1))
 
     def test_self_build(self):
         # Start with just the source and the pinned toolchain trees. run.sh

@@ -67,7 +67,7 @@ host = bootstrap(
 executor = bootstrap(
 	"executor",
 	["/zig", "build-exe", "executor.zig", "-femit-bin=/tmp/out/six"].concat(zig_flags),
-	sources(["executor.zig", "engine.zig"]),
+	sources(["executor.zig", "engine.zig", "packages.zig"]),
 	"six",
 )
 

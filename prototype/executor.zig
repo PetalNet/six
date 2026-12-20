@@ -7,6 +7,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const engine = @import("engine.zig");
+const packages = @import("packages.zig");
 
 const socket_path = ".out/executor.sock";
 const lock_path = ".out/executor.lock";
@@ -19,7 +20,7 @@ const max_plan_bytes = 16 * 1024 * 1024;
 
 /// Request: magic, ASCII version, kind, u32 group length, group. Response: frames of tag +
 /// u32 length + bytes: 'L' log text, then one 'E' frame with the i32 status.
-const Kind = enum(u8) { build = 'B', status = 'S', stop = 'Q' };
+const Kind = enum(u8) { build = 'B', status = 'S', stop = 'Q', package = 'P', lock = 'L', locked = 'K' };
 
 /// Sends one request to a server and streams its log to `out`. Returns null
 /// when no server accepts connections (absent or stale socket).
@@ -302,19 +303,25 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             state.totals.hits, state.totals.misses,
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
-        .build => {},
+        .build => {
+            try replace(io, gpa, scratch, state, log);
+            try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
+        },
+        .package, .lock, .locked => {},
     }
-    try replace(io, gpa, scratch, state, log);
-    try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
     var stats: engine.Stats = .{};
     defer {
         state.totals.hits += stats.hits;
         state.totals.misses += stats.misses;
     }
-    engine.build(io, scratch, log, &stats, &state.plan.?, group) catch |err| {
-        state.failed += 1;
-        return err;
-    };
+    errdefer state.failed += 1;
+    if (kind == .build) return engine.build(io, scratch, log, &stats, &state.plan.?, group);
+    return packages.run(io, scratch, log, &stats, switch (kind) {
+        .package => .build,
+        .lock => .lock,
+        .locked => .locked,
+        else => unreachable,
+    });
 }
 
 /// Runs one request against `state`, logging errors; returns the exit status.
@@ -421,11 +428,17 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         .stop
     else if (std.mem.eql(u8, name, "build") and args.len <= 3)
         .build
+    else if (std.mem.eql(u8, name, "package") and args.len == 2)
+        .package
+    else if (std.mem.eql(u8, name, "lock") and args.len == 2)
+        .lock
+    else if (std.mem.eql(u8, name, "package") and args.len == 3 and std.mem.eql(u8, args[2], "--locked"))
+        .locked
     else {
-        std.debug.print("usage: six build [GROUP] | serve | status | stop\n", .{});
+        std.debug.print("usage: six build [GROUP] | package [--locked] | lock | serve | status | stop\n", .{});
         return 2;
     };
-    const group = if (args.len == 3) args[2] else if (kind == .build) "runtime" else "";
+    const group = if (kind != .build) "" else if (args.len == 3) args[2] else "runtime";
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     // A starting server holds the lock before it listens, and won't release
@@ -433,7 +446,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8) !u8 {
     var waiting = false;
     const lock = while (true) {
         if (try request(io, kind, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
-        if (kind != .build) {
+        if (kind == .status or kind == .stop) {
             std.debug.print("six: no executor serving {s}\n", .{socket_path});
             return 1;
         }

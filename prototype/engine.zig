@@ -127,7 +127,7 @@ fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
     return .{ .tasks = tasks, .offsets = offsets, .edges = edges, .digest = digest };
 }
 
-fn checkPath(path: []const u8) !void {
+pub fn checkPath(path: []const u8) !void {
     if (std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
@@ -135,7 +135,7 @@ fn checkPath(path: []const u8) !void {
     }
 }
 
-fn requireRegular(io: std.Io, path: []const u8) !void {
+pub fn requireRegular(io: std.Io, path: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     for (path, 0..) |byte, i| {
         if (byte == '/' and (try cwd.statFile(io, path[0..i], .{ .follow_symlinks = false })).kind != .directory)
@@ -341,9 +341,20 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
 
 /// Builds the selected group from an analyzed plan.
 pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8) !void {
+    const results = try allocator.alloc(?[]const u8, plan.tasks.len);
+    @memset(results, null);
+    try buildInto(io, allocator, log, stats, plan, group, results);
+}
+
+/// Within one request, discovery appends tasks without changing prior IDs.
+/// Retain their exact store paths even if a source changes between stages.
+pub fn buildInto(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8, results: []?[]const u8) !void {
     const tasks = plan.tasks;
     const states = try allocator.alloc(u8, tasks.len);
     @memset(states, 0);
+    for (results, states) |result, *state| if (result != null) {
+        state.* = 2;
+    };
     var order: std.ArrayList(usize) = .empty;
     // Only roots in the selected group enter this build. Their transitive
     // prerequisites enter regardless of group (e.g. docs needs the server).
@@ -369,8 +380,6 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try w.writeAll("\n");
     }
     try w.flush();
-    const results = try allocator.alloc(?[]const u8, tasks.len);
-    @memset(results, null);
     for (order.items) |i| {
         const task = tasks[i];
         if (task.action) |action| results[i] = try runAction(io, allocator, log, stats, plan, results, task, action);

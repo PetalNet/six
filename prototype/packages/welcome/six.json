@@ -1,0 +1,17 @@
+{
+  "name": "welcome",
+  "version": "1.0.0",
+  "dependencies": [{"name": "config", "version": "1.0.0"}],
+  "discover": {
+    "toolchain": "bootstrap.lock",
+    "argv": ["/zig", "cc", "-E", "-P", "-DSCAN", "main.c", "-o", "/tmp/out/deps.json"],
+    "env": [{"name": "HOME", "value": "/tmp"}, {"name": "ZIG_LIB_DIR", "value": "/lib"}],
+    "sources": ["main.c"]
+  },
+  "build": {
+    "toolchain": "bootstrap.lock",
+    "argv": ["/zig", "cc", "-target", "x86_64-linux-musl", "main.c", "-o", "/tmp/out/result"],
+    "env": [{"name": "HOME", "value": "/tmp"}, {"name": "ZIG_LIB_DIR", "value": "/lib"}],
+    "sources": ["main.c"]
+  }
+}
