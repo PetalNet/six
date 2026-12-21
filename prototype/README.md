@@ -73,6 +73,44 @@ identical sources produce the same action keys in every clone. `six fetch`
 fills the toolchain and source caches; `six package --frozen` never downloads
 and asks for `six fetch` when a toolchain is missing.
 
+### Adopt a pnpm project
+
+In a repository with `package.json` and a pnpm 9 or 10 `pnpm-lock.yaml`:
+
+```sh
+six import pnpm   # writes six.json, node.lock and the .gitignore entry
+six lock          # fetches and verifies every tarball
+six package --locked
+```
+
+The import turns each locked package into a download pinned by its npm
+`integrity`, unpacked at `node_modules/.pnpm/<id>/node_modules/<name>` as pnpm
+would, and each dependency edge into a `links` entry. The sandbox creates
+those symlinks, so Node resolves every package's dependencies from its real
+path, exactly as with pnpm's isolated layout. Optional packages for other
+platforms are dropped; actions run on Linux x86-64 with musl. Without a
+`six.json`, the import starts a root package from `package.json` whose
+recipe runs `tsc` if TypeScript is a dependency. Edit `build.argv` and
+`sources` to match the project's build. Rerunning the import after
+`pnpm install` replaces only entries under `node_modules`.
+
+For example, `lishaduck/tsdown-js-dts-repro` builds with this recipe, and the
+result matches `pnpm exec tsdown --no-attw` byte for byte, using Rolldown's
+native musl binding from its tarball:
+
+```json
+"argv": ["/usr/local/bin/node", "node_modules/tsdown/dist/run.mjs", "--no-attw", "--out-dir", "/tmp/out/result"],
+"sources": ["package.json", "tsconfig.json", "tsdown.config.ts", "src", "node_modules"]
+```
+
+The import reads the lockfile's root importer, `.`; pnpm workspaces with
+several importers are not supported yet. It refuses
+`link:` and `file:` dependencies and `patchedDependencies`, never runs install
+scripts, and creates no `node_modules/.bin` entries, so recipes name a
+package's script file. `node.lock` provides no shell, so tools that spawn
+`/bin/sh`, such as tsdown's ATTW check, fail. Tarballs come from
+`registry.npmjs.org` unless the lockfile records a `tarball` URL.
+
 `six add NAME@VERSION` adds a direct dependency to the local workspace root
 package. The release must be available in the workspace or its pinned registry.
 For example, in `prototype/`, `six add world@^0.2.0` makes `world` available
@@ -205,6 +243,12 @@ Each edge selects the highest matching release independently. An exact version p
 all three numbers. A caret allows compatible upgrades: `^1.2.3` stops before
 `2.0.0`, `^0.2.3` before `0.3.0`, and `^0.0.3` matches only `0.0.3`.
 Two consumers may use different releases. Direct dependencies need distinct names.
+
+A manifest may also list `links`, symlinks such as
+`{"path": "node_modules/zod", "target": ".pnpm/zod@3.24.1/node_modules/zod"}`.
+A recipe source that names or contains a link's `path` creates it inside the
+sandbox with its relative `target`; keys cover both strings, and the host never
+follows them.
 
 Recipes give a workspace-relative `toolchain` lock, `argv`, optional `env`
 entries and package-relative `sources`, each a file or a directory. Six mounts

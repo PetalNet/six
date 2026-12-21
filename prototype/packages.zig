@@ -2,6 +2,7 @@
 //! commands and paths; a scanner can request names and versions, nothing else.
 const std = @import("std");
 const engine = @import("engine.zig");
+const pnpm = @import("pnpm.zig");
 const Str = []const u8;
 const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
@@ -43,6 +44,8 @@ const Manifest = struct {
     name: Str,
     version: Str,
     downloads: []const Download = &.{},
+    /// Symlinks that recipes see, such as a `node_modules` layout.
+    links: []const Link = &.{},
     dependencies: []const Requirement = &.{},
     discover: ?Recipe = null,
     build: Recipe,
@@ -126,13 +129,13 @@ const Download = struct {
         var entries = std.tar.Iterator.init(&gzip.reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
         var budget: u64 = 1024 * 1024 * 1024;
         while (try entries.next()) |entry| {
-            var name = std.mem.trimEnd(u8, entry.name, "/");
-            while (std.mem.startsWith(u8, name, "./")) name = name[2..];
-            for (0..self.strip orelse 0) |_| {
-                const slash = std.mem.indexOfScalar(u8, name, '/') orelse name.len;
-                name = name[@min(slash + 1, name.len)..];
-            }
-            if (name.len == 0 or std.mem.eql(u8, name, ".")) {
+            // Like tar, treat `.` and empty components as no-ops, never `..`.
+            var parts: std.ArrayList(Str) = .empty;
+            var it = std.mem.tokenizeScalar(u8, entry.name, '/');
+            while (it.next()) |part| if (!std.mem.eql(u8, part, ".")) try parts.append(a, part);
+            const strip = @min(self.strip orelse 0, parts.items.len);
+            const name = try std.mem.join(a, "/", parts.items[strip..]);
+            if (name.len == 0) {
                 if (entry.kind == .directory) continue;
                 return error.ArchiveEntryOutsideStrip;
             }
@@ -147,7 +150,14 @@ const Download = struct {
                     budget -= entry.size;
                     if (std.fs.path.dirname(name)) |parent| try root.createDirPath(io, parent);
                     const permissions: std.Io.File.Permissions = if (entry.mode & 0o100 != 0) .executable_file else .default_file;
-                    const file = try root.createFile(io, name, .{ .exclusive = true, .permissions = permissions });
+                    // As with tar, a repeated entry replaces the earlier file.
+                    const file = root.createFile(io, name, .{ .exclusive = true, .permissions = permissions }) catch |err| switch (err) {
+                        error.PathAlreadyExists => replace: {
+                            try root.deleteFile(io, name);
+                            break :replace try root.createFile(io, name, .{ .exclusive = true, .permissions = permissions });
+                        },
+                        else => return err,
+                    };
                     defer file.close(io);
                     var write_buffer: [64 * 1024]u8 = undefined;
                     var writer = file.writerStreaming(io, &write_buffer);
@@ -218,6 +228,8 @@ const Download = struct {
         if (self.unpack != null) try self.extract(io, a, log);
     }
 };
+const Link = struct { path: Str, target: Str };
+
 const Recipe = struct {
     toolchain: Str,
     argv: []const Str,
@@ -228,6 +240,10 @@ const Requirement = struct {
     name: Str,
     version: Str,
 };
+
+fn covers(source: Str, path: Str) bool {
+    return std.mem.startsWith(u8, path, source) and (path.len == source.len or path[source.len] == '/');
+}
 
 fn checkName(name: Str) !void {
     if (name.len == 0 or name.len > 128 or !std.ascii.isLower(name[0])) return error.InvalidPackageName;
@@ -311,15 +327,19 @@ const Package = struct {
         for (recipe.sources) |source| {
             try engine.checkPath(source);
             if (std.mem.startsWith(u8, source, "deps/") or std.mem.eql(u8, source, "deps")) return error.ReservedInputPath;
-            // A download's path, or a directory holding download paths, mounts
-            // those downloads in place of any local files.
+            // A download or link path, or a directory holding them, mounts
+            // those in place of any local files.
             var pinned = false;
             for (self.manifest.downloads) |download| {
-                const inside = std.mem.startsWith(u8, download.path, source) and
-                    download.path.len > source.len and download.path[source.len] == '/';
-                if (!inside and !std.mem.eql(u8, download.path, source)) continue;
+                if (!covers(source, download.path)) continue;
                 pinned = true;
                 try inputs.append(a, .{ .path = download.path, .source = try download.sourcePath(a), .digest = try download.identity(a) });
+            }
+            for (self.manifest.links) |link| {
+                if (!covers(source, link.path)) continue;
+                try engine.checkPath(link.path);
+                pinned = true;
+                try inputs.append(a, .{ .path = link.path, .link = link.target });
             }
             if (pinned) continue;
             if (self.remote) return error.UnpinnedRegistrySource;
@@ -576,7 +596,12 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     errdefer cwd.deleteDir(io, ".out") catch {};
     try create(io, "six.json", try jsonBytes(a, Workspace{ .root = req, .members = &.{"app"} }));
     errdefer cwd.deleteFile(io, "six.json") catch {};
-    // Keep the private store out of version control, extending an existing ignore file.
+    try ignoreStore(io, a);
+}
+
+/// Keeps the private store out of version control, extending an existing ignore file.
+fn ignoreStore(io: std.Io, a: Allocator) !void {
+    const cwd = std.Io.Dir.cwd();
     const ignore = cwd.readFileAlloc(io, ".gitignore", a, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => return create(io, ".gitignore", ".out/\n"),
         else => return err,
@@ -589,6 +614,60 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     defer file.close(io);
     const separator = if (ignore.len > 0 and ignore[ignore.len - 1] != '\n') "\n" else "";
     try file.writePositionalAll(io, try std.mem.concat(a, u8, &.{ separator, ".out/\n" }), ignore.len);
+}
+
+/// Writes a pnpm lockfile's packages into the `six.json` package here as
+/// pinned tarballs and links under `node_modules`, keeping everything else.
+/// Without a manifest, it starts one from `package.json` that runs `tsc`.
+pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
+    const cwd = std.Io.Dir.cwd();
+    try engine.requireRegular(io, "pnpm-lock.yaml");
+    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)), ".");
+    var manifest = if (cwd.access(io, "six.json", .{})) |_| try readJson(Manifest, io, a, log, "six.json") else |_| blk: {
+        const Info = struct { name: Str = "app", version: Str = "0.0.0" };
+        const info = std.json.parseFromSliceLeaky(Info, a, try cwd.readFileAlloc(io, "package.json", a, .limited(1024 * 1024)), .{ .ignore_unknown_fields = true }) catch Info{};
+        // npm names such as @scope/pkg become scope-pkg.
+        var name: std.ArrayList(u8) = .empty;
+        for (info.name) |c| {
+            if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_') try name.append(a, std.ascii.toLower(c)) else if (c == '/' and name.items.len > 0) try name.append(a, '-');
+        }
+        while (name.items.len > 0 and !std.ascii.isLower(name.items[0])) _ = name.orderedRemove(0);
+        if (checkName(name.items)) |_| {} else |_| name = .fromOwnedSlice(try a.dupe(u8, "app"));
+        var sources: std.ArrayList(Str) = .empty;
+        for ([_]Str{ "package.json", "tsconfig.json", "src" }) |path| if (cwd.access(io, path, .{})) |_| try sources.append(a, path) else |_| {};
+        try sources.append(a, "node_modules");
+        const tsc = for (found.direct) |dep| {
+            if (std.mem.eql(u8, dep, "typescript")) break true;
+        } else false;
+        break :blk Manifest{
+            .name = name.items,
+            .version = if (parseVersion(info.version)) |_| info.version else |_| "0.0.0",
+            .build = .{
+                .toolchain = "node.lock",
+                .argv = if (tsc)
+                    &.{ "/usr/local/bin/node", "node_modules/typescript/lib/tsc.js", "--outDir", "/tmp/out/result" }
+                else
+                    &.{ "/usr/local/bin/node", "-e", "throw new Error('Set build.argv in six.json')" },
+                .env = &.{.{ .name = "HOME", .value = "/tmp" }},
+                .sources = sources.items,
+            },
+        };
+    };
+    var downloads: std.ArrayList(Download) = .empty;
+    for (manifest.downloads) |d| if (!covers("node_modules", d.path)) try downloads.append(a, d);
+    for (found.downloads) |d| try downloads.append(a, .{ .path = d.path, .url = d.url, .integrity = d.integrity, .unpack = d.unpack, .strip = d.strip });
+    var links: std.ArrayList(Link) = .empty;
+    for (manifest.links) |l| if (!covers("node_modules", l.path)) try links.append(a, l);
+    for (found.links) |l| try links.append(a, .{ .path = l.path, .target = l.target });
+    manifest.downloads = downloads.items;
+    manifest.links = links.items;
+    var staged = try cwd.createFileAtomic(io, "six.json", .{ .replace = true });
+    defer staged.deinit(io);
+    try staged.file.writeStreamingAll(io, try jsonBytes(a, manifest));
+    try staged.replace(io);
+    if (cwd.access(io, "node.lock", .{})) |_| {} else |_| try create(io, "node.lock", @embedFile("node.lock"));
+    try ignoreStore(io, a);
+    try log.print("imported {d} npm packages and {d} links from pnpm-lock.yaml into six.json; run six lock\n", .{ found.downloads.len, found.links.len });
 }
 
 pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform) !void {

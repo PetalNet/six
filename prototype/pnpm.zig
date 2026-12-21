@@ -1,0 +1,232 @@
+//! Reads a pnpm v9 lockfile into pinned npm tarballs and sandbox symlinks
+//! that reproduce pnpm's isolated `node_modules` layout, without running
+//! pnpm or any install scripts. Only the YAML subset pnpm writes is parsed.
+const std = @import("std");
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+
+pub const Download = struct { path: Str, url: Str, integrity: Str, unpack: Str = "tar.gz", strip: u8 = 1 };
+pub const Link = struct { path: Str, target: Str };
+pub const Layout = struct { downloads: []Download, links: []Link, direct: []Str };
+
+// Actions run on Node's musl build for Linux x86-64.
+const platform = .{ .os = "linux", .cpu = "x64", .libc = "musl" };
+
+const Dep = struct { name: Str, ref: Str, optional: bool };
+const Info = struct { integrity: ?Str = null, tarball: ?Str = null, supported: bool = true };
+const Snapshot = struct { deps: std.ArrayList(Dep) = .empty };
+
+fn unquote(text: Str) Str {
+    const t = std.mem.trim(u8, text, " ");
+    if (t.len >= 2 and (t[0] == '\'' or t[0] == '"') and t[t.len - 1] == t[0]) return t[1 .. t.len - 1];
+    return t;
+}
+
+/// Splits `key: value`, where a quoted key may contain ": ".
+fn entry(body: Str) !struct { Str, Str } {
+    if (body[0] == '\'' or body[0] == '"') {
+        const end = std.mem.indexOfScalarPos(u8, body, 1, body[0]) orelse return error.InvalidPnpmLock;
+        if (end + 1 >= body.len or body[end + 1] != ':') return error.InvalidPnpmLock;
+        return .{ body[1..end], std.mem.trim(u8, body[end + 2 ..], " ") };
+    }
+    const colon = std.mem.indexOf(u8, body, ": ") orelse if (body[body.len - 1] == ':') body.len - 1 else return error.InvalidPnpmLock;
+    return .{ body[0..colon], std.mem.trim(u8, body[colon + 1 ..], " ") };
+}
+
+/// Whether a `[a, '!b']` platform list admits `want`.
+fn admits(list: Str, want: Str) bool {
+    var positive = false;
+    var listed = false;
+    var items = std.mem.tokenizeScalar(u8, std.mem.trim(u8, list, "[] "), ',');
+    while (items.next()) |raw| {
+        const item = unquote(raw);
+        if (item.len > 0 and item[0] == '!') {
+            if (std.mem.eql(u8, item[1..], want)) return false;
+        } else {
+            positive = true;
+            if (std.mem.eql(u8, item, want)) listed = true;
+        }
+    }
+    return !positive or listed;
+}
+
+/// `name@version` from a snapshot key that may carry `(peer@x)` suffixes.
+fn release(key: Str) Str {
+    return key[0 .. std.mem.indexOfScalar(u8, key, '(') orelse key.len];
+}
+
+fn packageName(id: Str) !Str {
+    const at = std.mem.lastIndexOfScalar(u8, id, '@') orelse return error.InvalidPnpmLock;
+    if (at == 0) return error.InvalidPnpmLock;
+    return id[0..at];
+}
+
+/// The snapshot a dependency reference selects. An alias refers to another
+/// package by its full `name@version`.
+fn target(a: Allocator, dep: Dep) !Str {
+    if (std.mem.startsWith(u8, dep.ref, "link:") or std.mem.startsWith(u8, dep.ref, "file:")) return error.UnsupportedPnpmDependency;
+    const at = std.mem.lastIndexOfScalar(u8, release(dep.ref), '@');
+    if (at != null and at.? > 0) return dep.ref;
+    return std.fmt.allocPrint(a, "{s}@{s}", .{ dep.name, dep.ref });
+}
+
+/// pnpm-style directory name for a snapshot under `node_modules/.pnpm`.
+fn flat(a: Allocator, key: Str) !Str {
+    var out: std.ArrayList(u8) = .empty;
+    for (key, 0..) |c, i| switch (c) {
+        '/', ':' => try out.append(a, '+'),
+        '(' => if (i == 0 or key[i - 1] != ')') try out.append(a, '_'),
+        ')' => if (i + 1 < key.len and key[i + 1] == '(') try out.append(a, '_'),
+        else => try out.append(a, c),
+    };
+    if (out.items.len <= 120) return out.items;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(key, &digest, .{});
+    return std.fmt.allocPrint(a, "{s}_{s}", .{ out.items[0..80], std.fmt.bytesToHex(digest, .lower)[0..32] });
+}
+
+/// `count` levels of `../` followed by `rest`.
+fn up(a: Allocator, count: usize, rest: Str) !Str {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..count) |_| try out.appendSlice(a, "../");
+    try out.appendSlice(a, rest);
+    return out.items;
+}
+
+pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
+    var packages: std.StringHashMapUnmanaged(Info) = .empty;
+    var snapshots: std.StringHashMapUnmanaged(Snapshot) = .empty;
+    var direct: std.ArrayList(Dep) = .empty;
+    var section: enum { other, importers, packages, snapshots } = .other;
+    var selected = false;
+    var group: ?bool = null; // optional dependency group, when collecting
+    var dep_name: ?Str = null;
+    var info: ?*Info = null;
+    var snapshot: ?*Snapshot = null;
+    var version_seen = false;
+
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r ");
+        const body = std.mem.trimStart(u8, line, " ");
+        // Block lists only hold values Six ignores, such as transitivePeerDependencies.
+        if (body.len == 0 or body[0] == '#' or std.mem.startsWith(u8, body, "- ")) continue;
+        const indent = line.len - body.len;
+        const key, const value = try entry(body);
+        switch (indent) {
+            0 => {
+                section = if (std.mem.eql(u8, key, "importers")) .importers else if (std.mem.eql(u8, key, "packages")) .packages else if (std.mem.eql(u8, key, "snapshots")) .snapshots else .other;
+                if (std.mem.eql(u8, key, "lockfileVersion") and !std.mem.startsWith(u8, unquote(value), "9.")) return error.UnsupportedPnpmLockVersion;
+                if (std.mem.eql(u8, key, "lockfileVersion")) version_seen = true;
+                if (std.mem.eql(u8, key, "patchedDependencies")) return error.UnsupportedPnpmPatches;
+            },
+            2 => switch (section) {
+                .importers => {
+                    selected = std.mem.eql(u8, key, importer);
+                    group = null;
+                },
+                .packages => info = (try packages.getOrPutValue(a, key, .{})).value_ptr,
+                .snapshots => {
+                    snapshot = (try snapshots.getOrPutValue(a, key, .{})).value_ptr;
+                    group = null;
+                },
+                .other => {},
+            },
+            4 => switch (section) {
+                .importers => if (selected) {
+                    group = if (std.mem.eql(u8, key, "optionalDependencies")) true else if (std.mem.eql(u8, key, "dependencies") or std.mem.eql(u8, key, "devDependencies")) false else null;
+                },
+                .packages => if (info) |pkg| {
+                    if (std.mem.eql(u8, key, "resolution")) {
+                        var fields = std.mem.tokenizeSequence(u8, std.mem.trim(u8, value, "{} "), ", ");
+                        while (fields.next()) |field| {
+                            const name, const val = try entry(field);
+                            if (std.mem.eql(u8, name, "integrity")) pkg.integrity = unquote(val);
+                            if (std.mem.eql(u8, name, "tarball")) pkg.tarball = unquote(val);
+                        }
+                    }
+                    inline for (.{ "os", "cpu", "libc" }) |field| {
+                        if (std.mem.eql(u8, key, field) and !admits(value, @field(platform, field))) pkg.supported = false;
+                    }
+                },
+                .snapshots => group = if (std.mem.eql(u8, key, "optionalDependencies")) true else if (std.mem.eql(u8, key, "dependencies")) false else null,
+                .other => {},
+            },
+            6 => switch (section) {
+                .importers => dep_name = if (selected and group != null) key else null,
+                .snapshots => if (group) |optional| try snapshot.?.deps.append(a, .{ .name = key, .ref = unquote(value), .optional = optional }),
+                else => {},
+            },
+            8 => if (section == .importers and std.mem.eql(u8, key, "version")) {
+                if (dep_name) |name| try direct.append(a, .{ .name = name, .ref = unquote(value), .optional = group.? });
+            },
+            else => {},
+        }
+    }
+    if (!version_seen) return error.UnsupportedPnpmLockVersion;
+
+    var downloads: std.ArrayList(Download) = .empty;
+    var links: std.ArrayList(Link) = .empty;
+    var names: std.ArrayList(Str) = .empty;
+    var queue: std.ArrayList(Str) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+
+    // Optional packages for other platforms are dropped, as pnpm skips them.
+    const Resolve = struct {
+        fn edge(al: Allocator, pkgs: *std.StringHashMapUnmanaged(Info), dep: Dep) !?Str {
+            const key = try target(al, dep);
+            const pkg = pkgs.get(release(key)) orelse return error.MissingPnpmPackage;
+            if (dep.optional and !pkg.supported) return null;
+            return key;
+        }
+    };
+    for (direct.items) |dep| {
+        const key = try Resolve.edge(a, &packages, dep) orelse continue;
+        const levels = std.mem.count(u8, dep.name, "/");
+        try links.append(a, .{
+            .path = try std.fmt.allocPrint(a, "node_modules/{s}", .{dep.name}),
+            .target = try up(a, levels, try std.fmt.allocPrint(a, ".pnpm/{s}/node_modules/{s}", .{ try flat(a, key), try packageName(release(key)) })),
+        });
+        try names.append(a, dep.name);
+        if ((try seen.getOrPut(a, key)).found_existing) continue;
+        try queue.append(a, key);
+    }
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const key = queue.items[head];
+        const id = release(key);
+        const name = try packageName(id);
+        const pkg = packages.get(id) orelse return error.MissingPnpmPackage;
+        const dir = try std.fmt.allocPrint(a, "node_modules/.pnpm/{s}/node_modules", .{try flat(a, key)});
+        const tarball = pkg.tarball orelse try std.fmt.allocPrint(a, "https://registry.npmjs.org/{s}/-/{s}-{s}.tgz", .{
+            name, name[if (std.mem.indexOfScalar(u8, name, '/')) |slash| slash + 1 else 0..], id[name.len + 1 ..],
+        });
+        try downloads.append(a, .{
+            .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }),
+            .url = tarball,
+            .integrity = pkg.integrity orelse return error.UnpinnedPnpmPackage,
+        });
+        const snap = snapshots.get(key) orelse Snapshot{};
+        for (snap.deps.items) |dep| {
+            if (std.mem.eql(u8, dep.name, name)) continue;
+            const child = try Resolve.edge(a, &packages, dep) orelse continue;
+            try links.append(a, .{
+                .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, dep.name }),
+                .target = try up(a, 2 + std.mem.count(u8, dep.name, "/"), try std.fmt.allocPrint(a, "{s}/node_modules/{s}", .{ try flat(a, child), try packageName(release(child)) })),
+            });
+            if ((try seen.getOrPut(a, child)).found_existing) continue;
+            try queue.append(a, child);
+        }
+    }
+    std.mem.sort(Download, downloads.items, {}, struct {
+        fn lessThan(_: void, l: Download, r: Download) bool {
+            return std.mem.lessThan(u8, l.path, r.path);
+        }
+    }.lessThan);
+    std.mem.sort(Link, links.items, {}, struct {
+        fn lessThan(_: void, l: Link, r: Link) bool {
+            return std.mem.lessThan(u8, l.path, r.path);
+        }
+    }.lessThan);
+    return .{ .downloads = downloads.items, .links = links.items, .direct = names.items };
+}

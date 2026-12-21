@@ -518,6 +518,15 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         std.debug.print("initialized {s} in app/; run six package --locked\n", .{args[2]});
         return 0;
     }
+    if (std.mem.eql(u8, name, "import") and args.len == 3 and std.mem.eql(u8, args[2], "pnpm")) {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var buffer: [4096]u8 = undefined;
+        var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+        try packages.importPnpm(io, arena.allocator(), &stdout.interface);
+        try stdout.interface.flush();
+        return 0;
+    }
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
         if (windows) return error.ServerUnavailableOnWindows;
         try enterWorkspace(io, gpa, false);
@@ -555,7 +564,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     else if (std.mem.eql(u8, name, "package") and std.mem.eql(u8, option, "--frozen"))
         (if (target != null) .cross_frozen else .frozen)
     else {
-        std.debug.print("usage: six init NAME | add NAME@VERSION | build [GROUP] | package [--locked|--frozen] [--target PLATFORM] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
+        std.debug.print("usage: six init NAME | import pnpm | add NAME@VERSION | build [GROUP] | package [--locked|--frozen] [--target PLATFORM] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
         return 2;
     };
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;

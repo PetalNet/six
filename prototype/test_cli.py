@@ -279,6 +279,142 @@ class Six(unittest.TestCase):
             (project / 'six.json').write_text(json.dumps(manifest))
             self.assertIn('InvalidChecksum', self.cli('package', cwd=project, env=env, code=1))
 
+    def test_pnpm_import(self):
+        def tarball(files):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as tar:
+                for name, body in files.items():
+                    info = tarfile.TarInfo('package/' + name)
+                    info.size = len(body)
+                    tar.addfile(info, io.BytesIO(body))
+            return data.getvalue()
+
+        files = {}
+        _, env, base, _ = self.https(files)
+        releases = {'a@1.0.0': 'a', '@s/b@2.0.0': 'b', 'c-musl@1.0.0': 'musl', 'c-glibc@1.0.0': 'glibc', 'win@1.0.0': 'win'}
+        meta = {'c-musl@1.0.0': "\n    libc: [musl]", 'c-glibc@1.0.0': "\n    libc: [glibc]", 'win@1.0.0': "\n    os: [win32]\n    cpu: ['!arm']"}
+        packages = []
+        for release, text in releases.items():
+            url = f'/{release.replace("/", "+")}.tgz'
+            files[url] = tarball({'index.txt': text.encode(), './extra/./note.txt': b'dot components\n'})
+            sri = 'sha512-' + base64.b64encode(hashlib.sha512(files[url]).digest()).decode()
+            packages.append(f"  '{release}':\n    resolution: {{integrity: {sri}, tarball: {base}{url}}}{meta.get(release, '')}\n")
+        lock = textwrap.dedent("""\
+            lockfileVersion: '9.0'
+
+            settings:
+              autoInstallPeers: true
+
+            importers:
+
+              .:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: 1.0.0(@s/b@2.0.0)
+                  bee:
+                    specifier: npm:@s/b@^2
+                    version: '@s/b@2.0.0'
+                optionalDependencies:
+                  win:
+                    specifier: ^1.0.0
+                    version: 1.0.0
+
+            packages:
+
+            """) + '\n'.join(packages) + textwrap.dedent("""
+            snapshots:
+
+              a@1.0.0(@s/b@2.0.0):
+                dependencies:
+                  '@s/b': 2.0.0
+                optionalDependencies:
+                  c-glibc: 1.0.0
+                  c-musl: 1.0.0
+                transitivePeerDependencies:
+                  - supports-color
+
+              '@s/b@2.0.0': {}
+
+              c-glibc@1.0.0: {}
+
+              c-musl@1.0.0: {}
+
+              win@1.0.0: {}
+            """)
+        project = self.work / 'pnpm'
+        project.mkdir()
+        subprocess.run(['git', 'init', '-q', project], check=True)
+        (project / 'pnpm-lock.yaml').write_text(lock)
+        (project / 'package.json').write_text(json.dumps({'name': '@me/App', 'version': '1.2.3'}))
+        self.assertIn('imported 3 npm packages and 4 links', self.cli('import', 'pnpm', cwd=project))
+        manifest = json.loads((project / 'six.json').read_text())
+        self.assertEqual((manifest['name'], manifest['version'], manifest['build']['toolchain']), ('me-app', '1.2.3', 'node.lock'))
+        self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node.lock').read_bytes())
+        self.assertEqual((project / '.gitignore').read_text(), '.out/\n')
+        pnpm = 'node_modules/.pnpm/'
+        self.assertEqual([d['path'] for d in manifest['downloads']], [
+            pnpm + '@s+b@2.0.0/node_modules/@s/b', pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/a', pnpm + 'c-musl@1.0.0/node_modules/c-musl'])
+        self.assertEqual({l['path']: l['target'] for l in manifest['links']}, {
+            'node_modules/a': '.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a',
+            'node_modules/bee': '.pnpm/@s+b@2.0.0/node_modules/@s/b',
+            pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/@s/b': '../../../@s+b@2.0.0/node_modules/@s/b',
+            pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/c-musl': '../../c-musl@1.0.0/node_modules/c-musl',
+        })
+
+        # Resolve the way Node does: a package's dependencies sit beside its real path.
+        (project / 'check.c').write_text(textwrap.dedent("""\
+            #include <stdio.h>
+            #include <stdlib.h>
+            #include <string.h>
+            static void cat(FILE *out, const char *path, size_t hide) {
+              char line[64] = "missing";
+              FILE *f = fopen(path, "r");
+              if (f) {
+                if (!fgets(line, sizeof line, f)) line[0] = 0;
+                line[strcspn(line, "\\n")] = 0;
+                fclose(f);
+              }
+              fprintf(out, "%s: %s\\n", path + hide, line);
+            }
+            int main(void) {
+              FILE *out = fopen("/tmp/out/result", "w");
+              char real[4096], path[4200];
+              cat(out, "node_modules/a/index.txt", 0);
+              cat(out, "node_modules/bee/index.txt", 0);
+              if (!realpath("node_modules/a", real)) return 1;
+              for (const char **dep = (const char *[]){"@s/b", "c-musl", "c-glibc", 0}; *dep; dep++) {
+                snprintf(path, sizeof path, "%s/../%s/index.txt", real, *dep);
+                cat(out, path, sizeof "/tmp/work/node_modules/.pnpm" - 1);
+              }
+              cat(out, "node_modules/win/index.txt", 0);
+              cat(out, "node_modules/a/extra/note.txt", 0);
+              return 0;
+            }
+            """))
+        shutil.copy(ROOT / 'bootstrap.lock', project)
+        manifest['build'] = {'toolchain': 'bootstrap.lock', 'sources': ['check.c', 'node_modules'],
+                             'env': [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}],
+                             'argv': ['/zig', 'run', '-target', 'x86_64-linux-musl', '-lc', 'check.c']}
+        (project / 'six.json').write_text(json.dumps(manifest))
+        self.cli('lock', cwd=project, env=env)
+        log = self.cli('package', '--frozen', cwd=project)
+        result = project / log.split('artifact me-app@1.2.3/result: ')[1].splitlines()[0]
+        self.assertEqual(result.read_text().splitlines(), [
+            'node_modules/a/index.txt: a', 'node_modules/bee/index.txt: b',
+            '/a@1.0.0_@s+b@2.0.0/node_modules/a/../@s/b/index.txt: b',
+            '/a@1.0.0_@s+b@2.0.0/node_modules/a/../c-musl/index.txt: musl',
+            '/a@1.0.0_@s+b@2.0.0/node_modules/a/../c-glibc/index.txt: missing',
+            'node_modules/win/index.txt: missing', 'node_modules/a/extra/note.txt: dot components'])
+
+        # Re-importing keeps the edited recipe and replaces only node_modules.
+        self.cli('import', 'pnpm', cwd=project)
+        self.assertEqual(json.loads((project / 'six.json').read_text()), manifest)
+        (project / 'pnpm-lock.yaml').write_text(lock.replace("  '@s/b@2.0.0': {}", "  '@s/b@2.0.0':\n    dependencies:\n      x: link:../x"))
+        self.assertIn('UnsupportedPnpmDependency', self.cli('import', 'pnpm', cwd=project, code=1))
+        (project / 'pnpm-lock.yaml').write_text(lock.replace("lockfileVersion: '9.0'", "lockfileVersion: '6.0'"))
+        self.assertIn('UnsupportedPnpmLockVersion', self.cli('import', 'pnpm', cwd=project, code=1))
+
     def test_https_sources(self):
         payload = b'"from HTTPS"\n'
         server, env, base, requests = self.https({'/message.c': payload})

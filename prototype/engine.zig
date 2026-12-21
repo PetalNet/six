@@ -31,6 +31,9 @@ pub const Input = struct {
     /// before publishing. Keys use it instead of the bytes, and the action
     /// mounts the source in place instead of a snapshot.
     digest: ?[]const u8 = null,
+    /// A relative symlink created inside the sandbox, such as a package
+    /// manager's layout. Only sandboxed tools resolve it; the host never does.
+    link: ?[]const u8 = null,
     producer: ?[]const u8 = null,
     output: ?[]const u8 = null,
 };
@@ -367,6 +370,15 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const inner, const outer = if (previous.path.len > input.path.len) .{ previous.path, input.path } else .{ input.path, previous.path };
             if (std.mem.startsWith(u8, inner, outer) and inner[outer.len] == '/') return error.OverlappingInputPath;
         }
+        if (input.link) |target| {
+            if (input.source != null or input.producer != null or input.digest != null) return error.InvalidInput;
+            if (target.len == 0 or target[0] == '/' or std.mem.indexOfScalar(u8, target, 0) != null) return error.InvalidLink;
+            hashBytes(&hash, "link");
+            hashBytes(&hash, target);
+            trees[i] = null;
+            contents[i] = &.{};
+            continue;
+        }
         if (input.digest) |digest| {
             const source = input.source orelse return error.InvalidInput;
             try checkPath(source);
@@ -465,6 +477,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     for (action.inputs, trees, contents, 0..) |input, entry, blobs, i| {
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
         const tree = entry orelse {
+            if (input.link) |target| {
+                try command.appendSlice(allocator, &.{ "--symlink", target, destination });
+                continue;
+            }
             const pinned = input.source.?;
             try command.appendSlice(allocator, &.{ "--ro-bind", if (windows) pinned else try std.fs.path.join(allocator, &.{ root, pinned }), destination });
             continue;
