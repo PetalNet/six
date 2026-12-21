@@ -21,6 +21,6 @@
     "toolchain": "node.lock",
     "argv": ["/usr/local/bin/node", "typescript/lib/tsc.js", "--project", "tsconfig.json"],
     "env": [{"name": "HOME", "value": "/tmp"}],
-    "sources": ["tsconfig.json", "src", "typescript", "node_modules/zod"]
+    "sources": ["tsconfig.json", "src", "typescript", "node_modules"]
   }
 }

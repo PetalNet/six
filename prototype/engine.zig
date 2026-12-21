@@ -27,6 +27,10 @@ pub const Platform = enum {
 pub const Input = struct {
     path: []const u8,
     source: ?[]const u8 = null,
+    /// Identity of an immutable source in `.out/sources`, which Six verified
+    /// before publishing. Keys use it instead of the bytes, and the action
+    /// mounts the source in place instead of a snapshot.
+    digest: ?[]const u8 = null,
     producer: ?[]const u8 = null,
     output: ?[]const u8 = null,
 };
@@ -352,7 +356,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const cwd = std.Io.Dir.cwd();
     var inputs = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer inputs.deinit();
-    const trees = try allocator.alloc(Tree, action.inputs.len);
+    const trees = try allocator.alloc(?Tree, action.inputs.len);
     const contents = try allocator.alloc([]const []const u8, action.inputs.len);
     var remaining: usize = 64 * 1024 * 1024;
     for (action.inputs, 0..) |input, i| {
@@ -362,6 +366,18 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             // A mount inside another read-only mount has nowhere to go.
             const inner, const outer = if (previous.path.len > input.path.len) .{ previous.path, input.path } else .{ input.path, previous.path };
             if (std.mem.startsWith(u8, inner, outer) and inner[outer.len] == '/') return error.OverlappingInputPath;
+        }
+        if (input.digest) |digest| {
+            const source = input.source orelse return error.InvalidInput;
+            try checkPath(source);
+            if (!std.mem.startsWith(u8, source, ".out/sources/")) return error.InvalidInput;
+            const kind = (try statEntry(io, source)).kind;
+            if (kind != .file and kind != .directory) return error.NonRegularFile;
+            hashBytes(&hash, "pinned");
+            hashBytes(&hash, digest);
+            trees[i] = null;
+            contents[i] = &.{};
+            continue;
         }
         const path = if (input.source) |source| blk: {
             if (input.producer != null or input.output != null) return error.InvalidInput;
@@ -446,7 +462,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try cwd.deleteTree(io, snapshots);
     try cwd.createDirPath(io, snapshots);
     defer cwd.deleteTree(io, snapshots) catch {};
-    for (action.inputs, trees, contents, 0..) |input, tree, blobs, i| {
+    for (action.inputs, trees, contents, 0..) |input, entry, blobs, i| {
+        const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
+        const tree = entry orelse {
+            const pinned = input.source.?;
+            try command.appendSlice(allocator, &.{ "--ro-bind", if (windows) pinned else try std.fs.path.join(allocator, &.{ root, pinned }), destination });
+            continue;
+        };
         const source = try std.fmt.allocPrint(allocator, "{s}/{d}", .{ snapshots, i });
         if (tree.directory) try cwd.createDirPath(io, source);
         for (tree.files, blobs) |file, bytes| {
@@ -455,7 +477,6 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const permissions: std.Io.File.Permissions = if (file.executable) .executable_file else .default_file;
             try cwd.writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
         }
-        const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
         try command.appendSlice(allocator, &.{ "--ro-bind", if (windows) source else try std.fs.path.join(allocator, &.{ root, source }), destination });
     }
     try command.appendSlice(allocator, &.{

@@ -66,6 +66,12 @@ const Download = struct {
         return std.fmt.allocPrint(a, ".out/sources/{s}-{d}", .{ self.sha256, self.strip orelse 0 });
     }
 
+    /// Names the verified bytes, and the unpacked tree derived from them.
+    fn identity(self: Download, a: Allocator) !Str {
+        if (self.unpack) |format| return std.fmt.allocPrint(a, "sha256:{s} {s} strip={d} unpack-v1", .{ self.sha256, format, self.strip orelse 0 });
+        return std.fmt.allocPrint(a, "sha256:{s}", .{self.sha256});
+    }
+
     fn same(self: Download, other: Download) bool {
         return std.mem.eql(u8, self.path, other.path) and std.mem.eql(u8, self.url, other.url) and
             std.mem.eql(u8, self.sha256, other.sha256) and (self.strip orelse 0) == (other.strip orelse 0) and
@@ -268,18 +274,27 @@ const Package = struct {
         }
         if (self.remote and !std.mem.eql(u8, recipe.toolchain, "bootstrap.lock") and
             !std.mem.eql(u8, recipe.toolchain, "toolchain.lock")) return error.UnknownRegistryToolchain;
-        const inputs = try a.alloc(engine.Input, recipe.sources.len + deps.len);
-        for (recipe.sources, 0..) |source, i| {
+        var inputs: std.ArrayList(engine.Input) = .empty;
+        for (recipe.sources) |source| {
             try engine.checkPath(source);
             if (std.mem.startsWith(u8, source, "deps/") or std.mem.eql(u8, source, "deps")) return error.ReservedInputPath;
-            const path = for (self.manifest.downloads) |download| {
-                if (std.mem.eql(u8, download.path, source)) break try download.sourcePath(a);
-            } else if (self.remote) return error.UnpinnedRegistrySource else try std.fmt.allocPrint(a, "{s}/{s}", .{ self.dir, source });
-            inputs[i] = .{ .path = source, .source = path };
+            // A download's path, or a directory holding download paths, mounts
+            // those downloads in place of any local files.
+            var pinned = false;
+            for (self.manifest.downloads) |download| {
+                const inside = std.mem.startsWith(u8, download.path, source) and
+                    download.path.len > source.len and download.path[source.len] == '/';
+                if (!inside and !std.mem.eql(u8, download.path, source)) continue;
+                pinned = true;
+                try inputs.append(a, .{ .path = download.path, .source = try download.sourcePath(a), .digest = try download.identity(a) });
+            }
+            if (pinned) continue;
+            if (self.remote) return error.UnpinnedRegistrySource;
+            try inputs.append(a, .{ .path = source, .source = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.dir, source }) });
         }
-        for (deps, inputs[recipe.sources.len..]) |id, *input| {
+        for (deps) |id| {
             const name = id[0..std.mem.indexOfScalar(u8, id, '@').?];
-            input.* = .{ .path = try std.fmt.allocPrint(a, "deps/{s}", .{name}), .producer = id, .output = "result" };
+            try inputs.append(a, .{ .path = try std.fmt.allocPrint(a, "deps/{s}", .{name}), .producer = id, .output = "result" });
         }
         const argv = try a.dupe(Str, recipe.argv);
         var output = native;
@@ -299,7 +314,7 @@ const Package = struct {
                 .toolchain = if (std.mem.eql(u8, recipe.toolchain, "bootstrap.lock")) bootstrap_lock else recipe.toolchain,
                 .argv = argv,
                 .env = recipe.env,
-                .inputs = inputs,
+                .inputs = inputs.items,
                 .outputs = if (discovery) &.{.{ .name = "deps.json", .path = "deps.json" }} else &.{.{ .name = "result", .path = "result" }},
             },
         };
