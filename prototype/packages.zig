@@ -423,7 +423,7 @@ const Package = struct {
 
     /// A workspace-relative path inside a local package; "." is the root.
     fn local(self: Package, a: Allocator, path: Str) !Str {
-        return if (std.mem.eql(u8, self.dir, ".")) path else std.fs.path.join(a, &.{ self.dir, path });
+        return if (std.mem.eql(u8, self.dir, ".")) path else std.mem.join(a, "/", &.{ self.dir, path });
     }
 
     fn task(self: Package, io: std.Io, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str, target: engine.Platform) !engine.Task {
