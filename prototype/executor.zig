@@ -339,9 +339,9 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
     }
     errdefer state.failed += 1;
     if (kind == .build) return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group);
-    const target = switch (kind) {
+    const target: ?engine.Platform = switch (kind) {
         .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch => std.meta.stringToEnum(engine.Platform, group) orelse return error.UnsupportedTarget,
-        else => engine.default_target,
+        else => null,
     };
     const task = kind == .task or kind == .task_locked or kind == .task_frozen;
     return packages.run(io, scratch, log, &stats, state.jobs, switch (kind) {

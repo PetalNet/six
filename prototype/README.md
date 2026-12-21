@@ -144,8 +144,10 @@ changes the registry digest.
 `six.exe` manages the workspace, lockfile and cache on Windows. It uses
 Windows system curl for downloads. On a cache miss it runs the scanner or
 compiler inside bubblewrap in the default WSL2 distribution. There is no
-unsandboxed fallback. The default target is Windows, so the root recipe
-needs a `{target}` argument. Roc plans and the server require Linux.
+unsandboxed fallback. A root recipe with a `{target}` argument builds for
+Windows by default. A recipe without one, such as a Node build, produces the
+same Linux output as on Linux and shares its cache entries. Roc plans and the
+server require Linux.
 
 Use a local drive accessible to WSL2. In the default distribution, install
 the Linux prerequisites above and enable unprivileged user namespaces for
@@ -197,7 +199,7 @@ Put `{target}` in a build recipe argument, as in
 [welcome](packages/welcome/six.json) or `-Dtarget={target}` in the
 [Lua example](examples/lua/lua/six.json). Six substitutes the Zig target triple,
 such as `x86_64-windows-gnu` or `aarch64-linux-musl`. The root
-recipe must opt in for a foreign target. Dependencies without the placeholder
+recipe must opt in for an explicit foreign `--target`. Dependencies without the placeholder
 stay native so data and build tools can be reused. Scanners always run on the
 host. Six does not run foreign executables or infer compiler flags.
 

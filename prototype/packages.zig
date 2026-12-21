@@ -732,7 +732,7 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
     try log.print("six.json now reads pnpm-lock.yaml: {d} npm packages and {d} links; run six lock\n", .{ found.downloads.len, found.links.len });
 }
 
-pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform, task_name: ?Str) !void {
+pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, requested: ?engine.Platform, task_name: ?Str) !void {
     const cwd = std.Io.Dir.cwd();
     // A root six.json without `root` is the workspace's only package.
     const top = try readJson(std.json.Value, io, a, log, "six.json");
@@ -796,7 +796,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         .tasks = try .initCapacity(a, capacity),
         .registry = workspace.registry,
         .offline = offline,
-        .target = target,
+        .target = requested orelse engine.default_target,
         .scheduler = &scheduler,
         .scanners = try a.alloc(?*Package, capacity),
         .discovery_only = discovery_only,
@@ -806,11 +806,13 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         if (try resolver.pins.fetchPut(a, entry.id, entry) != null) return error.StaleLock;
     };
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
-    if (target != native and (!discovery_only or target != engine.default_target)) {
-        for (root.manifest.build.argv) |arg| {
-            if (std.mem.indexOf(u8, arg, "{target}") != null) break;
-        } else return error.RootRecipeMissingTarget;
-    }
+    // A root recipe without {target} builds the same Linux output on every
+    // host, so only an explicit --target other than Linux rejects it.
+    for (root.manifest.build.argv) |arg| {
+        if (std.mem.indexOf(u8, arg, "{target}") != null) break;
+    } else if (requested == null) {
+        resolver.target = native;
+    } else if (requested.? != native) return error.RootRecipeMissingTarget;
     const original = root.declared;
     if (add) |spec| {
         if (root.remote) return error.RegistryRootReadOnly;
