@@ -40,7 +40,13 @@ pub const Input = struct {
     producer: ?[]const u8 = null,
     output: ?[]const u8 = null,
 };
-pub const Output = struct { name: []const u8, path: []const u8 };
+pub const Output = struct {
+    name: []const u8,
+    path: []const u8,
+    /// A directory under /tmp/work bound to this output, for tools that write
+    /// beside their sources, such as a `dist` build.
+    mount: ?[]const u8 = null,
+};
 pub const Env = struct { name: []const u8, value: []const u8 };
 pub const Action = struct {
     toolchain: []const u8,
@@ -444,6 +450,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     for (action.outputs, 0..) |output, i| {
         try checkPath(output.name);
         try checkPath(output.path);
+        if (output.mount) |dir| try checkPath(dir);
         if (std.mem.eql(u8, output.name, ".complete") or std.mem.startsWith(u8, output.name, ".complete/"))
             return error.InvalidOutputName;
         for (action.outputs[0..i]) |previous| {
@@ -533,6 +540,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         // A private copy, so tools may write beside their sources.
         try command.appendSlice(allocator, &.{ "--bind", if (windows) source else try std.fs.path.join(allocator, &.{ root, source }), destination });
     }
+    // After the inputs, so an output directory shadows a copied source.
+    for (action.outputs) |output| if (output.mount) |dir| {
+        // bwrap in WSL reads this path, so it uses `/` on Windows too.
+        const host = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work, output.path });
+        try cwd.createDirPath(io, host);
+        try command.appendSlice(allocator, &.{ "--bind", if (windows) host else try std.fs.path.join(allocator, &.{ root, host }), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
+    };
     try command.appendSlice(allocator, &.{
         "--bind", output_dir, "/tmp/out", "--chdir", "/tmp/work", "--clearenv",
     });

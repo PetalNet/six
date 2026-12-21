@@ -78,9 +78,10 @@ and asks for `six fetch` when a toolchain is missing.
 In a repository with `package.json` and a pnpm 9 or 10 `pnpm-lock.yaml`:
 
 ```sh
-six import pnpm   # points six.json at pnpm-lock.yaml; adds node.lock and .gitignore
-six lock          # fetches and verifies every tarball
-six package --locked
+six import pnpm        # writes six.json, node.lock and .gitignore
+six lock               # fetches and verifies every tarball
+six package --locked   # runs the build script
+six run lint --locked  # runs any other package.json script
 ```
 
 The import sets `"pnpm": "pnpm-lock.yaml"` in the root package's `six.json`.
@@ -89,49 +90,52 @@ package into a download pinned by its npm `integrity`, unpacked at
 `node_modules/.pnpm/<id>/node_modules/<name>` as pnpm would, and each
 dependency edge into a link. The sandbox creates those symlinks, so Node
 resolves every package's dependencies from its real path, exactly as with
-pnpm's isolated layout. Optional packages for other platforms are dropped;
-actions run on Linux x86-64 with musl. The lockfile stays the source of truth:
-after `pnpm add` or `pnpm update`, run `six lock`, and `--locked` rejects a
-lockfile that changed since. Without a `six.json`, the import starts a root
-package from `package.json` whose recipe runs `tsc` if TypeScript is a
-dependency. Edit `build.argv` and `sources` to match the project's build.
+pnpm's isolated layout. Each importer's `node_modules/.bin` links the
+executables its direct dependencies declare in `package.json`. Optional
+packages for other platforms are dropped; actions run on Linux x86-64 with
+musl. The lockfile stays the source of truth: after `pnpm add` or
+`pnpm update`, run `six lock`, and `--locked` rejects a lockfile that changed
+since.
 
-For example, `lishaduck/tsdown-js-dts-repro` builds with this recipe, and the
-result matches `pnpm exec tsdown` byte for byte, using Rolldown's native musl
-binding from its tarball. tsdown's ATTW check runs `npm pack` through busybox
-`sh`:
+Without a `six.json`, the import starts a root package from `package.json`.
+The `build` script becomes the build recipe, and its `dist` directory becomes
+the result. Every other script becomes a task whose result is its standard
+output. Scripts run with busybox `sh`, `node_modules/.bin` on `PATH`, and every
+top-level entry as a source except `.git`, `dist`, names `.gitignore` lists,
+and Six's own files. When
+`.nvmrc` or `.node-version` names an exact version, `node.lock` pins that Node
+release from `unofficial-builds.nodejs.org` by its published SHA-256.
 
-```json
-"argv": ["/usr/local/bin/node", "node_modules/tsdown/dist/run.mjs", "--out-dir", "/tmp/out/result"],
-"env": [{"name": "HOME", "value": "/tmp"}, {"name": "PATH", "value": "/usr/local/bin:/usr/bin:/bin"}],
-"sources": ["package.json", "tsconfig.json", "tsdown.config.ts", "src", "node_modules"]
-```
+A recipe's `"output"` names a directory, such as `dist`, that the tool writes
+in place of copying it from the sources. Six publishes it as the result and
+never touches the checkout's copy.
 
-A cached type check for the same project is one more task:
-
-```json
-"tasks": {"typecheck": {"toolchain": "node.lock", "stdout": true,
-  "argv": ["/usr/local/bin/node", "node_modules/typescript/lib/tsc.js", "--noEmit"],
-  "env": [{"name": "HOME", "value": "/tmp"}],
-  "sources": ["package.json", "tsconfig.json", "src", "node_modules"]}}
-```
+When `packageManager` pins pnpm with a hash, as in
+`"pnpm@10.27.0+sha512.<hex>"`, that pnpm tarball is mounted and linked into
+`node_modules/.bin`, so tools such as turbo can run member scripts through it.
+The import sets `pnpm_config_verify_deps_before_run=false`, because Six
+installs `node_modules` and pnpm must not reinstall it.
 
 In a pnpm workspace, the import lays out every importer's `node_modules`, links
-`workspace:` dependencies to the other member's directory, lists those
-`node_modules` directories under `ignore` so a local install never leaks in,
-and adds the members' top-level directory, such as `packages`, to the sources.
-For `lishaduck/deputy`, 20 importers become 561 tarballs and 1,194 links, and
-`tsc -b` in the sandbox reports exactly the errors it reports after
-`pnpm install --ignore-scripts`. Those errors come from members whose `dist`
-only the repository's `prepare` build creates; Six does not run lifecycle
-scripts or chain member builds into one another yet.
+`workspace:` dependencies to the other member's directory, and lists those
+`node_modules` directories under `ignore` so a local install never leaks in.
 
-The import refuses
-`link:` and `file:` dependencies inside packages and `patchedDependencies`, never runs install
-scripts, and creates no `node_modules/.bin` entries, so recipes name a
-package's script file. `node.lock` includes busybox, so tools that spawn
-`/bin/sh` or `npm` work when the recipe sets `PATH`, as the import's recipe
-does. Tarballs come from
+Two repositories show the result from a fresh clone, with no edits after
+`six import pnpm`:
+
+- `lishaduck/tsdown-js-dts-repro`: the build fails on the same ATTW
+  resolution error that native `tsdown` reports, which is the bug the
+  repository reproduces. With `tsdown --no-attw`, `dist` matches the native
+  build byte for byte, using Rolldown's native musl binding from its tarball.
+- `lishaduck/deputy`: 20 importers become 561 tarballs and 1,194 links.
+  `six run prepare` runs `turbo run typegen build` on Node 25.2.1 from
+  `.nvmrc`, and all 24 turbo tasks succeed. `six run typecheck` reports the
+  same 150 `tsc -b` errors as native `tsc -b` after
+  `pnpm install --ignore-scripts`. Those errors come from members whose `dist`
+  only `prepare` creates, and one task's result is not an input to another.
+
+The import refuses `link:` and `file:` dependencies inside packages and
+`patchedDependencies`, and never runs install scripts. Tarballs come from
 `registry.npmjs.org` unless the lockfile records a `tarball` URL.
 
 `six add NAME@VERSION` adds a direct dependency to the local workspace root
@@ -150,7 +154,9 @@ compiler inside bubblewrap in the default WSL2 distribution. There is no
 unsandboxed fallback. A root recipe with a `{target}` argument builds for
 Windows by default. A recipe without one, such as a Node build, produces the
 same Linux output as on Linux and shares its cache entries. Roc plans and the
-server require Linux.
+server require Linux. `node_modules/.bin` links run their targets directly, so
+they rely on WSL reporting files on the Windows drive as executable, which
+drvfs does by default.
 
 Use a local drive accessible to WSL2. In the default distribution, install
 the Linux prerequisites above and enable unprivileged user namespaces for
@@ -284,7 +290,8 @@ dependencies and writes `/tmp/out/deps.json`, an array such as
 `[{"name":"world","version":"^0.2.0"}]`. Six sorts the requests by name,
 resolves them recursively and rejects cycles. `build` sees both declared and
 discovered dependencies and writes `/tmp/out/result`, a file or a directory
-such as an install prefix. A recipe with `"stdout": true` saves the tool's
+such as an install prefix, or the directory a recipe's `"output"` names. A
+recipe with `"stdout": true` saves the tool's
 standard output as that result, or as a scanner's `deps.json`, which suits
 checks such as `tsc --noEmit` that write nothing else; a failing check prints
 it. The root package can name more recipes under `tasks`, and

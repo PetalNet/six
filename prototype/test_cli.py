@@ -292,11 +292,16 @@ class Six(unittest.TestCase):
         files = {}
         _, env, base, _ = self.https(files)
         releases = {'a@1.0.0': 'a', '@s/b@2.0.0': 'b', 'c-musl@1.0.0': 'musl', 'c-glibc@1.0.0': 'glibc', 'win@1.0.0': 'win'}
-        meta = {'c-musl@1.0.0': "\n    libc: [musl]", 'c-glibc@1.0.0': "\n    libc: [glibc]", 'win@1.0.0': "\n    os: [win32]\n    cpu: ['!arm']"}
+        meta = {'c-musl@1.0.0': "\n    libc: [musl]", 'c-glibc@1.0.0': "\n    libc: [glibc]", 'win@1.0.0': "\n    os: [win32]\n    cpu: ['!arm']",
+                'a@1.0.0': "\n    hasBin: true", '@s/b@2.0.0': "\n    hasBin: true"}
+        # Executables: a map with names that must not escape, and a bare string.
+        bins = {'a@1.0.0': {'package.json': json.dumps({'name': 'a', 'bin': {'a-cli': 'bin/cli.js', '../up': 'bin/cli.js', 'out': '../../../x'}}).encode(),
+                            'bin/cli.js': b'a cli'},
+                '@s/b@2.0.0': {'package.json': json.dumps({'name': '@s/b', 'bin': './b.js'}).encode(), 'b.js': b'b cli'}}
         packages = []
         for release, text in releases.items():
             url = f'/{release.replace("/", "+")}.tgz'
-            files[url] = tarball({'index.txt': text.encode(), './extra/./note.txt': b'dot components\n'})
+            files[url] = tarball({'index.txt': text.encode(), './extra/./note.txt': b'dot components\n', **bins.get(release, {})})
             sri = 'sha512-' + base64.b64encode(hashlib.sha512(files[url]).digest()).decode()
             packages.append(f"  '{release}':\n    resolution: {{integrity: {sri}, tarball: {base}{url}}}{meta.get(release, '')}\n")
         lock = textwrap.dedent("""\
@@ -355,19 +360,29 @@ class Six(unittest.TestCase):
         (project / 'packages/web/node_modules').mkdir(parents=True)
         (project / 'packages/lib').mkdir()
         (project / 'packages/lib/index.txt').write_text('lib')
+        (project / 'packages/lib/package.json').write_text(json.dumps({'name': 'lib', 'bin': {'lib-tool': 'index.txt'}}))
+        (project / 'packages/web/dist').mkdir()
+        (project / 'packages/web/dist/stale.txt').write_text('local build')
         # A local install's symlinks are ignored, not read.
         (project / 'packages/web/node_modules/stale').symlink_to('/etc')
         subprocess.run(['git', 'init', '-q', project], check=True)
         (project / 'pnpm-lock.yaml').write_text(lock)
-        (project / 'package.json').write_text(json.dumps({'name': '@me/App', 'version': '1.2.3'}))
+        (project / 'coverage').mkdir()
+        (project / '.gitignore').write_text('/coverage/\n')
+        (project / 'package.json').write_text(json.dumps({'name': '@me/App', 'version': '1.2.3', 'scripts': {'build': 'tsdown', 'lint': 'eslint .'}}))
         self.assertIn('six.json now reads pnpm-lock.yaml: 3 npm packages and 6 links', self.cli('import', 'pnpm', cwd=project))
         manifest = json.loads((project / 'six.json').read_text())
         self.assertEqual((manifest['name'], manifest['version'], manifest['build']['toolchain'], manifest['pnpm']),
                          ('me-app', '1.2.3', 'node.lock', 'pnpm-lock.yaml'))
-        self.assertEqual(manifest['build']['sources'], ['package.json', 'packages', 'node_modules'])
+        sources = ['.gitignore', 'node_modules', 'package.json', 'packages', 'pnpm-lock.yaml']
+        # Scripts run through busybox sh with the dependencies' executables on PATH.
+        env_vars = [{'name': 'HOME', 'value': '/tmp'}, {'name': 'PATH', 'value': '/tmp/work/node_modules/.bin:/usr/local/bin:/usr/bin:/bin'},
+                    {'name': 'pnpm_config_verify_deps_before_run', 'value': 'false'}]
+        self.assertEqual(manifest['build'], {'toolchain': 'node.lock', 'argv': ['/bin/sh', '-c', 'tsdown'], 'sources': sources, 'env': env_vars, 'output': 'dist'})
+        self.assertEqual(manifest['tasks'], {'lint': {'toolchain': 'node.lock', 'argv': ['/bin/sh', '-c', 'eslint .'], 'sources': sources, 'env': env_vars, 'stdout': True}})
         self.assertEqual((manifest['downloads'], manifest['links']), ([], []))
         self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node.lock').read_bytes())
-        self.assertEqual((project / '.gitignore').read_text(), '.out/\n')
+        self.assertEqual((project / '.gitignore').read_text(), '/coverage/\n.out/\n')
 
         # Resolve the way Node does: a package's dependencies sit beside its real path.
         (project / 'check.c').write_text(textwrap.dedent("""\
@@ -384,8 +399,8 @@ class Six(unittest.TestCase):
               }
               fprintf(out, "%s: %s\\n", path + hide, line);
             }
-            int main(void) {
-              FILE *out = fopen("/tmp/out/result", "w");
+            int main(int argc, char **argv) {
+              FILE *out = fopen(argc > 1 ? argv[1] : "/tmp/out/result", "w");
               char real[4096], path[4200];
               cat(out, "node_modules/a/index.txt", 0);
               cat(out, "node_modules/bee/index.txt", 0);
@@ -399,6 +414,12 @@ class Six(unittest.TestCase):
               cat(out, "packages/web/node_modules/a/index.txt", 0);
               cat(out, "packages/web/node_modules/lib/index.txt", 0);
               cat(out, "packages/web/node_modules/stale/hostname", 0);
+              cat(out, "node_modules/.bin/a-cli", 0);
+              cat(out, "node_modules/.bin/b", 0);
+              cat(out, "packages/web/node_modules/.bin/a-cli", 0);
+              cat(out, "packages/web/node_modules/.bin/lib-tool", 0);
+              cat(out, "node_modules/.bin/out", 0);
+              cat(out, "packages/web/dist/stale.txt", 0);
               FILE *beside = fopen("packages/web/written.txt", "w");
               fprintf(out, "writable copy: %s\\n", beside && fputs("x", beside) >= 0 ? "yes" : "no");
               return 0;
@@ -422,7 +443,23 @@ class Six(unittest.TestCase):
             '/a@1.0.0_@s+b@2.0.0/node_modules/a/../c-glibc/index.txt: missing',
             'node_modules/win/index.txt: missing', 'node_modules/a/extra/note.txt: dot components',
             'packages/web/node_modules/a/index.txt: a', 'packages/web/node_modules/lib/index.txt: lib',
-            'packages/web/node_modules/stale/hostname: missing', 'writable copy: yes'])
+            'packages/web/node_modules/stale/hostname: missing',
+            'node_modules/.bin/a-cli: a cli', 'node_modules/.bin/b: b cli', 'packages/web/node_modules/.bin/a-cli: a cli',
+            'packages/web/node_modules/.bin/lib-tool: lib', 'node_modules/.bin/out: missing',
+            'packages/web/dist/stale.txt: local build', 'writable copy: yes'])
+
+        # An output directory replaces the copied source there and stays out of the checkout.
+        manifest['build']['output'] = 'packages/web/dist'
+        manifest['build']['argv'] = manifest['build']['argv'] + ['--', 'packages/web/dist/report.txt']
+        (project / 'six.json').write_text(json.dumps(manifest))
+        log = self.cli('package', '--frozen', cwd=project)
+        built = project / log.split('artifact me-app@1.2.3/result: ')[1].splitlines()[0]
+        self.assertEqual(os.listdir(built), ['report.txt'])
+        self.assertIn('packages/web/dist/stale.txt: missing', (built / 'report.txt').read_text())
+        self.assertEqual(os.listdir(project / 'packages/web/dist'), ['stale.txt'])
+        del manifest['build']['output']
+        manifest['build']['argv'] = manifest['build']['argv'][:-2]
+        (project / 'six.json').write_text(json.dumps(manifest))
         self.assertFalse((project / 'packages/web/written.txt').exists())
 
         # The lockfile stays the source of truth: changing it stales six.lock.

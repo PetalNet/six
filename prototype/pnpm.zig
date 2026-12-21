@@ -8,6 +8,9 @@ const Allocator = std.mem.Allocator;
 
 pub const Download = struct { path: Str, url: Str, integrity: Str, unpack: Str = "tar.gz", strip: u8 = 1 };
 pub const Link = struct { path: Str, target: Str };
+/// A direct dependency whose `package.json` may declare executables, which
+/// pnpm links into the importer's `node_modules/.bin`.
+pub const Bin = struct { modules: Str, package: Str };
 pub const Layout = struct {
     downloads: []Download,
     links: []Link,
@@ -17,13 +20,14 @@ pub const Layout = struct {
     direct: []Str,
     /// Importer directories other than the root.
     members: []Str,
+    bins: []Bin,
 };
 
 // Actions run on Node's musl build for Linux x86-64.
 const platform = .{ .os = "linux", .cpu = "x64", .libc = "musl" };
 
 const Dep = struct { name: Str, ref: Str, optional: bool };
-const Info = struct { integrity: ?Str = null, tarball: ?Str = null, supported: bool = true };
+const Info = struct { integrity: ?Str = null, tarball: ?Str = null, supported: bool = true, bin: bool = false };
 const Snapshot = struct { deps: std.ArrayList(Dep) = .empty };
 
 fn unquote(text: Str) Str {
@@ -96,7 +100,7 @@ fn flat(a: Allocator, key: Str) !Str {
 }
 
 /// Resolves `.` and `..` in a workspace-relative path that must stay inside.
-fn normalize(a: Allocator, path: Str) !Str {
+pub fn normalize(a: Allocator, path: Str) !Str {
     var parts: std.ArrayList(Str) = .empty;
     var it = std.mem.tokenizeScalar(u8, path, '/');
     while (it.next()) |part| {
@@ -107,7 +111,7 @@ fn normalize(a: Allocator, path: Str) !Str {
 }
 
 /// The relative symlink target from a link at `link` to workspace path `to`.
-fn relative(a: Allocator, link: Str, to: Str) !Str {
+pub fn relative(a: Allocator, link: Str, to: Str) !Str {
     var from: std.ArrayList(Str) = .empty;
     var it = std.mem.tokenizeScalar(u8, std.fs.path.dirnamePosix(link) orelse "", '/');
     while (it.next()) |part| try from.append(a, part);
@@ -184,6 +188,7 @@ pub fn layout(a: Allocator, text: Str) !Layout {
                             if (std.mem.eql(u8, name, "tarball")) pkg.tarball = unquote(val);
                         }
                     }
+                    if (std.mem.eql(u8, key, "hasBin") and std.mem.eql(u8, value, "true")) pkg.bin = true;
                     inline for (.{ "os", "cpu", "libc" }) |field| {
                         if (std.mem.eql(u8, key, field) and !admits(value, @field(platform, field))) pkg.supported = false;
                     }
@@ -209,6 +214,7 @@ pub fn layout(a: Allocator, text: Str) !Layout {
     var names: std.ArrayList(Str) = .empty;
     var ignore: std.ArrayList(Str) = .empty;
     var members: std.ArrayList(Str) = .empty;
+    var bins: std.ArrayList(Bin) = .empty;
     var queue: std.ArrayList(Str) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -230,11 +236,14 @@ pub fn layout(a: Allocator, text: Str) !Layout {
             // A workspace dependency links to the other member's directory.
             if (std.mem.startsWith(u8, dep.ref, "link:")) {
                 const dir = if (std.mem.eql(u8, importer, ".")) dep.ref[5..] else try std.fmt.allocPrint(a, "{s}/{s}", .{ importer, dep.ref[5..] });
-                try links.append(a, .{ .path = path, .target = try relative(a, path, try normalize(a, dir)) });
+                const member = try normalize(a, dir);
+                try links.append(a, .{ .path = path, .target = try relative(a, path, member) });
+                try bins.append(a, .{ .modules = base, .package = member });
                 continue;
             }
             const key = try Resolve.edge(a, &packages, dep) orelse continue;
             try links.append(a, .{ .path = path, .target = try relative(a, path, try store(a, key)) });
+            if (packages.get(release(key)).?.bin) try bins.append(a, .{ .modules = base, .package = try store(a, key) });
             if (std.mem.eql(u8, importer, ".")) try names.append(a, dep.name);
             if ((try seen.getOrPut(a, key)).found_existing) continue;
             try queue.append(a, key);
@@ -276,5 +285,5 @@ pub fn layout(a: Allocator, text: Str) !Layout {
             return std.mem.lessThan(u8, l.path, r.path);
         }
     }.lessThan);
-    return .{ .downloads = downloads.items, .links = links.items, .ignore = ignore.items, .direct = names.items, .members = members.items };
+    return .{ .downloads = downloads.items, .links = links.items, .ignore = ignore.items, .direct = names.items, .members = members.items, .bins = bins.items };
 }
