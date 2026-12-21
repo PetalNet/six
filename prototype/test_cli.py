@@ -219,7 +219,7 @@ esac
 exec {shutil.which('bwrap')} "$@"
 ''')
         wrapper.chmod(0o755)
-        env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}")
+        env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='2')
         root = self.work / 'packages/welcome/six.json'
         spec = json.loads(root.read_text())
         del spec['discover']
@@ -346,6 +346,24 @@ exec {shutil.which('bwrap')} "$@"
         self.assertIn('cache hit world@0.2.3', log)
         self.assertNotIn('world@0.2.10', log)
 
+    def test_release_boundaries(self):
+        workspace = self.work / 'six.json'
+        spec = json.loads(workspace.read_text())
+        manifest = json.loads((self.work / 'packages/world/six.json').read_text())
+        for version in ['0.0.2', '0.0.3', '1.2.3', '1.10.1', '2.0.0']:
+            path = self.work / version
+            path.mkdir()
+            (path / 'six.json').write_text(json.dumps(dict(manifest, version=version)))
+            spec['members'].append(version)
+        for requirement, expected in [('^0.0.2', '0.0.2'), ('^1.2.3', '1.10.1'), ('1.2.3', '1.2.3')]:
+            spec['root'] = dict(name='world', version=requirement)
+            workspace.write_text(json.dumps(spec))
+            self.cli('lock')
+            self.assertEqual(json.loads((self.work / 'six.lock').read_text())['root'], f'world@{expected}')
+        spec['root']['version'] = '^0.0.2'
+        workspace.write_text(json.dumps(spec))
+        self.assertIn('StaleLock', self.cli('fetch', code=1))
+
     def test_bad_discovery(self):
         self.serve()
         source = self.work / 'packages/hello/message.c'
@@ -385,15 +403,42 @@ exec {shutil.which('bwrap')} "$@"
         (root.parent / 'message.c').write_text('[]')
         snapshot = self.out / 'graph.bin'
         snapshot.write_bytes(b'Roc plan snapshot')
-        log = self.cli('lock')
+        # The first three scanners must overlap, but a fourth cannot join them.
+        wrapper = self.work / 'bwrap'
+        wrapper.write_text(f'''#!/bin/bash
+set -eu
+if [[ "$*" == *-DSCAN* ]]; then
+  touch .out/active-$$ .out/arrived-$$
+  trap 'rm .out/active-$$' EXIT
+  for i in {{1..200}}; do
+    arrivals=(.out/arrived-*)
+    if (( ${{#arrivals[@]}} >= 3 )); then break; fi
+    sleep .025
+  done
+  active=(.out/active-*)
+  (( ${{#arrivals[@]}} >= 3 && ${{#active[@]}} <= 3 )) || exit 1
+fi
+{shutil.which('bwrap')} "$@"
+''')
+        wrapper.chmod(0o755)
+        env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='3')
+        log = self.cli('lock', env=env)
         self.assertEqual(log.count('building '), len(names) + 1, log)
         self.assertEqual(log.count('building config@'), 1)
-        built = self.cli('package', '--locked')
+        built = self.cli('package', '--locked', env=dict(os.environ, SIX_JOBS='1'))
         self.assertEqual(built.count('building world@'), 1)
         self.assertEqual(built.count('building '), len(names) + 2)
         self.assertEqual(built.count('cache hit '), len(names) + 1)
         self.assertEqual(built.count('[discovery:action]'), len(names))
         self.assertEqual(snapshot.read_bytes(), b'Roc plan snapshot')
+
+    def test_job_limit(self):
+        for value in ['0', '257', 'auto']:
+            log = self.cli('lock', env=dict(os.environ, SIX_JOBS=value), code=1)
+            self.assertIn('InvalidJobLimit', log)
+        self.serve()
+        expected = os.environ.get('SIX_JOBS', min(8, len(os.sched_getaffinity(0))))
+        self.assertIn(f'job limit {expected}', self.cli('status', env=dict(os.environ, SIX_JOBS='99')))
 
     def test_discovery_order_and_shared_dependency(self):
         source = self.work / 'packages/hello/message.c'

@@ -344,8 +344,8 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
 }
 
 /// Builds the selected group from an analyzed plan.
-pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8) !void {
-    var scheduler = try Scheduler.init(io, allocator, log, stats, plan.tasks.len);
+pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, jobs: usize, plan: *const Plan, group: []const u8) !void {
+    var scheduler = try Scheduler.init(io, allocator, log, stats, plan.tasks.len, jobs);
     defer scheduler.deinit();
     for (scheduler.nodes, 0..) |*node, i| node.deps = plan.edges[plan.offsets[i]..plan.offsets[i + 1]];
     try log.print("Selected group: {s}\nBuild order:\n", .{group});
@@ -376,21 +376,33 @@ pub const Scheduler = struct {
     nodes: []Node,
     ready: std.ArrayList(usize),
     head: usize = 0,
-    jobs: [2]Job = .{ .{}, .{} },
+    jobs: []Job,
     running: usize = 0,
 
-    pub fn init(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, capacity: usize) !Scheduler {
+    pub fn init(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, capacity: usize, limit: usize) !Scheduler {
         const results = try a.alloc(?[]const u8, capacity);
         @memset(results, null);
         const nodes = try a.alloc(Node, capacity);
         @memset(nodes, .{});
-        return .{ .io = io, .allocator = a, .log = log, .stats = stats, .results = results, .nodes = nodes, .ready = try .initCapacity(a, capacity), .workers = .init(io, try a.alloc(Event, 2)) };
+        const jobs = try a.alloc(Job, @min(capacity, limit));
+        @memset(jobs, .{});
+        return .{
+            .io = io,
+            .allocator = a,
+            .log = log,
+            .stats = stats,
+            .results = results,
+            .nodes = nodes,
+            .ready = try .initCapacity(a, capacity),
+            .jobs = jobs,
+            .workers = .init(io, try a.alloc(Event, jobs.len)),
+        };
     }
 
     pub fn deinit(self: *Scheduler) void {
         while (self.running != 0) _ = self.finish() catch continue;
         self.workers.group.await(self.io) catch unreachable;
-        for (&self.jobs) |*job| job.arena.deinit();
+        for (self.jobs) |*job| job.arena.deinit();
     }
 
     /// Package tasks refer only to earlier builds. During lock/fetch, keep
@@ -447,7 +459,7 @@ pub const Scheduler = struct {
                 self.complete(i);
                 continue;
             }
-            const job = for (&self.jobs) |*slot| {
+            const job = for (self.jobs) |*slot| {
                 if (!slot.busy) break slot;
             } else unreachable;
             job.index = i;

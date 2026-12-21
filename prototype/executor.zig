@@ -144,6 +144,7 @@ const FrameWriter = struct {
 };
 
 const State = struct {
+    jobs: usize,
     plan_arena: std.heap.ArenaAllocator,
     plan: ?engine.Plan = null,
     generation: u32 = 0,
@@ -297,10 +298,10 @@ fn replace(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state
 fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, group: []const u8, log: *std.Io.Writer) !void {
     const pid = linux.getpid();
     switch (kind) {
-        .status => return log.print("executor pid {d}: generation {d}, {d} tasks, {d} requests, {d} rejected plans, {d} failed builds, {d} cache hits, {d} actions run\n", .{
+        .status => return log.print("executor pid {d}: generation {d}, {d} tasks, {d} requests, {d} rejected plans, {d} failed builds, {d} cache hits, {d} actions run, job limit {d}\n", .{
             pid,               state.generation,    if (state.plan) |plan| plan.tasks.len else 0,
             state.requests,    state.rejected,      state.failed,
-            state.totals.hits, state.totals.misses,
+            state.totals.hits, state.totals.misses, state.jobs,
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build => {
@@ -315,8 +316,8 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         state.totals.misses += stats.misses;
     }
     errdefer state.failed += 1;
-    if (kind == .build) return engine.build(io, scratch, log, &stats, &state.plan.?, group);
-    return packages.run(io, scratch, log, &stats, switch (kind) {
+    if (kind == .build) return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group);
+    return packages.run(io, scratch, log, &stats, state.jobs, switch (kind) {
         .package => .build,
         .lock => .lock,
         .locked => .locked,
@@ -382,7 +383,7 @@ fn lockStore(io: std.Io) !?std.Io.File {
     return null;
 }
 
-fn serve(io: std.Io, gpa: std.mem.Allocator) !void {
+fn serve(io: std.Io, gpa: std.mem.Allocator, jobs: usize) !void {
     // The kernel releases the lock if this process dies, however it dies.
     const lock = try lockStore(io) orelse return error.ExecutorAlreadyRunning;
     defer lock.close(io);
@@ -400,7 +401,7 @@ fn serve(io: std.Io, gpa: std.mem.Allocator) !void {
         server.deinit(io);
         std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
     }
-    var state: State = .{ .plan_arena = std.heap.ArenaAllocator.init(gpa) };
+    var state: State = .{ .jobs = jobs, .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     std.debug.print("six: executor pid {d} serving {s}\n", .{ linux.getpid(), socket_path });
     // One request at a time: the store is not safe for concurrent writers.
@@ -418,10 +419,17 @@ fn serve(io: std.Io, gpa: std.mem.Allocator) !void {
     }
 }
 
-fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8) !u8 {
+fn jobLimit(env: std.process.Environ) !usize {
+    const value = env.getPosix("SIX_JOBS") orelse return @min(8, std.Thread.getCpuCount() catch 1);
+    const jobs = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidJobLimit;
+    if (jobs == 0 or jobs > 256) return error.InvalidJobLimit;
+    return jobs;
+}
+
+fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: std.process.Environ) !u8 {
     const name = if (args.len >= 2) args[1] else "";
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
-        try serve(io, gpa);
+        try serve(io, gpa, try jobLimit(env));
         return 0;
     }
     const kind: Kind = if (std.mem.eql(u8, name, "status") and args.len == 2)
@@ -462,7 +470,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         try std.Io.sleep(io, .fromMilliseconds(50), .awake);
     };
     defer lock.close(io);
-    var state: State = .{ .plan_arena = std.heap.ArenaAllocator.init(gpa) };
+    var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     return @intCast(runLogged(io, gpa, &state, kind, group, &stdout.interface));
 }
@@ -479,7 +487,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         // actions still start from bwrap's --clearenv.
         var threaded = std.Io.Threaded.init(gpa, .{ .async_limit = .nothing, .environ = init.environ });
         defer threaded.deinit();
-        break :blk command(threaded.io(), gpa, args) catch |err| {
+        break :blk command(threaded.io(), gpa, args, init.environ) catch |err| {
             std.debug.print("six: {s}\n", .{@errorName(err)});
             break :blk 1;
         };

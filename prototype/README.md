@@ -260,8 +260,11 @@ demo/src/message.txt + generator sources
 row offsets, and writes a versioned, pointer-free `.out/graph.bin` snapshot.
 It reuses that snapshot only for the same declared plan values; this is an
 analysis cache, not an action result. The selected group and its prerequisites
-determine which actions run. Up to two ready actions run concurrently, with
-separate input snapshots and logs. The executor prints each log on completion
+determine which actions run. Six runs one action per available CPU, up to
+eight by default. Set `SIX_JOBS` to a number from 1 through 256 to override
+that limit. For a persistent executor, set it when starting `six serve` and
+check the limit with `six status`. Each action has separate input snapshots
+and logs. The executor prints each log on completion
 and serializes publication. After a failure it drains active workers without
 starting more actions. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs

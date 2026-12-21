@@ -118,13 +118,22 @@ fn parseVersion(text: Str) !Version {
     return Version.parse(text) catch error.InvalidVersion;
 }
 
-fn matches(v: Version, minimum: Version, caret: bool) bool {
-    if (!caret) return v.order(minimum) == .eq;
-    if (v.order(minimum) == .lt or v.major != minimum.major) return false;
-    if (minimum.major != 0) return true;
-    if (v.minor != minimum.minor) return false;
-    return minimum.minor != 0 or v.patch == minimum.patch;
-}
+// Within each name, newest first. The lower bound of the allowed ceiling
+// is the highest compatible release if it also meets the minimum.
+const Release = struct {
+    name: Str,
+    version: Version,
+
+    fn compare(self: Release, pkg: Package) std.math.Order {
+        const order = std.mem.order(u8, self.name, pkg.manifest.name);
+        return if (order == .eq) pkg.version.order(self.version) else order;
+    }
+
+    fn lessThan(_: void, lhs: Package, rhs: Package) bool {
+        const key = Release{ .name = lhs.manifest.name, .version = lhs.version };
+        return key.compare(rhs) == .lt;
+    }
+};
 
 fn readJson(comptime T: type, io: std.Io, a: Allocator, log: *std.Io.Writer, path: Str) !T {
     errdefer log.print("while reading {s}\n", .{path}) catch {};
@@ -141,6 +150,7 @@ const Package = struct {
     version: Version,
     state: enum { pending, visiting, waiting, scanning, ready } = .pending,
     pin: ?Lock.Entry = null,
+    pinned_deps: std.StringHashMapUnmanaged(Str) = .empty,
     children: []Edge = &.{},
     parents: std.ArrayList(*Package) = .empty,
     remaining: usize = 0,
@@ -209,19 +219,7 @@ const Lock = struct {
         path: Str,
         dependencies: []const Str,
         downloads: ?[]const Download = null,
-
-        fn dependency(self: Entry, name: Str) !Str {
-            for (self.dependencies) |id| {
-                if (id.len > name.len and id[name.len] == '@' and std.mem.startsWith(u8, id, name)) return id;
-            }
-            return error.StaleLock;
-        }
     };
-
-    fn entry(self: Lock, id: Str) !Entry {
-        for (self.packages) |item| if (std.mem.eql(u8, item.id, id)) return item;
-        return error.StaleLock;
-    }
 };
 
 const Resolver = struct {
@@ -231,7 +229,8 @@ const Resolver = struct {
     members: []Package,
     registry: ?Registry,
     offline: bool,
-    pins: ?Lock,
+    pins: std.StringHashMapUnmanaged(Lock.Entry) = .empty,
+    locked: bool,
     tasks: std.ArrayList(engine.Task),
     scheduler: *engine.Scheduler,
     scanners: []?*Package,
@@ -243,14 +242,22 @@ const Resolver = struct {
         try checkName(req.name);
         const caret = std.mem.startsWith(u8, req.version, "^");
         const minimum = try parseVersion(req.version[@intFromBool(caret)..]);
-        var best: ?*Package = null;
-        for (self.members) |*candidate| {
-            if (!std.mem.eql(u8, candidate.manifest.name, req.name)) continue;
-            if (pin) |id| if (!std.mem.eql(u8, id, candidate.id)) continue;
-            if (!matches(candidate.version, minimum, caret)) continue;
-            if (best == null or candidate.version.order(best.?.version) == .gt) best = candidate;
+        var ceiling = minimum;
+        if (caret and minimum.major != 0) ceiling.minor = std.math.maxInt(usize);
+        if (caret and (minimum.major != 0 or minimum.minor != 0)) ceiling.patch = std.math.maxInt(usize);
+        if (pin) |id| {
+            const at = std.mem.indexOfScalar(u8, id, '@') orelse return error.StaleLock;
+            const version = parseVersion(id[at + 1 ..]) catch return error.StaleLock;
+            if (version.order(ceiling) == .gt) return error.StaleLock;
+            ceiling = version;
         }
-        if (best) |pkg| return pkg;
+        const key = Release{ .name = req.name, .version = ceiling };
+        const i = std.sort.lowerBound(Package, self.members, key, Release.compare);
+        if (i < self.members.len) {
+            const pkg = &self.members[i];
+            if (std.mem.eql(u8, pkg.manifest.name, req.name) and pkg.version.order(minimum) != .lt and
+                (pin == null or std.mem.eql(u8, pin.?, pkg.id))) return pkg;
+        }
         try self.log.print("no match for {s}@{s}\n", .{ req.name, req.version });
         return if (pin != null) error.StaleLock else error.UnresolvedPackage;
     }
@@ -259,7 +266,8 @@ const Resolver = struct {
         const edges = try self.a.alloc(Package.Edge, pkg.children.len + requests.len);
         @memcpy(edges[0..pkg.children.len], pkg.children);
         for (requests, edges[pkg.children.len..]) |req, *edge| {
-            const child = try self.select(req, if (pkg.pin) |p| try p.dependency(req.name) else null);
+            const pin = if (self.locked) pkg.pinned_deps.get(req.name) orelse return error.StaleLock else null;
+            const child = try self.select(req, pin);
             if (pkg.remote and !child.remote) return error.RegistryRequiresLocalPackage;
             edge.* = .{ .child = child, .declared = pkg.state != .scanning };
         }
@@ -307,10 +315,14 @@ const Resolver = struct {
             .pending => pkg.state = .visiting,
         }
         if (depth >= 256) return error.PackageGraphTooDeep;
-        const pin = if (self.pins) |pins| try pins.entry(pkg.id) else null;
+        const pin = if (self.locked) self.pins.get(pkg.id) orelse return error.StaleLock else null;
         if (pin) |p| if (!std.mem.eql(u8, p.path, pkg.dir)) return error.StaleLock;
         const downloads = pkg.manifest.downloads;
         if (pin) |p| {
+            for (p.dependencies) |id| {
+                const at = std.mem.indexOfScalar(u8, id, '@') orelse return error.StaleLock;
+                if (try pkg.pinned_deps.fetchPut(self.a, id[0..at], id) != null) return error.StaleLock;
+            }
             const locked = p.downloads orelse &.{};
             if (locked.len != downloads.len) return error.StaleLock;
             for (locked, downloads) |old, d| {
@@ -361,7 +373,7 @@ const Resolver = struct {
     }
 };
 
-pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, mode: enum { build, lock, locked, frozen, fetch }) !void {
+pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }) !void {
     const workspace = try readJson(Workspace, io, a, log, "six.json");
     const offline = mode == .frozen;
     const pins = if (mode == .locked or offline or mode == .fetch) try readJson(Lock, io, a, log, "six.lock") else null;
@@ -384,19 +396,22 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         };
         try checkName(manifest.name);
         const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ manifest.name, manifest.version });
-        for (members[0..i]) |other| {
-            if (remote != other.remote and std.mem.eql(u8, manifest.name, other.manifest.name)) return error.PackageSourceConflict;
-            if (std.mem.eql(u8, id, other.id)) {
-                try log.print("{s} in both {s} and {s}\n", .{ id, dir, other.dir });
-                return error.DuplicatePackage;
-            }
-        }
         member.* = .{ .dir = dir, .remote = remote, .manifest = manifest, .id = id, .version = try parseVersion(manifest.version) };
+    }
+    std.mem.sort(Package, members, {}, Release.lessThan);
+    for (members, 0..) |member, i| {
+        if (i == 0) continue;
+        const other = members[i - 1];
+        if (member.remote != other.remote and std.mem.eql(u8, member.manifest.name, other.manifest.name)) return error.PackageSourceConflict;
+        if (std.mem.eql(u8, member.id, other.id)) {
+            try log.print("{s} in both {s} and {s}\n", .{ member.id, member.dir, other.dir });
+            return error.DuplicatePackage;
+        }
     }
     // Reserve one scanner and one build per member. Appending never moves
     // the task prefix still in use by an independent worker.
     const capacity = members.len * 2;
-    var scheduler = try engine.Scheduler.init(io, a, log, stats, capacity);
+    var scheduler = try engine.Scheduler.init(io, a, log, stats, capacity, jobs);
     defer scheduler.deinit();
     const discovery_only = mode == .lock or mode == .fetch;
     var resolver = Resolver{
@@ -404,13 +419,16 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         .a = a,
         .log = log,
         .members = members,
-        .pins = pins,
+        .locked = pins != null,
         .tasks = try .initCapacity(a, capacity),
         .registry = workspace.registry,
         .offline = offline,
         .scheduler = &scheduler,
         .scanners = try a.alloc(?*Package, capacity),
         .discovery_only = discovery_only,
+    };
+    if (pins) |lock| for (lock.packages) |entry| {
+        if (try resolver.pins.fetchPut(a, entry.id, entry) != null) return error.StaleLock;
     };
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
     try resolver.visit(root, 0);
