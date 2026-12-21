@@ -252,10 +252,20 @@ const Download = struct {
     fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool, registry: bool) !void {
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(self.path);
-        if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
+        // `file:` names an archive in the workspace, such as a pnpm `file:` tarball.
+        const local = if (std.mem.startsWith(u8, self.url, "file:")) self.url[5..] else null;
+        if (local) |path| {
+            if (registry) return error.InvalidSourceUrl;
+            try engine.checkPath(path);
+        } else if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
         _ = try self.key(a);
         if (self.unpack) |format| if (!std.mem.eql(u8, format, "tar.gz")) return error.UnsupportedArchive;
         if (self.unpack == null and self.strip != null) return error.StripWithoutUnpack;
+        // A workspace archive must still match its pin, even when cached.
+        if (local) |path| self.verify(io, path) catch |err| {
+            try log.print("{s} does not match pnpm-lock.yaml; run pnpm install\n", .{path});
+            return err;
+        };
         const dest = try self.cachePath(a);
         if (self.verify(io, dest)) |_| {
             if (self.unpack != null) try self.extract(io, a, log);
@@ -265,7 +275,7 @@ const Download = struct {
             error.SourceChecksumMismatch, error.StreamTooLong => if (offline) return err else try cwd.deleteFile(io, dest),
             else => return err,
         }
-        if (offline) {
+        if (offline and local == null) {
             try log.print("missing cached source {s}: {s}\n", .{ self.path, dest });
             return error.OfflineCacheMiss;
         }
@@ -273,6 +283,13 @@ const Download = struct {
         const tmp = ".out/sources/.partial";
         try cwd.deleteTree(io, tmp);
         defer cwd.deleteFile(io, tmp) catch {};
+        if (local) |path| {
+            try cwd.copyFile(path, cwd, tmp, io, .{});
+            try self.verify(io, tmp);
+            try cwd.rename(tmp, cwd, dest, io);
+            if (self.unpack != null) try self.extract(io, a, log);
+            return;
+        }
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
         var child = try std.process.spawn(io, .{
@@ -287,6 +304,7 @@ const Download = struct {
     }
 };
 const Link = struct { path: Str, target: Str };
+const Copy = struct { path: Str, source: Str, exclude: []const Str };
 const Shim = struct { path: Str, script: Str };
 
 const Recipe = struct {
@@ -375,6 +393,9 @@ const Package = struct {
     bins: []const pnpm.Bin = &.{},
     /// `node_modules/.bin` scripts computed from `bins`.
     shims: []const Shim = &.{},
+    /// Local directories copied into the dependency store, such as pnpm's
+    /// `file:` dependencies, without the files `npm pack` would leave out.
+    copies: []const Copy = &.{},
     /// Workspace members among the dependencies, by name. Besides
     /// `deps/<name>`, each one's `dist` mounts in its directory, and the files
     /// it generated elsewhere there overlay the copied sources.
@@ -427,6 +448,11 @@ const Package = struct {
                 try engine.checkPath(link.path);
                 pinned = pinned or std.mem.eql(u8, link.path, source);
                 try inputs.append(a, .{ .path = link.path, .link = link.target });
+            }
+            for (self.copies) |copy| {
+                if (!covers(source, copy.path)) continue;
+                pinned = pinned or std.mem.eql(u8, copy.path, source);
+                try inputs.append(a, .{ .path = copy.path, .source = try self.local(a, copy.source), .exclude = copy.exclude });
             }
             for (self.shims) |shim| {
                 if (!covers(source, shim.path)) continue;
@@ -732,21 +758,26 @@ fn ignoreStore(io: std.Io, a: Allocator) !void {
     try file.writePositionalAll(io, try std.mem.concat(a, u8, &.{ separator, ".out/\n" }), ignore.len);
 }
 
-fn convert(a: Allocator, found: pnpm.Layout, prefix: Str) !struct { []Download, []Link, []Str, []pnpm.Bin } {
+fn convert(a: Allocator, found: pnpm.Layout, prefix: Str) !struct { []Download, []Link, []Copy, []Str, []pnpm.Bin } {
     const at = struct {
         fn path(al: Allocator, dir: Str, p: Str) !Str {
             return if (dir.len == 0) p else std.fs.path.join(al, &.{ dir, p });
         }
     };
     const downloads = try a.alloc(Download, found.downloads.len);
-    for (found.downloads, downloads) |d, *out| out.* = .{ .path = try at.path(a, prefix, d.path), .url = d.url, .integrity = d.integrity, .unpack = d.unpack, .strip = d.strip, .patch_sha256 = d.patch_hash };
+    for (found.downloads, downloads) |d, *out| out.* = .{ .path = try at.path(a, prefix, d.path), .url = if (std.mem.startsWith(u8, d.url, "file:"))
+        try std.fmt.allocPrint(a, "file:{s}", .{try at.path(a, prefix, try pnpm.normalize(a, d.url[5..]))})
+    else
+        d.url, .integrity = d.integrity, .unpack = d.unpack, .strip = d.strip, .patch_sha256 = d.patch_hash };
     const links = try a.alloc(Link, found.links.len);
     for (found.links, links) |l, *out| out.* = .{ .path = try at.path(a, prefix, l.path), .target = l.target };
+    const copies = try a.alloc(Copy, found.copies.len);
+    for (found.copies, copies) |c, *out| out.* = .{ .path = try at.path(a, prefix, c.path), .source = try at.path(a, prefix, c.source), .exclude = &.{} };
     const ignore = try a.alloc(Str, found.ignore.len);
     for (found.ignore, ignore) |dir, *out| out.* = try at.path(a, prefix, dir);
     const bins = try a.alloc(pnpm.Bin, found.bins.len);
     for (found.bins, bins) |b, *out| out.* = .{ .modules = try at.path(a, prefix, b.modules), .package = try at.path(a, prefix, b.package) };
-    return .{ downloads, links, ignore, bins };
+    return .{ downloads, links, copies, ignore, bins };
 }
 
 /// Points each patched download at its patch file: the path the lockfile
@@ -792,8 +823,17 @@ fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: 
     try engine.requireRegular(io, lock);
     const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)));
     const prefix = std.fs.path.dirnamePosix(pkg.manifest.pnpm.?) orelse "";
-    const downloads, const links, const ignore, pkg.bins = try convert(a, found, prefix);
+    const downloads, const links, const copies, const ignore, pkg.bins = try convert(a, found, prefix);
     try patchPaths(io, a, log, pkg, found, prefix, downloads);
+    for (downloads) |*d| if (std.mem.startsWith(u8, d.url, "file:")) {
+        // six.lock records this path, so it uses `/` on every host.
+        d.url = if (std.mem.eql(u8, pkg.dir, ".")) d.url else try std.fmt.allocPrint(a, "file:{s}/{s}", .{ pkg.dir, d.url[5..] });
+    };
+    for (copies) |*c| c.exclude = packExcludes(io, a, try pkg.local(a, c.source)) catch |err| {
+        try log.print("cannot copy file: dependency {s}\n", .{c.source});
+        return err;
+    };
+    pkg.copies = copies;
     const manifest = &pkg.manifest;
     manifest.downloads = try std.mem.concat(a, Download, &.{ manifest.downloads, downloads });
     manifest.links = try std.mem.concat(a, Link, &.{ manifest.links, links });
@@ -865,6 +905,118 @@ fn ignorePatterns(io: std.Io, a: Allocator, path: Str) ![]const Str {
         try patterns.append(a, line);
     }
     return patterns.items;
+}
+
+/// The paths `npm pack` leaves out of local directory `root`, which pnpm
+/// also leaves out of a `file:` dependency's copy: symlinks, `node_modules`,
+/// VCS and editor files, and what `files` omits or `.npmignore` (else
+/// `.gitignore`) names. package.json, README, LICENSE and the `main` and
+/// `bin` files always stay. Nested ignore files and negations are refused.
+fn packExcludes(io: std.Io, a: Allocator, root: Str) ![]const Str {
+    const cwd = std.Io.Dir.cwd();
+    const Info = struct { files: ?[]const Str = null, main: ?Str = null, bin: ?std.json.Value = null };
+    const json = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ root, "package.json" }), a, .limited(1024 * 1024));
+    const info = try std.json.parseFromSliceLeaky(Info, a, json, .{ .ignore_unknown_fields = true });
+    var always: std.ArrayList(Str) = .empty;
+    try always.append(a, "package.json");
+    if (info.main) |main| try always.append(a, pnpm.normalize(a, main) catch main);
+    if (info.bin) |bin| switch (bin) {
+        .string => |file| try always.append(a, pnpm.normalize(a, file) catch file),
+        .object => |map| for (map.values()) |file| if (file == .string) try always.append(a, pnpm.normalize(a, file.string) catch file.string),
+        else => {},
+    };
+    var ignored: []const Str = &.{};
+    if (info.files == null) {
+        const text = cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ root, ".npmignore" }), a, .limited(1024 * 1024)) catch |err| switch (err) {
+            error.FileNotFound => cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ root, ".gitignore" }), a, .limited(1024 * 1024)) catch "",
+            else => return err,
+        };
+        var patterns: std.ArrayList(Str) = .empty;
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t");
+            if (line.len == 0 or line[0] == '#') continue;
+            if (line[0] == '!' or std.mem.indexOf(u8, line, "**") != null or std.mem.indexOfAny(u8, line, "[\\") != null) return error.UnsupportedPackIgnore;
+            try patterns.append(a, line);
+        }
+        ignored = patterns.items;
+    }
+    var exclude: std.ArrayList(Str) = .empty;
+    var dir = try cwd.openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walkSelectively(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        const rel = try a.dupe(u8, entry.path);
+        std.mem.replaceScalar(u8, rel, '\\', '/');
+        const name = entry.basename;
+        const top = std.mem.indexOfScalar(u8, rel, '/') == null;
+        const junk = for ([_]Str{ "node_modules", ".git", ".svn", ".hg", "CVS", ".npmrc", ".DS_Store", "npm-debug.log", ".npmignore", ".gitignore", ".*.swp", "._*", "*.orig" }) |pattern| {
+            if (globSegment(pattern, name)) break true;
+        } else top and std.mem.eql(u8, name, "package-lock.json");
+        if (junk or (entry.kind != .directory and entry.kind != .file)) {
+            try exclude.append(a, rel);
+            continue;
+        }
+        if (entry.kind == .directory) {
+            if (info.files) |files| {
+                const holds = for (always.items) |file| {
+                    if (covers(rel, file)) break true;
+                } else false;
+                if (!holds and !filesReach(a, files, rel, true)) try exclude.append(a, rel) else try walker.enter(io, entry);
+                continue;
+            }
+            const inner = try std.fmt.allocPrint(a, "{s}/x", .{rel});
+            for (ignored) |pattern| {
+                if (ignores(a, pattern, inner)) break try exclude.append(a, rel);
+            } else try walker.enter(io, entry);
+            continue;
+        }
+        const kept = for (always.items) |file| {
+            if (std.mem.eql(u8, file, rel)) break true;
+        } else if (top and (globSegment("README*", name) or globSegment("LICENSE*", name) or globSegment("LICENCE*", name) or
+            globSegment("readme*", name) or globSegment("license*", name) or globSegment("licence*", name))) true else if (info.files) |files|
+            filesReach(a, files, rel, false)
+        else for (ignored) |pattern| {
+            if (ignores(a, pattern, rel)) break false;
+        } else true;
+        if (!kept) try exclude.append(a, rel);
+    }
+    return exclude.items;
+}
+
+/// Whether package.json `files` entries include file `rel`, or for a
+/// directory, may include something inside it. `**` matches any depth.
+fn filesReach(a: Allocator, files: []const Str, rel: Str, directory: bool) bool {
+    var names: std.ArrayList(Str) = .empty;
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    while (it.next()) |part| names.append(a, part) catch return false;
+    var included = false;
+    for (files) |raw| {
+        const negated = raw.len > 0 and raw[0] == '!';
+        var entry = if (negated) raw[1..] else raw;
+        if (std.mem.startsWith(u8, entry, "./")) entry = entry[2..];
+        entry = std.mem.trim(u8, entry, "/");
+        if (entry.len == 0) continue;
+        var parts: std.ArrayList(Str) = .empty;
+        var segments = std.mem.tokenizeScalar(u8, entry, '/');
+        while (segments.next()) |part| parts.append(a, part) catch return false;
+        // A negation only drops files; a directory may still hold others.
+        if (negated) {
+            if (!directory and segmentsMatch(parts.items, names.items, false)) included = false;
+        } else if (segmentsMatch(parts.items, names.items, directory)) included = true;
+    }
+    return included;
+}
+
+/// Matches pattern segments against path segments. A path longer than the
+/// pattern lies inside a matched directory; with `partial`, a path that
+/// ends first may be a directory leading to a match.
+fn segmentsMatch(pattern: []const Str, names: []const Str, partial: bool) bool {
+    if (pattern.len == 0) return true;
+    if (names.len == 0) return partial;
+    if (std.mem.eql(u8, pattern[0], "**")) return segmentsMatch(pattern[1..], names, partial) or segmentsMatch(pattern, names[1..], partial);
+    return globSegment(pattern[0], names[0]) and segmentsMatch(pattern[1..], names[1..], partial);
 }
 
 /// Matches `*` and `?` within one path segment.
@@ -1053,6 +1205,19 @@ fn memberBuilds(io: std.Io, a: Allocator, owner: *Package, found: pnpm.Layout, p
         };
         var deps: std.ArrayList(Requirement) = .empty;
         for (reach.items[1..]) |dir| for (built.items) |other| if (std.mem.eql(u8, other.dir, dir)) try deps.append(a, .{ .name = other.name, .version = other.version });
+        // Copies of the `file:` directories this member reaches, and each
+        // reached directory once, leaving out those inside another.
+        var copies: std.ArrayList(Copy) = .empty;
+        for (owner.copies) |c| for (reach.items) |dir| if (std.mem.eql(u8, c.source, dir)) {
+            try copies.append(a, c);
+            break;
+        };
+        var dirs: std.ArrayList(Str) = .empty;
+        next: for (reach.items) |dir| {
+            for (reach.items) |other| if (!std.mem.eql(u8, other, dir) and covers(other, dir)) continue :next;
+            if (!std.mem.eql(u8, dir, m.dir)) for (owner.copies) |c| if (std.mem.eql(u8, c.source, dir)) continue :next;
+            try dirs.append(a, dir);
+        }
         const owner_build = owner.manifest.build;
         const manifest = Manifest{
             .name = m.name,
@@ -1065,11 +1230,11 @@ fn memberBuilds(io: std.Io, a: Allocator, owner: *Package, found: pnpm.Layout, p
                 .toolchain = owner_build.toolchain,
                 .argv = try a.dupe(Str, &.{ "/bin/sh", "-c", m.script }),
                 .env = owner_build.env,
-                .sources = try std.mem.concat(a, Str, &.{ shared.items, reach.items }),
+                .sources = try std.mem.concat(a, Str, &.{ shared.items, dirs.items }),
                 .output = try std.fmt.allocPrint(a, "{s}/dist", .{m.dir}),
             },
         };
-        pkg.* = .{ .dir = owner.dir, .remote = false, .manifest = manifest, .declared = manifest, .id = try std.fmt.allocPrint(a, "{s}@{s}", .{ m.name, m.version }), .version = try parseVersion(m.version), .bins = owner.bins, .mounts = mounts, .derived = true };
+        pkg.* = .{ .dir = owner.dir, .remote = false, .manifest = manifest, .declared = manifest, .id = try std.fmt.allocPrint(a, "{s}@{s}", .{ m.name, m.version }), .version = try parseVersion(m.version), .bins = owner.bins, .copies = copies.items, .mounts = mounts, .derived = true };
         try requires.append(a, .{ .name = m.name, .version = m.version });
     }
     owner.manifest.dependencies = try std.mem.concat(a, Requirement, &.{ owner.manifest.dependencies, requires.items });
@@ -1087,6 +1252,8 @@ fn binLinks(io: std.Io, a: Allocator, pkg: *Package) !void {
     for (pkg.bins) |candidate| {
         const dir = for (pkg.manifest.downloads) |d| {
             if (std.mem.eql(u8, d.path, candidate.package)) break try d.sourcePath(a);
+        } else for (pkg.copies) |c| {
+            if (std.mem.eql(u8, c.path, candidate.package)) break try pkg.local(a, c.source);
         } else try pkg.local(a, candidate.package);
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "package.json" }), a, .limited(1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => continue,

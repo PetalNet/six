@@ -163,9 +163,19 @@ Two repositories show the result from a fresh clone, with no edits after
   `six run prepare` still runs `turbo run typegen build` in one action, and
   all 24 turbo tasks succeed.
 
-The import refuses `link:` and `file:` dependencies inside packages, and
-never runs install scripts. Tarballs come from `registry.npmjs.org` unless the
-lockfile records a `tarball` URL.
+The import never runs install scripts. Tarballs come from `registry.npmjs.org`
+unless the lockfile records a `tarball` URL.
+
+Local dependencies resolve as pnpm resolves them, at any depth. A `link:`
+dependency is a symlink to its directory. A `file:` directory is copied into
+the store with the files `npm pack` would include: `files`, else `.npmignore`
+or `.gitignore`, never symlinks or `node_modules`. A `file:` tarball is pinned
+by the lockfile's integrity like a download, and Six fails with "run pnpm
+install" once the file no longer matches. Each workspace member's action sees
+only the local directories its dependencies reach, so editing one rebuilds the
+members that use it. Paths outside the workspace are refused. Six refuses
+negations, `**` and nested ignore files in a `file:` directory's ignore file,
+and doesn't create the `node_modules/.bin` pnpm writes inside store entries.
 
 `pnpm patch` output applies as pnpm applies it. Six reads each patched
 release's hash from `patchedDependencies` and its file from the lockfile

@@ -586,6 +586,112 @@ class Six(unittest.TestCase):
         self.assertIn('patch patches/p@1.0.0.patch does not apply to node_modules/.pnpm/p@1.0.0_patch_hash=', failed)
         self.assertIn('PatchDoesNotApply', failed)
 
+    def test_pnpm_local_dependencies(self):
+        project = self.work / 'local'
+        files = {
+            'packages/app/package.json': {'name': 'app', 'version': '1.0.0', 'scripts': {'build':
+                'mkdir -p dist && d=$(realpath node_modules/dir-a) && { cat $d/lib/a.txt $d/../link-b/b.txt; ls -A $d $d/lib; } > dist/out.txt'}},
+            'packages/other/package.json': {'name': 'other', 'version': '1.0.0', 'scripts': {'build': 'mkdir -p dist && cat node_modules/tgz-c/c.txt > dist/out.txt'}},
+            'vendor/dir-a/package.json': {'name': 'dir-a', 'version': '1.0.0', 'files': ['lib']},
+            'vendor/link-b/package.json': {'name': 'link-b', 'version': '1.0.0'},
+            'package.json': {'name': 'local', 'version': '1.0.0'},
+        }
+        for path, info in files.items():
+            (project / path).parent.mkdir(parents=True, exist_ok=True)
+            (project / path).write_text(json.dumps(info))
+        (project / 'vendor/dir-a/lib').mkdir()
+        (project / 'vendor/dir-a/lib/a.txt').write_text('a1\n')
+        (project / 'vendor/dir-a/notes.txt').write_text('not packed\n')
+        (project / 'vendor/link-b/b.txt').write_text('b1\n')
+        # Links out of the workspace and a nested install never reach the copy.
+        (project / 'vendor/dir-a/evil').symlink_to('/etc')
+        (project / 'vendor/dir-a/lib/host').symlink_to('/etc/hostname')
+        (project / 'vendor/dir-a/node_modules/x').mkdir(parents=True)
+        (project / 'vendor/dir-a/node_modules/x/y').write_text('')
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            for name, body in {'package.json': b'{"name":"tgz-c","version":"1.0.0"}', 'c.txt': b'c1\n'}.items():
+                info = tarfile.TarInfo('package/' + name)
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+        (project / 'vendor/c.tgz').write_bytes(data.getvalue())
+        sri = 'sha512-' + base64.b64encode(hashlib.sha512(data.getvalue()).digest()).decode()
+        # pnpm writes `file:` and nested `link:` paths relative to the lockfile.
+        lock = textwrap.dedent("""\
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .: {}
+
+              packages/app:
+                dependencies:
+                  dir-a:
+                    specifier: file:../../vendor/dir-a
+                    version: file:vendor/dir-a
+
+              packages/other:
+                dependencies:
+                  tgz-c:
+                    specifier: file:../../vendor/c.tgz
+                    version: file:vendor/c.tgz
+
+            packages:
+
+              dir-a@file:vendor/dir-a:
+                resolution: {directory: vendor/dir-a, type: directory}
+
+              tgz-c@file:vendor/c.tgz:
+                resolution: {integrity: SRI, tarball: file:vendor/c.tgz}
+                version: 1.0.0
+
+            snapshots:
+
+              dir-a@file:vendor/dir-a:
+                dependencies:
+                  link-b: link:vendor/link-b
+
+              tgz-c@file:vendor/c.tgz: {}
+            """).replace('SRI', sri)
+        (project / 'pnpm-lock.yaml').write_text(lock)
+        (project / 'pnpm-workspace.yaml').write_text('packages:\n  - packages/*\n')
+        subprocess.run(['git', 'init', '-q', project], check=True)
+        (project / '.gitignore').write_text('dist/\n')
+        self.cli('import', 'pnpm', cwd=project)
+        manifest = json.loads((project / 'six.json').read_text())
+        manifest['build']['argv'] = ['/bin/sh', '-c', 'cat packages/app/dist/out.txt packages/other/dist/out.txt > /tmp/out/result']
+        manifest['build']['sources'] = [s for s in manifest['build']['sources'] if s != 'vendor']
+        (project / 'six.json').write_text(json.dumps(manifest))
+        self.assertIn('locked 3 packages', self.cli('lock', cwd=project))
+
+        def build():
+            log = self.cli('package', '--locked', cwd=project)
+            found = re.search(r'^(?:artifact local@1.0.0/result|cache hit local@1.0.0): (\S+?)(?:/result)?$', log, re.M)
+            return sorted(re.findall(r'^building (\w+)@', log, re.M)), (project / found[1] / 'result').read_text()
+        # The copy holds what `files` packs, without symlinks or node_modules.
+        self.assertEqual(build(), (['app', 'local', 'other'], 'a1\nb1\n/tmp/work/node_modules/.pnpm/dir-a@file+vendor+dir-a/node_modules/dir-a:\nlib\npackage.json\n\n'
+                                   '/tmp/work/node_modules/.pnpm/dir-a@file+vendor+dir-a/node_modules/dir-a/lib:\na.txt\nc1\n'))
+        # Each member rebuilds for the local files it reaches and no others.
+        (project / 'vendor/dir-a/notes.txt').write_text('still not packed\n')
+        self.assertEqual(build()[0], [])
+        (project / 'vendor/link-b/b.txt').write_text('b2\n')
+        built, result = build()
+        self.assertEqual((built, result.splitlines()[:2]), (['app', 'local'], ['a1', 'b2']))
+        (project / 'vendor/dir-a/lib/a.txt').write_text('a2\n')
+        built, result = build()
+        self.assertEqual((built, result.splitlines()[:2]), (['app', 'local'], ['a2', 'b2']))
+
+        # A local tarball edited since pnpm install no longer matches the lockfile.
+        (project / 'vendor/c.tgz').write_bytes(data.getvalue() + b'\0')
+        self.assertIn('vendor/c.tgz does not match pnpm-lock.yaml; run pnpm install', self.cli('package', '--locked', cwd=project, code=1))
+        (project / 'vendor/c.tgz').write_bytes(data.getvalue())
+
+        # Paths outside the workspace are refused.
+        for old, new in [('directory: vendor/dir-a', 'directory: ../outside'), ('link-b: link:vendor/link-b', 'link-b: link:../outside'),
+                         ('link-b: link:vendor/link-b', 'link-b: link:/etc'), ('tarball: file:vendor/c.tgz', 'tarball: file:../c.tgz')]:
+            (project / 'pnpm-lock.yaml').write_text(lock.replace(old, new))
+            self.assertIn('UnsupportedPnpmDependency', self.cli('lock', cwd=project, code=1), new)
+
     def test_pnpm_member_builds(self):
         project = self.work / 'members'
         lock = textwrap.dedent("""\

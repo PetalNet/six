@@ -12,12 +12,15 @@ pub const Download = struct { path: Str, url: Str, integrity: Str, unpack: Str =
 /// `pnpm-workspace.yaml`.
 pub const Patch = struct { key: Str, hash: Str = "", path: ?Str = null };
 pub const Link = struct { path: Str, target: Str };
+/// A `file:` directory dependency, which pnpm copies into its store entry.
+pub const Copy = struct { path: Str, source: Str };
 /// A direct dependency whose `package.json` may declare executables, which
 /// pnpm links into the importer's `node_modules/.bin`.
 pub const Bin = struct { modules: Str, package: Str };
 pub const Layout = struct {
     downloads: []Download,
     links: []Link,
+    copies: []Copy,
     /// Each importer's `node_modules`, which the downloads and links replace.
     ignore: []Str,
     /// The root importer's direct dependency names.
@@ -25,7 +28,8 @@ pub const Layout = struct {
     /// Importer directories other than the root.
     members: []Str,
     bins: []Bin,
-    /// `workspace:` dependencies, from one importer directory to another.
+    /// Local directories each importer needs: `workspace:` and `link:`
+    /// targets, and the `file:` and `link:` directories its store entries use.
     workspace: []Edge,
     patches: []Patch,
 };
@@ -35,7 +39,7 @@ pub const Edge = struct { from: Str, to: Str };
 const platform = .{ .os = "linux", .cpu = "x64", .libc = "musl" };
 
 const Dep = struct { name: Str, ref: Str, optional: bool };
-const Info = struct { integrity: ?Str = null, tarball: ?Str = null, supported: bool = true, bin: bool = false };
+const Info = struct { integrity: ?Str = null, tarball: ?Str = null, directory: ?Str = null, supported: bool = true, bin: bool = false };
 const Snapshot = struct { deps: std.ArrayList(Dep) = .empty };
 
 fn unquote(text: Str) Str {
@@ -77,16 +81,18 @@ fn release(key: Str) Str {
     return key[0 .. std.mem.indexOfScalar(u8, key, '(') orelse key.len];
 }
 
+/// The name before the `@` that starts the version, which may be a
+/// `file:` path containing `@`.
 fn packageName(id: Str) !Str {
-    const at = std.mem.lastIndexOfScalar(u8, id, '@') orelse return error.InvalidPnpmLock;
-    if (at == 0) return error.InvalidPnpmLock;
+    const at = std.mem.indexOfScalarPos(u8, id, 1, '@') orelse return error.InvalidPnpmLock;
     return id[0..at];
 }
 
 /// The snapshot a dependency reference selects. An alias refers to another
 /// package by its full `name@version`.
 fn target(a: Allocator, dep: Dep) !Str {
-    if (std.mem.startsWith(u8, dep.ref, "link:") or std.mem.startsWith(u8, dep.ref, "file:")) return error.UnsupportedPnpmDependency;
+    if (std.mem.startsWith(u8, dep.ref, "link:")) return error.UnsupportedPnpmDependency;
+    if (std.mem.startsWith(u8, dep.ref, "file:")) return std.fmt.allocPrint(a, "{s}@{s}", .{ dep.name, dep.ref });
     const at = std.mem.lastIndexOfScalar(u8, release(dep.ref), '@');
     if (at != null and at.? > 0) return dep.ref;
     return std.fmt.allocPrint(a, "{s}@{s}", .{ dep.name, dep.ref });
@@ -109,6 +115,7 @@ fn flat(a: Allocator, key: Str) !Str {
 
 /// Resolves `.` and `..` in a workspace-relative path that must stay inside.
 pub fn normalize(a: Allocator, path: Str) !Str {
+    if (path.len > 0 and path[0] == '/' or std.mem.indexOfAny(u8, path, "\\:\x00") != null) return error.UnsupportedPnpmDependency;
     var parts: std.ArrayList(Str) = .empty;
     var it = std.mem.tokenizeScalar(u8, path, '/');
     while (it.next()) |part| {
@@ -195,6 +202,7 @@ pub fn layout(a: Allocator, text: Str) !Layout {
                             const name, const val = try entry(field);
                             if (std.mem.eql(u8, name, "integrity")) pkg.integrity = unquote(val);
                             if (std.mem.eql(u8, name, "tarball")) pkg.tarball = unquote(val);
+                            if (std.mem.eql(u8, name, "directory")) pkg.directory = unquote(val);
                         }
                     }
                     if (std.mem.eql(u8, key, "hasBin") and std.mem.eql(u8, value, "true")) pkg.bin = true;
@@ -225,6 +233,9 @@ pub fn layout(a: Allocator, text: Str) !Layout {
 
     var downloads: std.ArrayList(Download) = .empty;
     var links: std.ArrayList(Link) = .empty;
+    var copies: std.ArrayList(Copy) = .empty;
+    // Local directories each store entry uses directly, by snapshot key.
+    var locals: std.StringHashMapUnmanaged(std.ArrayList(Str)) = .empty;
     var names: std.ArrayList(Str) = .empty;
     var ignore: std.ArrayList(Str) = .empty;
     var members: std.ArrayList(Str) = .empty;
@@ -259,7 +270,7 @@ pub fn layout(a: Allocator, text: Str) !Layout {
             }
             const key = try Resolve.edge(a, &packages, dep) orelse continue;
             try links.append(a, .{ .path = path, .target = try relative(a, path, try store(a, key)) });
-            if (packages.get(release(key)).?.bin) try bins.append(a, .{ .modules = base, .package = try store(a, key) });
+            if (packages.get(release(key)).?.bin or packages.get(release(key)).?.directory != null) try bins.append(a, .{ .modules = base, .package = try store(a, key) });
             if (std.mem.eql(u8, importer, ".")) try names.append(a, dep.name);
             if ((try seen.getOrPut(a, key)).found_existing) continue;
             try queue.append(a, key);
@@ -273,6 +284,30 @@ pub fn layout(a: Allocator, text: Str) !Layout {
         const pkg = packages.get(id) orelse return error.MissingPnpmPackage;
         const own = try store(a, key);
         const dir = own[0 .. own.len - name.len - 1];
+        const used = (try locals.getOrPutValue(a, key, .empty)).value_ptr;
+        if (pkg.directory) |source| {
+            // Paths in the lockfile are relative to its directory.
+            const local = try normalize(a, source);
+            if (local.len == 0) return error.UnsupportedPnpmDependency;
+            try copies.append(a, .{ .path = own, .source = local });
+            try used.append(a, local);
+        }
+        const snap = snapshots.get(key) orelse Snapshot{};
+        for (snap.deps.items) |dep| {
+            if (std.mem.eql(u8, dep.name, name)) continue;
+            const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, dep.name });
+            if (std.mem.startsWith(u8, dep.ref, "link:")) {
+                const local = try normalize(a, dep.ref[5..]);
+                try links.append(a, .{ .path = path, .target = try relative(a, path, local) });
+                try used.append(a, if (local.len == 0) "." else local);
+                continue;
+            }
+            const child = try Resolve.edge(a, &packages, dep) orelse continue;
+            try links.append(a, .{ .path = path, .target = try relative(a, path, try store(a, child)) });
+            if ((try seen.getOrPut(a, child)).found_existing) continue;
+            try queue.append(a, child);
+        }
+        if (pkg.directory != null) continue;
         const tarball = pkg.tarball orelse try std.fmt.allocPrint(a, "https://registry.npmjs.org/{s}/-/{s}-{s}.tgz", .{
             name, name[if (std.mem.indexOfScalar(u8, name, '/')) |slash| slash + 1 else 0..], id[name.len + 1 ..],
         });
@@ -288,16 +323,29 @@ pub fn layout(a: Allocator, text: Str) !Layout {
             .integrity = pkg.integrity orelse return error.UnpinnedPnpmPackage,
             .patch_hash = patch_hash,
         });
-        const snap = snapshots.get(key) orelse Snapshot{};
-        for (snap.deps.items) |dep| {
-            if (std.mem.eql(u8, dep.name, name)) continue;
-            const child = try Resolve.edge(a, &packages, dep) orelse continue;
-            const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, dep.name });
-            try links.append(a, .{ .path = path, .target = try relative(a, path, try store(a, child)) });
-            if ((try seen.getOrPut(a, child)).found_existing) continue;
-            try queue.append(a, child);
-        }
     }
+    // An importer reaches the local directories of every store entry it
+    // depends on, directly or not, so member builds copy only those.
+    if (copies.items.len > 0 or hasLocal(locals)) for (importers.keys(), importers.values()) |importer, deps| {
+        var reached: std.StringHashMapUnmanaged(void) = .empty;
+        var todo: std.ArrayList(Str) = .empty;
+        for (deps.items) |dep| {
+            if (std.mem.startsWith(u8, dep.ref, "link:")) continue;
+            const key = try Resolve.edge(a, &packages, dep) orelse continue;
+            if (!(try reached.getOrPut(a, key)).found_existing) try todo.append(a, key);
+        }
+        var next: usize = 0;
+        while (next < todo.items.len) : (next += 1) {
+            const key = todo.items[next];
+            if (locals.get(key)) |dirs| for (dirs.items) |local| try workspace.append(a, .{ .from = importer, .to = local });
+            const snap = snapshots.get(key) orelse continue;
+            for (snap.deps.items) |dep| {
+                if (std.mem.startsWith(u8, dep.ref, "link:")) continue;
+                const child = try Resolve.edge(a, &packages, dep) orelse continue;
+                if (!(try reached.getOrPut(a, child)).found_existing) try todo.append(a, child);
+            }
+        }
+    };
     std.mem.sort(Download, downloads.items, {}, struct {
         fn lessThan(_: void, l: Download, r: Download) bool {
             return std.mem.lessThan(u8, l.path, r.path);
@@ -308,7 +356,13 @@ pub fn layout(a: Allocator, text: Str) !Layout {
             return std.mem.lessThan(u8, l.path, r.path);
         }
     }.lessThan);
-    return .{ .downloads = downloads.items, .links = links.items, .ignore = ignore.items, .direct = names.items, .members = members.items, .bins = bins.items, .workspace = workspace.items, .patches = patches.items };
+    return .{ .downloads = downloads.items, .links = links.items, .copies = copies.items, .ignore = ignore.items, .direct = names.items, .members = members.items, .bins = bins.items, .workspace = workspace.items, .patches = patches.items };
+}
+
+fn hasLocal(locals: std.StringHashMapUnmanaged(std.ArrayList(Str))) bool {
+    var it = locals.valueIterator();
+    while (it.next()) |dirs| if (dirs.items.len > 0) return true;
+    return false;
 }
 
 /// The `patchedDependencies` paths a `pnpm-workspace.yaml` lists, as
