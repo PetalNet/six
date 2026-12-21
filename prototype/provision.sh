@@ -70,6 +70,9 @@ assemble() (
       *.tar.zst)
         tar --zstd -xf "$archive" -C "$root" targets/x64musl/{rcrt1.o,libc.a} ;;
       ZigGlue.roc) cp "$archive" "$root/" ;;
+      node-v*-linux-*.tar.xz)
+        mkdir -p "$root/usr/local"
+        tar -xJf "$archive" -C "$root/usr/local" --strip-components=1 ;;
       *.apk) tar --warning=no-unknown-keyword -xf "$archive" -C "$root" --exclude='.SIGN*' --exclude='.PKGINFO' ;;
       *.tar.xz)
         tar -xJf "$archive" -C "$staging"

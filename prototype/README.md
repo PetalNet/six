@@ -269,6 +269,18 @@ six package --locked                          # prints Hello from Lua 5.4!
 six package --locked --target windows-x86_64  # Lua and the app as Windows binaries
 ```
 
+[examples/typescript](examples/typescript) type-checks and compiles a
+TypeScript program with `tsc` from the `typescript` npm tarball, resolving `zod`
+from a second tarball unpacked at `node_modules/zod`. Its
+[`node.lock`](examples/typescript/node.lock) pins Node 22's musl build and the
+Alpine musl, libgcc and libstdc++ packages it loads, for Linux x86-64 hosts.
+A type error fails the action with `tsc`'s diagnostics:
+
+```sh
+cd prototype/examples/typescript
+six package --locked   # compiles app/src to main.js in the printed result
+```
+
 ### Resolve packages from a pinned registry
 
 The workspace can point to one HTTPS index containing a JSON array of package
