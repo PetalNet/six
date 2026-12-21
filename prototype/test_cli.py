@@ -360,24 +360,14 @@ class Six(unittest.TestCase):
         subprocess.run(['git', 'init', '-q', project], check=True)
         (project / 'pnpm-lock.yaml').write_text(lock)
         (project / 'package.json').write_text(json.dumps({'name': '@me/App', 'version': '1.2.3'}))
-        self.assertIn('imported 3 npm packages and 6 links', self.cli('import', 'pnpm', cwd=project))
+        self.assertIn('six.json now reads pnpm-lock.yaml: 3 npm packages and 6 links', self.cli('import', 'pnpm', cwd=project))
         manifest = json.loads((project / 'six.json').read_text())
-        self.assertEqual((manifest['name'], manifest['version'], manifest['build']['toolchain']), ('me-app', '1.2.3', 'node.lock'))
+        self.assertEqual((manifest['name'], manifest['version'], manifest['build']['toolchain'], manifest['pnpm']),
+                         ('me-app', '1.2.3', 'node.lock', 'pnpm-lock.yaml'))
         self.assertEqual(manifest['build']['sources'], ['package.json', 'packages', 'node_modules'])
-        self.assertEqual(manifest['ignore'], ['node_modules', 'packages/web/node_modules'])
+        self.assertEqual((manifest['downloads'], manifest['links']), ([], []))
         self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node.lock').read_bytes())
         self.assertEqual((project / '.gitignore').read_text(), '.out/\n')
-        pnpm = 'node_modules/.pnpm/'
-        self.assertEqual([d['path'] for d in manifest['downloads']], [
-            pnpm + '@s+b@2.0.0/node_modules/@s/b', pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/a', pnpm + 'c-musl@1.0.0/node_modules/c-musl'])
-        self.assertEqual({l['path']: l['target'] for l in manifest['links']}, {
-            'node_modules/a': '.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a',
-            'node_modules/bee': '.pnpm/@s+b@2.0.0/node_modules/@s/b',
-            pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/@s/b': '../../../@s+b@2.0.0/node_modules/@s/b',
-            pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/c-musl': '../../c-musl@1.0.0/node_modules/c-musl',
-            'packages/web/node_modules/a': '../../../node_modules/.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a',
-            'packages/web/node_modules/lib': '../../lib',
-        })
 
         # Resolve the way Node does: a package's dependencies sit beside its real path.
         (project / 'check.c').write_text(textwrap.dedent("""\
@@ -420,6 +410,9 @@ class Six(unittest.TestCase):
                              'argv': ['/zig', 'run', '-target', 'x86_64-linux-musl', '-lc', 'check.c']}
         (project / 'six.json').write_text(json.dumps(manifest))
         self.cli('lock', cwd=project, env=env)
+        pnpm = 'node_modules/.pnpm/'
+        self.assertEqual([d['path'] for d in json.loads((project / 'six.lock').read_text())['packages'][0]['downloads']], [
+            pnpm + '@s+b@2.0.0/node_modules/@s/b', pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/a', pnpm + 'c-musl@1.0.0/node_modules/c-musl'])
         log = self.cli('package', '--frozen', cwd=project)
         result = project / log.split('artifact me-app@1.2.3/result: ')[1].splitlines()[0]
         self.assertEqual(result.read_text().splitlines(), [
@@ -432,9 +425,11 @@ class Six(unittest.TestCase):
             'packages/web/node_modules/stale/hostname: missing', 'writable copy: yes'])
         self.assertFalse((project / 'packages/web/written.txt').exists())
 
-        # Re-importing keeps the edited recipe and replaces only node_modules.
+        # The lockfile stays the source of truth: changing it stales six.lock.
         self.cli('import', 'pnpm', cwd=project)
         self.assertEqual(json.loads((project / 'six.json').read_text()), manifest)
+        (project / 'pnpm-lock.yaml').write_text(lock.replace("      c-musl: 1.0.0\n", ""))
+        self.assertIn('StaleLock', self.cli('package', '--locked', cwd=project, code=1))
         (project / 'pnpm-lock.yaml').write_text(lock.replace("  '@s/b@2.0.0': {}", "  '@s/b@2.0.0':\n    dependencies:\n      x: link:../x"))
         self.assertIn('UnsupportedPnpmDependency', self.cli('import', 'pnpm', cwd=project, code=1))
         (project / 'pnpm-lock.yaml').write_text(lock.replace("lockfileVersion: '9.0'", "lockfileVersion: '6.0'"))

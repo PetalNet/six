@@ -78,21 +78,23 @@ and asks for `six fetch` when a toolchain is missing.
 In a repository with `package.json` and a pnpm 9 or 10 `pnpm-lock.yaml`:
 
 ```sh
-six import pnpm   # writes six.json, node.lock and the .gitignore entry
+six import pnpm   # points six.json at pnpm-lock.yaml; adds node.lock and .gitignore
 six lock          # fetches and verifies every tarball
 six package --locked
 ```
 
-The import turns each locked package into a download pinned by its npm
-`integrity`, unpacked at `node_modules/.pnpm/<id>/node_modules/<name>` as pnpm
-would, and each dependency edge into a `links` entry. The sandbox creates
-those symlinks, so Node resolves every package's dependencies from its real
-path, exactly as with pnpm's isolated layout. Optional packages for other
-platforms are dropped; actions run on Linux x86-64 with musl. Without a
-`six.json`, the import starts a root package from `package.json` whose
-recipe runs `tsc` if TypeScript is a dependency. Edit `build.argv` and
-`sources` to match the project's build. Rerunning the import after
-`pnpm install` replaces only entries under `node_modules`.
+The import sets `"pnpm": "pnpm-lock.yaml"` in the root package's `six.json`.
+Whenever Six loads that package, it reads the lockfile and turns each locked
+package into a download pinned by its npm `integrity`, unpacked at
+`node_modules/.pnpm/<id>/node_modules/<name>` as pnpm would, and each
+dependency edge into a link. The sandbox creates those symlinks, so Node
+resolves every package's dependencies from its real path, exactly as with
+pnpm's isolated layout. Optional packages for other platforms are dropped;
+actions run on Linux x86-64 with musl. The lockfile stays the source of truth:
+after `pnpm add` or `pnpm update`, run `six lock`, and `--locked` rejects a
+lockfile that changed since. Without a `six.json`, the import starts a root
+package from `package.json` whose recipe runs `tsc` if TypeScript is a
+dependency. Edit `build.argv` and `sources` to match the project's build.
 
 For example, `lishaduck/tsdown-js-dts-repro` builds with this recipe, and the
 result matches `pnpm exec tsdown --no-attw` byte for byte, using Rolldown's
@@ -283,7 +285,7 @@ checks such as `tsc --noEmit` that write nothing else; a failing check prints
 it. The root package can name more recipes under `tasks`, and
 `six run NAME [--locked|--frozen]` runs one in place of `build`, after the
 same dependencies. A passing check with unchanged inputs is a cache hit. JSON documents
-are limited to 1 MiB and package paths through the graph to 256 levels.
+are limited to 16 MiB and package paths through the graph to 256 levels.
 
 Unlike the [evaluation-time Nix example](https://fzakaria.com/2026/12/12/poor-mans-dynamic-derivations),
 discovery runs as a cached, network-isolated action. Its inputs can come from

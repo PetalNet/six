@@ -49,6 +49,9 @@ const Manifest = struct {
     /// Local directories that downloads and links stand in for, such as a
     /// `node_modules` left by a package manager. Six never reads them.
     ignore: []const Str = &.{},
+    /// A pnpm lockfile in this package whose packages become downloads,
+    /// links and ignored `node_modules` directories when Six loads it.
+    pnpm: ?Str = null,
     dependencies: []const Requirement = &.{},
     discover: ?Recipe = null,
     build: Recipe,
@@ -288,11 +291,13 @@ const Release = struct {
     }
 };
 
+const max_json = 16 * 1024 * 1024;
+
 fn readJson(comptime T: type, io: std.Io, a: Allocator, log: *std.Io.Writer, path: Str) !T {
     const cwd = std.Io.Dir.cwd();
     errdefer log.print("while reading {s}\n", .{path}) catch {};
     try engine.requireRegular(io, path);
-    const bytes = try cwd.readFileAlloc(io, path, a, .limited(1024 * 1024));
+    const bytes = try cwd.readFileAlloc(io, path, a, .limited(max_json));
     return std.json.parseFromSliceLeaky(T, a, bytes, .{});
 }
 
@@ -300,6 +305,8 @@ const Package = struct {
     dir: Str,
     remote: bool,
     manifest: Manifest,
+    /// The manifest as written, before a pnpm lockfile extends it.
+    declared: Manifest,
     id: Str,
     version: Version,
     state: enum { pending, visiting, waiting, scanning, ready } = .pending,
@@ -580,7 +587,7 @@ const Resolver = struct {
 
 fn jsonBytes(a: Allocator, value: anytype) !Str {
     const data = try std.json.Stringify.valueAlloc(a, value, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
-    if (data.len >= 1024 * 1024) return error.JsonTooLarge;
+    if (data.len >= max_json) return error.JsonTooLarge;
     return std.mem.concat(a, u8, &.{ data, "\n" });
 }
 
@@ -643,9 +650,37 @@ fn ignoreStore(io: std.Io, a: Allocator) !void {
     try file.writePositionalAll(io, try std.mem.concat(a, u8, &.{ separator, ".out/\n" }), ignore.len);
 }
 
-/// Writes a pnpm lockfile's packages into the `six.json` package here as
-/// pinned tarballs and links under `node_modules`, keeping everything else.
-/// Without a manifest, it starts one from `package.json` that runs `tsc`.
+fn convert(a: Allocator, found: pnpm.Layout, prefix: Str) !struct { []Download, []Link, []Str } {
+    const at = struct {
+        fn path(al: Allocator, dir: Str, p: Str) !Str {
+            return if (dir.len == 0) p else std.fs.path.join(al, &.{ dir, p });
+        }
+    };
+    const downloads = try a.alloc(Download, found.downloads.len);
+    for (found.downloads, downloads) |d, *out| out.* = .{ .path = try at.path(a, prefix, d.path), .url = d.url, .integrity = d.integrity, .unpack = d.unpack, .strip = d.strip };
+    const links = try a.alloc(Link, found.links.len);
+    for (found.links, links) |l, *out| out.* = .{ .path = try at.path(a, prefix, l.path), .target = l.target };
+    const ignore = try a.alloc(Str, found.ignore.len);
+    for (found.ignore, ignore) |dir, *out| out.* = try at.path(a, prefix, dir);
+    return .{ downloads, links, ignore };
+}
+
+/// Extends a manifest with its pnpm lockfile's layout, relative to the lockfile.
+fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, manifest: Manifest, lock: Str) !Manifest {
+    errdefer log.print("while reading {s}\n", .{lock}) catch {};
+    try engine.requireRegular(io, lock);
+    const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)));
+    const downloads, const links, const ignore = try convert(a, found, std.fs.path.dirnamePosix(lock) orelse "");
+    var extended = manifest;
+    extended.downloads = try std.mem.concat(a, Download, &.{ manifest.downloads, downloads });
+    extended.links = try std.mem.concat(a, Link, &.{ manifest.links, links });
+    extended.ignore = try std.mem.concat(a, Str, &.{ manifest.ignore, ignore });
+    return extended;
+}
+
+/// Points the `six.json` package here at `pnpm-lock.yaml`, so its npm packages
+/// mount as pnpm would lay them out. Without a manifest, it starts one from
+/// `package.json` that runs `tsc` when TypeScript is a dependency.
 pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
     try engine.requireRegular(io, "pnpm-lock.yaml");
@@ -687,34 +722,14 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
             },
         };
     };
-    // Replace whatever the previous import put in the ignored directories.
-    var ignore: std.ArrayList(Str) = .empty;
-    for (manifest.ignore) |dir| try ignore.append(a, dir);
-    for (found.ignore) |dir| for (ignore.items) |known| {
-        if (std.mem.eql(u8, known, dir)) break;
-    } else try ignore.append(a, dir);
-    const Ignored = struct {
-        fn by(dirs: []const Str, path: Str) bool {
-            for (dirs) |dir| if (covers(dir, path)) return true;
-            return false;
-        }
-    };
-    var downloads: std.ArrayList(Download) = .empty;
-    for (manifest.downloads) |d| if (!Ignored.by(ignore.items, d.path)) try downloads.append(a, d);
-    for (found.downloads) |d| try downloads.append(a, .{ .path = d.path, .url = d.url, .integrity = d.integrity, .unpack = d.unpack, .strip = d.strip });
-    var links: std.ArrayList(Link) = .empty;
-    for (manifest.links) |l| if (!Ignored.by(ignore.items, l.path)) try links.append(a, l);
-    for (found.links) |l| try links.append(a, .{ .path = l.path, .target = l.target });
-    manifest.downloads = downloads.items;
-    manifest.links = links.items;
-    manifest.ignore = ignore.items;
+    manifest.pnpm = "pnpm-lock.yaml";
     var staged = try cwd.createFileAtomic(io, "six.json", .{ .replace = true });
     defer staged.deinit(io);
     try staged.file.writeStreamingAll(io, try jsonBytes(a, manifest));
     try staged.replace(io);
     if (cwd.access(io, "node.lock", .{})) |_| {} else |_| try create(io, "node.lock", @embedFile("node.lock"));
     try ignoreStore(io, a);
-    try log.print("imported {d} npm packages and {d} links from pnpm-lock.yaml into six.json; run six lock\n", .{ found.downloads.len, found.links.len });
+    try log.print("six.json now reads pnpm-lock.yaml: {d} npm packages and {d} links; run six lock\n", .{ found.downloads.len, found.links.len });
 }
 
 pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform, task_name: ?Str) !void {
@@ -749,7 +764,12 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         };
         try checkName(manifest.name);
         const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ manifest.name, manifest.version });
-        member.* = .{ .dir = dir, .remote = remote, .manifest = manifest, .id = id, .version = try parseVersion(manifest.version) };
+        member.* = .{ .dir = dir, .remote = remote, .manifest = manifest, .declared = manifest, .id = id, .version = try parseVersion(manifest.version) };
+        if (manifest.pnpm) |lock| {
+            if (remote) return error.RegistryPnpmLock;
+            try engine.checkPath(lock);
+            member.manifest = try withPnpm(io, a, log, manifest, try member.local(a, lock));
+        }
     }
     std.mem.sort(Package, members, {}, Release.lessThan);
     for (members, 0..) |member, i| {
@@ -791,12 +811,13 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
             if (std.mem.indexOf(u8, arg, "{target}") != null) break;
         } else return error.RootRecipeMissingTarget;
     }
-    const original = root.manifest;
+    const original = root.declared;
     if (add) |spec| {
         if (root.remote) return error.RegistryRootReadOnly;
         const at = std.mem.indexOfScalar(u8, spec, '@') orelse return error.ExpectedNameAtVersion;
         const req = Requirement{ .name = spec[0..at], .version = spec[at + 1 ..] };
         root.manifest.dependencies = try std.mem.concat(a, Requirement, &.{ root.manifest.dependencies, &.{req} });
+        root.declared.dependencies = root.manifest.dependencies;
     }
     try resolver.visit(root, 0);
     var head: usize = 0;
@@ -820,7 +841,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
     if (add != null) {
         const path = try root.local(a, "six.json");
         try engine.requireRegular(io, path);
-        const bytes = try cwd.readFileAlloc(io, path, a, .limited(1024 * 1024));
+        const bytes = try cwd.readFileAlloc(io, path, a, .limited(max_json));
         const current = try std.json.parseFromSliceLeaky(Manifest, a, bytes, .{});
         if (!std.mem.eql(u8, try jsonBytes(a, original), try jsonBytes(a, current))) return error.ManifestChanged;
         const options = std.Io.Dir.CreateFileAtomicOptions{ .replace = true, .permissions = (try cwd.statFile(io, path, .{})).permissions };
@@ -829,7 +850,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         try restore.file.writeStreamingAll(io, bytes);
         var edit = try cwd.createFileAtomic(io, path, options);
         defer edit.deinit(io);
-        try edit.file.writeStreamingAll(io, try jsonBytes(a, root.manifest));
+        try edit.file.writeStreamingAll(io, try jsonBytes(a, root.declared));
         try edit.replace(io);
         staged.replace(io) catch |err| {
             try restore.replace(io);
