@@ -91,9 +91,17 @@ package into a download pinned by its npm `integrity`, unpacked at
 dependency edge into a link. The sandbox creates those symlinks, so Node
 resolves every package's dependencies from its real path, exactly as with
 pnpm's isolated layout. Each importer's `node_modules/.bin` holds a shim for
-every executable its direct dependencies declare in `package.json`. As with
+every executable its direct dependencies declare in `package.json`. Each
+store entry's `node_modules/.bin` holds the executables of its dependencies
+other than `link:` ones, and its own when it is a `file:` directory or when
+`packageManager` pins pnpm 12 or later or pins nothing. As with
 pnpm, the shim runs the target through the interpreter its `#!` line names,
 or `node` for JavaScript without one, so the target needs no execute bit.
+Hoisting follows `hoist`, `hoistPattern`, `publicHoistPattern`,
+`shamefullyHoist` and `hoistWorkspacePackages` from `pnpm-workspace.yaml` or
+`.npmrc`, linking packages into `node_modules/.pnpm/node_modules` or the root
+`node_modules` in pnpm's order. Six refuses a `nodeLinker` other than
+`isolated` and a custom `virtualStoreDir`.
 Optional
 packages for other platforms are dropped; actions run on Linux x86-64 with
 musl. The lockfile stays the source of truth: after `pnpm add` or
@@ -168,14 +176,19 @@ unless the lockfile records a `tarball` URL.
 
 Local dependencies resolve as pnpm resolves them, at any depth. A `link:`
 dependency is a symlink to its directory. A `file:` directory is copied into
-the store with the files `npm pack` would include: `files`, else `.npmignore`
-or `.gitignore`, never symlinks or `node_modules`. A `file:` tarball is pinned
+the store with the files pnpm packs: `files`, else `.npmignore` or
+`.gitignore`, with negations, `**`, classes, braces and the ignore files of
+nested directories. pnpm 10 picks them as npm-packlist 5.1.3 does and drops
+every symlink. pnpm 11 and later use npm-packlist 10's rules, which differ in
+how anchored patterns reach directories and how `files` negations apply, and
+keep each symlink that resolves to a file inside the directory, as a relative
+link. Six follows the pnpm
+that `packageManager` pins, or pnpm 12 without a pin. It refuses extended globs,
+brace ranges and `bundleDependencies`. A `file:` tarball is pinned
 by the lockfile's integrity like a download, and Six fails with "run pnpm
 install" once the file no longer matches. Each workspace member's action sees
 only the local directories its dependencies reach, so editing one rebuilds the
-members that use it. Paths outside the workspace are refused. Six refuses
-negations, `**` and nested ignore files in a `file:` directory's ignore file,
-and doesn't create the `node_modules/.bin` pnpm writes inside store entries.
+members that use it. Paths outside the workspace are refused.
 
 `pnpm patch` output applies as pnpm applies it. Six reads each patched
 release's hash from `patchedDependencies` and its file from the lockfile
@@ -215,7 +228,9 @@ executable when it starts with `#!`. Six
 passes bwrap's options through a file, since a pnpm layout's mounts exceed
 Windows' 32,767-character command line, and removes each action's input
 copies from inside WSL, so Windows never handles the Linux symlinks bwrap
-leaves there.
+leaves there. A layout's links and `.bin` shims reach the sandbox as one
+directory rather than one bwrap option each, since bwrap accepts at most 9000
+arguments; on Windows, WSL unpacks them from a tar into its own `/tmp`.
 
 Use a local drive accessible to WSL2. In the default distribution, install
 the Linux prerequisites above and enable unprivileged user namespaces for

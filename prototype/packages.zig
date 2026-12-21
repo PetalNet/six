@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const engine = @import("engine.zig");
 const pnpm = @import("pnpm.zig");
 const patch = @import("patch.zig");
+const packlist = @import("packlist.zig");
 const Str = []const u8;
 const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
@@ -817,26 +818,81 @@ fn patchPaths(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, foun
     }
 }
 
+/// The layout settings of the pnpm project at `root`: its hoisting settings,
+/// and whether its pnpm puts a package's own executables in its store
+/// entry's `.bin`, which pnpm 12 does and earlier releases don't. Without a
+/// `packageManager` pin, Six follows current pnpm.
+fn layoutOptions(io: std.Io, a: Allocator, root: Str) !pnpm.Options {
+    const read = struct {
+        fn file(i: std.Io, al: Allocator, dir: Str, name: Str) Str {
+            const path = std.fs.path.join(al, &.{ dir, name }) catch return "";
+            return std.Io.Dir.cwd().readFileAlloc(i, path, al, .limited(1024 * 1024)) catch "";
+        }
+    };
+    var out = try pnpm.options(a, read.file(io, a, root, "pnpm-workspace.yaml"), read.file(io, a, root, ".npmrc"));
+    if (pnpmMajor(io, a, root)) |major| out.own_bins = major >= 12;
+    return out;
+}
+
+/// The major version of the pnpm that `root`'s `packageManager` pins.
+fn pnpmMajor(io: std.Io, a: Allocator, root: Str) ?u32 {
+    const path = std.fs.path.join(a, &.{ root, "package.json" }) catch return null;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024 * 1024)) catch return null;
+    const Info = struct { packageManager: ?Str = null };
+    const info = std.json.parseFromSliceLeaky(Info, a, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+    const spec = info.packageManager orelse return null;
+    if (!std.mem.startsWith(u8, spec, "pnpm@")) return null;
+    const rest = spec["pnpm@".len..];
+    return std.fmt.parseInt(u32, rest[0 .. std.mem.indexOfScalar(u8, rest, '.') orelse rest.len], 10) catch null;
+}
+
+/// Workspace project names from each importer's `package.json`.
+const Projects = struct {
+    io: std.Io,
+    a: Allocator,
+    root: Str,
+
+    pub fn name(self: Projects, dir: Str) !?Str {
+        const path = try std.fs.path.join(self.a, &.{ self.root, dir, "package.json" });
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(1024 * 1024)) catch return null;
+        const Info = struct { name: ?Str = null };
+        const info = std.json.parseFromSliceLeaky(Info, self.a, bytes, .{ .ignore_unknown_fields = true }) catch return null;
+        const found = info.name orelse return null;
+        // Like an npm alias: a name, or a scope and a name.
+        engine.checkPath(found) catch return null;
+        if (found.len == 0 or std.mem.count(u8, found, "/") > @intFromBool(found[0] == '@')) return null;
+        return found;
+    }
+};
+
 /// Extends a manifest with its pnpm lockfile's layout, relative to the lockfile.
 fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: Str) !pnpm.Layout {
     errdefer log.print("while reading {s}\n", .{lock}) catch {};
     try engine.requireRegular(io, lock);
-    const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)));
     const prefix = std.fs.path.dirnamePosix(pkg.manifest.pnpm.?) orelse "";
+    const root = try pkg.local(a, if (prefix.len == 0) "." else prefix);
+    const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = root }, try layoutOptions(io, a, root));
     const downloads, const links, const copies, const ignore, pkg.bins = try convert(a, found, prefix);
     try patchPaths(io, a, log, pkg, found, prefix, downloads);
     for (downloads) |*d| if (std.mem.startsWith(u8, d.url, "file:")) {
         // six.lock records this path, so it uses `/` on every host.
         d.url = if (std.mem.eql(u8, pkg.dir, ".")) d.url else try std.fmt.allocPrint(a, "file:{s}/{s}", .{ pkg.dir, d.url[5..] });
     };
-    for (copies) |*c| c.exclude = packExcludes(io, a, try pkg.local(a, c.source)) catch |err| {
-        try log.print("cannot copy file: dependency {s}\n", .{c.source});
-        return err;
-    };
+    // pnpm 11 moved to npm-packlist 10's rules; without a pin, Six follows current pnpm.
+    const rules: packlist.Rules = if ((pnpmMajor(io, a, root) orelse 12) <= 10) .npm_packlist_5 else .npm_packlist_10;
+    var copied_links: std.ArrayList(Link) = .empty;
+    for (copies) |*c| {
+        const packed_copy = packExcludes(io, a, try pkg.local(a, c.source), rules) catch |err| {
+            try log.print("cannot copy file: dependency {s}\n", .{c.source});
+            return err;
+        };
+        c.exclude = packed_copy.exclude;
+        for (packed_copy.links) |link| try copied_links.append(a, .{ .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ c.path, link.path }), .target = link.target });
+    }
     pkg.copies = copies;
     const manifest = &pkg.manifest;
     manifest.downloads = try std.mem.concat(a, Download, &.{ manifest.downloads, downloads });
-    manifest.links = try std.mem.concat(a, Link, &.{ manifest.links, links });
+    manifest.links = try std.mem.concat(a, Link, &.{ manifest.links, links, copied_links.items });
     manifest.ignore = try std.mem.concat(a, Str, &.{ manifest.ignore, ignore });
     // A hash-pinned `packageManager` puts that pnpm on the recipe's PATH, for
     // tools such as turbo that run member scripts through it.
@@ -907,116 +963,59 @@ fn ignorePatterns(io: std.Io, a: Allocator, path: Str) ![]const Str {
     return patterns.items;
 }
 
-/// The paths `npm pack` leaves out of local directory `root`, which pnpm
-/// also leaves out of a `file:` dependency's copy: symlinks, `node_modules`,
-/// VCS and editor files, and what `files` omits or `.npmignore` (else
-/// `.gitignore`) names. package.json, README, LICENSE and the `main` and
-/// `bin` files always stay. Nested ignore files and negations are refused.
-fn packExcludes(io: std.Io, a: Allocator, root: Str) ![]const Str {
-    const cwd = std.Io.Dir.cwd();
-    const Info = struct { files: ?[]const Str = null, main: ?Str = null, bin: ?std.json.Value = null };
-    const json = try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ root, "package.json" }), a, .limited(1024 * 1024));
-    const info = try std.json.parseFromSliceLeaky(Info, a, json, .{ .ignore_unknown_fields = true });
-    var always: std.ArrayList(Str) = .empty;
-    try always.append(a, "package.json");
-    if (info.main) |main| try always.append(a, pnpm.normalize(a, main) catch main);
-    if (info.bin) |bin| switch (bin) {
-        .string => |file| try always.append(a, pnpm.normalize(a, file) catch file),
-        .object => |map| for (map.values()) |file| if (file == .string) try always.append(a, pnpm.normalize(a, file.string) catch file.string),
-        else => {},
-    };
-    var ignored: []const Str = &.{};
-    if (info.files == null) {
-        const text = cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ root, ".npmignore" }), a, .limited(1024 * 1024)) catch |err| switch (err) {
-            error.FileNotFound => cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ root, ".gitignore" }), a, .limited(1024 * 1024)) catch "",
-            else => return err,
-        };
-        var patterns: std.ArrayList(Str) = .empty;
-        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
-        while (lines.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t");
-            if (line.len == 0 or line[0] == '#') continue;
-            if (line[0] == '!' or std.mem.indexOf(u8, line, "**") != null or std.mem.indexOfAny(u8, line, "[\\") != null) return error.UnsupportedPackIgnore;
-            try patterns.append(a, line);
-        }
-        ignored = patterns.items;
+/// What pnpm copies of local directory `root` for a `file:` dependency:
+/// `exclude` lists everything npm-packlist would not pack, and every symlink,
+/// so the copied tree holds exactly the packed files. `links` holds the packed
+/// symlinks, relative to `root`, that stay inside it, which pnpm keeps as links.
+fn packExcludes(io: std.Io, a: Allocator, root: Str, rules: packlist.Rules) !struct { exclude: []const Str, links: []const Link } {
+    var packed_files: std.StringHashMapUnmanaged(void) = .empty;
+    var packed_dirs: std.StringHashMapUnmanaged(void) = .empty;
+    for (try packlist.files(io, a, root, rules)) |file| {
+        try packed_files.put(a, file, {});
+        var at = file.len;
+        while (std.mem.lastIndexOfScalar(u8, file[0..at], '/')) |slash| : (at = slash) try packed_dirs.put(a, file[0..slash], {});
     }
     var exclude: std.ArrayList(Str) = .empty;
-    var dir = try cwd.openDir(io, root, .{ .iterate = true });
+    var links: std.ArrayList(Link) = .empty;
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walkSelectively(a);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
         const rel = try a.dupe(u8, entry.path);
         std.mem.replaceScalar(u8, rel, '\\', '/');
-        const name = entry.basename;
-        const top = std.mem.indexOfScalar(u8, rel, '/') == null;
-        const junk = for ([_]Str{ "node_modules", ".git", ".svn", ".hg", "CVS", ".npmrc", ".DS_Store", "npm-debug.log", ".npmignore", ".gitignore", ".*.swp", "._*", "*.orig" }) |pattern| {
-            if (globSegment(pattern, name)) break true;
-        } else top and std.mem.eql(u8, name, "package-lock.json");
-        if (junk or (entry.kind != .directory and entry.kind != .file)) {
-            try exclude.append(a, rel);
-            continue;
+        switch (entry.kind) {
+            .directory => if (packed_dirs.contains(rel)) try walker.enter(io, entry) else try exclude.append(a, rel),
+            .file => if (!packed_files.contains(rel)) try exclude.append(a, rel),
+            else => {
+                try exclude.append(a, rel);
+                if (entry.kind == .sym_link and packed_files.contains(rel)) if (try internalLink(io, a, root, rel)) |target| try links.append(a, .{ .path = rel, .target = target });
+            },
         }
-        if (entry.kind == .directory) {
-            if (info.files) |files| {
-                const holds = for (always.items) |file| {
-                    if (covers(rel, file)) break true;
-                } else false;
-                if (!holds and !filesReach(a, files, rel, true)) try exclude.append(a, rel) else try walker.enter(io, entry);
-                continue;
-            }
-            const inner = try std.fmt.allocPrint(a, "{s}/x", .{rel});
-            for (ignored) |pattern| {
-                if (ignores(a, pattern, inner)) break try exclude.append(a, rel);
-            } else try walker.enter(io, entry);
-            continue;
-        }
-        const kept = for (always.items) |file| {
-            if (std.mem.eql(u8, file, rel)) break true;
-        } else if (top and (globSegment("README*", name) or globSegment("LICENSE*", name) or globSegment("LICENCE*", name) or
-            globSegment("readme*", name) or globSegment("license*", name) or globSegment("licence*", name))) true else if (info.files) |files|
-            filesReach(a, files, rel, false)
-        else for (ignored) |pattern| {
-            if (ignores(a, pattern, rel)) break false;
-        } else true;
-        if (!kept) try exclude.append(a, rel);
     }
-    return exclude.items;
+    return .{ .exclude = exclude.items, .links = links.items };
 }
 
-/// Whether package.json `files` entries include file `rel`, or for a
-/// directory, may include something inside it. `**` matches any depth.
-fn filesReach(a: Allocator, files: []const Str, rel: Str, directory: bool) bool {
-    var names: std.ArrayList(Str) = .empty;
-    var it = std.mem.tokenizeScalar(u8, rel, '/');
-    while (it.next()) |part| names.append(a, part) catch return false;
-    var included = false;
-    for (files) |raw| {
-        const negated = raw.len > 0 and raw[0] == '!';
-        var entry = if (negated) raw[1..] else raw;
-        if (std.mem.startsWith(u8, entry, "./")) entry = entry[2..];
-        entry = std.mem.trim(u8, entry, "/");
-        if (entry.len == 0) continue;
-        var parts: std.ArrayList(Str) = .empty;
-        var segments = std.mem.tokenizeScalar(u8, entry, '/');
-        while (segments.next()) |part| parts.append(a, part) catch return false;
-        // A negation only drops files; a directory may still hold others.
-        if (negated) {
-            if (!directory and segmentsMatch(parts.items, names.items, false)) included = false;
-        } else if (segmentsMatch(parts.items, names.items, directory)) included = true;
-    }
-    return included;
-}
-
-/// Matches pattern segments against path segments. A path longer than the
-/// pattern lies inside a matched directory; with `partial`, a path that
-/// ends first may be a directory leading to a match.
-fn segmentsMatch(pattern: []const Str, names: []const Str, partial: bool) bool {
-    if (pattern.len == 0) return true;
-    if (names.len == 0) return partial;
-    if (std.mem.eql(u8, pattern[0], "**")) return segmentsMatch(pattern[1..], names, partial) or segmentsMatch(pattern, names[1..], partial);
-    return globSegment(pattern[0], names[0]) and segmentsMatch(pattern[1..], names[1..], partial);
+/// The target pnpm writes for symlink `rel` in `root`: it must resolve to a
+/// regular file inside `root`, and an absolute target becomes relative.
+fn internalLink(io: std.Io, a: Allocator, root: Str, rel: Str) !?Str {
+    const cwd = std.Io.Dir.cwd();
+    const host = try std.fs.path.join(a, &.{ root, rel });
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const target = try a.dupe(u8, buffer[0..try cwd.readLink(io, host, &buffer)]);
+    const absolute = std.fs.path.isAbsolute(target);
+    if (!absolute) _ = pnpm.normalize(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ std.fs.path.dirnamePosix(rel) orelse ".", target })) catch return null;
+    const real_root = try cwd.realPathFileAlloc(io, root, a);
+    const real = cwd.realPathFileAlloc(io, host, a) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return null,
+        else => return err,
+    };
+    if (real.len <= real_root.len or !std.mem.startsWith(u8, real, real_root) or real[real_root.len] != std.fs.path.sep) return null;
+    if ((try cwd.statFile(io, real, .{})).kind != .file) return null;
+    if (!absolute) return target;
+    const inside = try a.dupe(u8, real[real_root.len + 1 ..]);
+    std.mem.replaceScalar(u8, inside, '\\', '/');
+    return try pnpm.relative(a, rel, inside);
 }
 
 /// Matches `*` and `?` within one path segment.
@@ -1264,7 +1263,18 @@ fn binLinks(io: std.Io, a: Allocator, pkg: *Package) !void {
         var entries: std.ArrayList(struct { Str, Str }) = .empty;
         switch (info.bin orelse continue) {
             .string => |file| try entries.append(a, .{ info.name[if (std.mem.indexOfScalar(u8, info.name, '/')) |i| i + 1 else 0..], file }),
-            .object => |map| for (map.keys(), map.values()) |name, file| if (file == .string) try entries.append(a, .{ name, file.string }),
+            // pnpm keeps URI-safe names, `$`, and scoped names, whose scope it drops.
+            .object => |map| for (map.keys(), map.values()) |name, file| {
+                if (file != .string) continue;
+                const safe = for (name) |c| {
+                    if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-_.!~*'()", c) == null) break false;
+                } else true;
+                if (safe or std.mem.eql(u8, name, "$")) {
+                    try entries.append(a, .{ name, file.string });
+                } else if (name.len > 0 and name[0] == '@') {
+                    try entries.append(a, .{ name[if (std.mem.indexOfScalar(u8, name, '/')) |i| i + 1 else 0..], file.string });
+                }
+            },
             else => continue,
         }
         for (entries.items) |item| {
@@ -1354,7 +1364,7 @@ fn nodeLock(io: std.Io, a: Allocator, log: *std.Io.Writer) !Str {
 pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
     try engine.requireRegular(io, "pnpm-lock.yaml");
-    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)));
+    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = "." }, try layoutOptions(io, a, "."));
     var manifest = if (cwd.access(io, "six.json", .{})) |_| try readJson(Manifest, io, a, log, "six.json") else |_| blk: {
         const Info = struct { name: Str = "app", version: Str = "0.0.0", scripts: ?std.json.Value = null };
         const info = std.json.parseFromSliceLeaky(Info, a, try cwd.readFileAlloc(io, "package.json", a, .limited(1024 * 1024)), .{ .ignore_unknown_fields = true }) catch Info{};

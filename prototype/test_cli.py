@@ -371,7 +371,7 @@ class Six(unittest.TestCase):
         (project / 'coverage').mkdir()
         (project / '.gitignore').write_text('/coverage/\n')
         (project / 'package.json').write_text(json.dumps({'name': '@me/App', 'version': '1.2.3', 'scripts': {'build': 'tsdown', 'lint': 'eslint .'}}))
-        self.assertIn('six.json now reads pnpm-lock.yaml: 3 npm packages and 6 links', self.cli('import', 'pnpm', cwd=project))
+        self.assertIn('six.json now reads pnpm-lock.yaml: 3 npm packages and 8 links', self.cli('import', 'pnpm', cwd=project))
         manifest = json.loads((project / 'six.json').read_text())
         self.assertEqual((manifest['name'], manifest['version'], manifest['build']['toolchain'], manifest['pnpm']),
                          ('me-app', '1.2.3', 'node.lock', 'pnpm-lock.yaml'))
@@ -428,6 +428,10 @@ class Six(unittest.TestCase):
               cat(out, "packages/web/node_modules/a/index.txt", 0);
               cat(out, "packages/web/node_modules/lib/index.txt", 0);
               cat(out, "packages/web/node_modules/stale/hostname", 0);
+              for (const char **dep = (const char *[]){"@s/b", "a", "bee", "c-glibc", "c-musl", "lib", "win", 0}; *dep; dep++) {
+                snprintf(path, sizeof path, "node_modules/.pnpm/node_modules/%s/index.txt", *dep);
+                cat(out, path, 0);
+              }
               shim(out, "node_modules/.bin/a-cli");
               shim(out, "node_modules/.bin/b");
               shim(out, "packages/web/node_modules/.bin/a-cli");
@@ -458,6 +462,12 @@ class Six(unittest.TestCase):
             'node_modules/win/index.txt: missing', 'node_modules/a/extra/note.txt: dot components',
             'packages/web/node_modules/a/index.txt: a', 'packages/web/node_modules/lib/index.txt: lib',
             'packages/web/node_modules/stale/hostname: missing',
+            # Packages other than the root's direct dependencies are hoisted
+            # by their own names.
+            'node_modules/.pnpm/node_modules/@s/b/index.txt: b', 'node_modules/.pnpm/node_modules/a/index.txt: missing',
+            'node_modules/.pnpm/node_modules/bee/index.txt: missing', 'node_modules/.pnpm/node_modules/c-glibc/index.txt: missing',
+            'node_modules/.pnpm/node_modules/c-musl/index.txt: musl', 'node_modules/.pnpm/node_modules/lib/index.txt: missing',
+            'node_modules/.pnpm/node_modules/win/index.txt: missing',
             # The 0644 targets run through their #! interpreter, or node for bare JavaScript.
             'node_modules/.bin/a-cli: 755 exec node "$(dirname "$0")/../.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a/bin/cli.js" "$@"',
             'node_modules/.bin/b: 755 exec node "$(dirname "$0")/../.pnpm/@s+b@2.0.0/node_modules/@s/b/b.js" "$@"',
@@ -590,10 +600,11 @@ class Six(unittest.TestCase):
         project = self.work / 'local'
         files = {
             'packages/app/package.json': {'name': 'app', 'version': '1.0.0', 'scripts': {'build':
-                'mkdir -p dist && d=$(realpath node_modules/dir-a) && { cat $d/lib/a.txt $d/../link-b/b.txt; ls -A $d $d/lib; } > dist/out.txt'}},
+                'mkdir -p dist && d=$(realpath node_modules/dir-a) && { cat $d/lib/a.txt $d/../link-b/b.txt; cd $d; find . -mindepth 1 | sort; readlink lib/alias.txt;'
+                ' ls -A /tmp/work/packages/app/node_modules/.bin /tmp/work/node_modules/.pnpm/node_modules; } > /tmp/work/packages/app/dist/out.txt'}},
             'packages/other/package.json': {'name': 'other', 'version': '1.0.0', 'scripts': {'build': 'mkdir -p dist && cat node_modules/tgz-c/c.txt > dist/out.txt'}},
-            'vendor/dir-a/package.json': {'name': 'dir-a', 'version': '1.0.0', 'files': ['lib']},
-            'vendor/link-b/package.json': {'name': 'link-b', 'version': '1.0.0'},
+            'vendor/dir-a/package.json': {'name': 'dir-a', 'version': '1.0.0', 'files': ['lib', '!lib/drop.txt'], 'bin': {'@x/a': 'lib/a.js'}},
+            'vendor/link-b/package.json': {'name': 'link-b', 'version': '1.0.0', 'bin': {'b': 'b.sh'}},
             'package.json': {'name': 'local', 'version': '1.0.0'},
         }
         for path, info in files.items():
@@ -603,6 +614,16 @@ class Six(unittest.TestCase):
         (project / 'vendor/dir-a/lib/a.txt').write_text('a1\n')
         (project / 'vendor/dir-a/notes.txt').write_text('not packed\n')
         (project / 'vendor/link-b/b.txt').write_text('b1\n')
+        (project / 'vendor/link-b/b.sh').write_text('#!/bin/sh\n')
+        # npm-packlist 10's rules: negated `files`, nested ignore files, `**`,
+        # and symlinks that stay inside the package.
+        (project / 'vendor/dir-a/lib/a.js').write_text('#!/bin/sh\n')
+        (project / 'vendor/dir-a/lib/drop.txt').write_text('')
+        (project / 'vendor/dir-a/lib/.npmignore').write_text('**/*.tmp\n')
+        (project / 'vendor/dir-a/lib/deep').mkdir()
+        for name in ['lib/x.tmp', 'lib/deep/k.tmp', 'lib/deep/k.txt']:
+            (project / 'vendor/dir-a' / name).write_text('')
+        (project / 'vendor/dir-a/lib/alias.txt').symlink_to('a.txt')
         # Links out of the workspace and a nested install never reach the copy.
         (project / 'vendor/dir-a/evil').symlink_to('/etc')
         (project / 'vendor/dir-a/lib/host').symlink_to('/etc/hostname')
@@ -668,9 +689,13 @@ class Six(unittest.TestCase):
             log = self.cli('package', '--locked', cwd=project)
             found = re.search(r'^(?:artifact local@1.0.0/result|cache hit local@1.0.0): (\S+?)(?:/result)?$', log, re.M)
             return sorted(re.findall(r'^building (\w+)@', log, re.M)), (project / found[1] / 'result').read_text()
-        # The copy holds what `files` packs, without symlinks or node_modules.
-        self.assertEqual(build(), (['app', 'local', 'other'], 'a1\nb1\n/tmp/work/node_modules/.pnpm/dir-a@file+vendor+dir-a/node_modules/dir-a:\nlib\npackage.json\n\n'
-                                   '/tmp/work/node_modules/.pnpm/dir-a@file+vendor+dir-a/node_modules/dir-a/lib:\na.txt\nc1\n'))
+        # The copy holds what pnpm 12 packs, without node_modules or links
+        # that leave it. As with pnpm, the store entry's `.bin` holds its own
+        # executable, by its unscoped name, but not those of `link:`
+        # dependencies, and every package but link-b is hoisted.
+        self.assertEqual(build(), (['app', 'local', 'other'], 'a1\nb1\n./lib\n./lib/a.js\n./lib/a.txt\n./lib/alias.txt\n./lib/deep\n./lib/deep/k.txt\n'
+                                   './node_modules\n./node_modules/.bin\n./node_modules/.bin/a\n./package.json\na.txt\n'
+                                   '/tmp/work/node_modules/.pnpm/node_modules:\n.bin\napp\ndir-a\nother\ntgz-c\n\n/tmp/work/packages/app/node_modules/.bin:\na\nc1\n'))
         # Each member rebuilds for the local files it reaches and no others.
         (project / 'vendor/dir-a/notes.txt').write_text('still not packed\n')
         self.assertEqual(build()[0], [])
@@ -691,6 +716,24 @@ class Six(unittest.TestCase):
                          ('link-b: link:vendor/link-b', 'link-b: link:/etc'), ('tarball: file:vendor/c.tgz', 'tarball: file:../c.tgz')]:
             (project / 'pnpm-lock.yaml').write_text(lock.replace(old, new))
             self.assertIn('UnsupportedPnpmDependency', self.cli('lock', cwd=project, code=1), new)
+
+    def test_pnpm_many_links(self):
+        # More links than bwrap accepts as arguments.
+        project = self.work / 'many'
+        (project / 'vendor/x').mkdir(parents=True)
+        (project / 'vendor/x/package.json').write_text('{"name":"x","version":"1.0.0"}')
+        (project / 'package.json').write_text('{"name":"many","version":"1.0.0"}')
+        deps = ''.join(f'      p{i}:\n        specifier: link:vendor/x\n        version: link:vendor/x\n' for i in range(5000))
+        (project / 'pnpm-lock.yaml').write_text(f"lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n{deps}")
+        subprocess.run(['git', 'init', '-q', project], check=True)
+        self.cli('import', 'pnpm', cwd=project)
+        manifest = json.loads((project / 'six.json').read_text())
+        manifest['build']['argv'] = ['/bin/sh', '-c', 'ls node_modules | wc -l > /tmp/out/result; cat node_modules/p4999/package.json >> /tmp/out/result']
+        (project / 'six.json').write_text(json.dumps(manifest))
+        self.cli('lock', cwd=project)
+        log = self.cli('package', '--locked', cwd=project)
+        found = re.search(r'^artifact many@1.0.0/result: (\S+)$', log, re.M)
+        self.assertEqual((project / found[1]).read_text(), '5000\n{"name":"x","version":"1.0.0"}')
 
     def test_pnpm_member_builds(self):
         project = self.work / 'members'

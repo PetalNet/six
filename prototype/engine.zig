@@ -192,6 +192,79 @@ pub fn requireRegular(io: std.Io, path: []const u8) !void {
 }
 
 /// Stats a path whose parent components are real directories, not links.
+/// Creates a link or script input at host path `place`.
+fn materialize(io: std.Io, place: []const u8, input: Input) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(place)) |parent| try cwd.createDirPath(io, parent);
+    if (input.link) |target| return cwd.symLink(io, target, place, .{});
+    try cwd.writeFile(io, .{ .sub_path = place, .data = input.script.?, .flags = .{ .permissions = .executable_file } });
+}
+
+/// Appends one GNU tar entry: a regular file ('0'), symlink ('2'), or the
+/// long-name records ('L', 'K') that paths and targets over 99 bytes need.
+fn tarEntry(w: *std.Io.Writer, typeflag: u8, path: []const u8, link: []const u8, mode: u32, data: []const u8) !void {
+    if (path.len > 99 or link.len > 99) {
+        var buffer: [8192]u8 = undefined;
+        if (path.len > 99) try tarEntry(w, 'L', "././@LongLink", "", 0, try std.fmt.bufPrint(&buffer, "{s}\x00", .{path}));
+        if (link.len > 99) try tarEntry(w, 'K', "././@LongLink", "", 0, try std.fmt.bufPrint(&buffer, "{s}\x00", .{link}));
+    }
+    var header: [512]u8 = @splat(0);
+    @memcpy(header[0..@min(path.len, 99)], path[0..@min(path.len, 99)]);
+    _ = try std.fmt.bufPrint(header[100..107], "{o:0>7}", .{mode});
+    _ = try std.fmt.bufPrint(header[108..115], "{o:0>7}", .{0});
+    _ = try std.fmt.bufPrint(header[116..123], "{o:0>7}", .{0});
+    _ = try std.fmt.bufPrint(header[124..135], "{o:0>11}", .{data.len});
+    _ = try std.fmt.bufPrint(header[136..147], "{o:0>11}", .{0});
+    header[156] = typeflag;
+    @memcpy(header[157..][0..@min(link.len, 99)], link[0..@min(link.len, 99)]);
+    @memcpy(header[257..265], "ustar  \x00");
+    @memset(header[148..156], ' ');
+    var sum: u32 = 0;
+    for (header) |byte| sum += byte;
+    _ = try std.fmt.bufPrint(header[148..155], "{o:0>6}\x00", .{sum});
+    try w.writeAll(&header);
+    try w.writeAll(data);
+    try w.splatByteAll(0, (512 - data.len % 512) % 512);
+}
+
+/// Whether `inner` lies strictly beneath `outer`.
+fn nested(outer: []const u8, inner: []const u8) bool {
+    return inner.len > outer.len and std.mem.startsWith(u8, inner, outer) and inner[outer.len] == '/';
+}
+
+/// Mounts pinned tree `host` at `dest` entry by entry into a fresh directory,
+/// so inputs at `inner` paths, such as a store entry's `node_modules/.bin`,
+/// can sit beside its read-only files. Directories leading to an inner path
+/// split the same way.
+fn mountSplit(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u8), host: []const u8, bound: []const u8, dest: []const u8, rel: []const u8, inner: []const []const u8, writable: bool, mounted: *std.ArrayList([]const u8)) !void {
+    try command.appendSlice(a, &.{ "--dir", dest });
+    var dir = try std.Io.Dir.cwd().openDir(io, host, .{ .iterate = true });
+    defer dir.close(io);
+    var names: std.ArrayList(struct { []const u8, bool }) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| try names.append(a, .{ try a.dupe(u8, entry.name), entry.kind == .directory });
+    std.mem.sort(@TypeOf(names.items[0]), names.items, {}, struct {
+        fn lessThan(_: void, l: @TypeOf(names.items[0]), r: @TypeOf(names.items[0])) bool {
+            return std.mem.lessThan(u8, l[0], r[0]);
+        }
+    }.lessThan);
+    for (names.items) |item| {
+        const name, const is_dir = item;
+        const sub = if (rel.len == 0) name else try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, name });
+        const from = try std.fmt.allocPrint(a, "{s}/{s}", .{ bound, name });
+        const to = try std.fmt.allocPrint(a, "{s}/{s}", .{ dest, name });
+        const leads = for (inner) |path| {
+            if (nested(sub, path)) break true;
+        } else false;
+        if (leads and is_dir) {
+            try mountSplit(io, a, command, try std.fs.path.join(a, &.{ host, name }), from, to, sub, inner, writable, mounted);
+            continue;
+        }
+        try command.appendSlice(a, &.{ if (writable) "--bind" else "--ro-bind", from, to });
+        if (writable) try mounted.append(a, to);
+    }
+}
+
 fn statEntry(io: std.Io, path: []const u8) !std.Io.File.Stat {
     const cwd = std.Io.Dir.cwd();
     for (path, 0..) |byte, i| {
@@ -583,12 +656,29 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         }
     }
     // An input may sit inside a directory input that has no files there;
-    // bwrap then creates its mount point or link in that directory's copy.
+    // bwrap then creates its mount point or link in that directory's copy,
+    // or, for a pinned tree, beside its entries (see `mountSplit`).
     for (action.inputs) |inner| for (action.inputs, trees) |outer, tree| {
         if (inner.overlay or outer.overlay) continue;
-        if (inner.path.len <= outer.path.len or !std.mem.startsWith(u8, inner.path, outer.path) or inner.path[outer.path.len] != '/') continue;
-        const copy = tree orelse return error.OverlappingInputPath;
-        if (!copy.directory or copy.holds(inner.path[outer.path.len + 1 ..])) return error.OverlappingInputPath;
+        if (!nested(outer.path, inner.path)) continue;
+        const sub = inner.path[outer.path.len + 1 ..];
+        const copy = tree orelse {
+            if (outer.digest == null) return error.OverlappingInputPath;
+            const source = outer.source.?;
+            if ((try statEntry(io, source)).kind != .directory) return error.OverlappingInputPath;
+            // Every existing ancestor must be a directory, and the path itself new.
+            var at: usize = 0;
+            while (at <= sub.len) : (at += 1) {
+                if (at < sub.len and sub[at] != '/') continue;
+                const kind = (statEntry(io, try std.fmt.allocPrint(allocator, "{s}/{s}", .{ source, sub[0..at] })) catch |err| switch (err) {
+                    error.FileNotFound => break,
+                    else => return err,
+                }).kind;
+                if (at == sub.len or kind != .directory) return error.OverlappingInputPath;
+            }
+            continue;
+        };
+        if (!copy.directory or copy.holds(sub)) return error.OverlappingInputPath;
     };
     for (action.outputs, 0..) |output, i| {
         try checkPath(output.name);
@@ -626,34 +716,65 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const output_dir = if (windows) work else try std.fs.path.join(allocator, &.{ root, work });
     const toolchain_root = if (windows) rootfs else try std.fs.path.join(allocator, &.{ root, rootfs });
     var command: std.ArrayList([]const u8) = .empty;
+    const args_path = try std.fmt.allocPrint(allocator, "{s}.args", .{work});
     if (windows) {
         // Keep recipe arguments out of shell code. Only the digest-derived
         // toolchain path is relative to the WSL user's cache.
         try command.appendSlice(allocator, &.{
-            try systemTool(allocator, "wsl"), "--cd",         root,                                                   "--exec",                                                 "/bin/sh", "-c",
-            \\root="${XDG_CACHE_HOME:-$HOME/.cache}/six/$1" args=$2 inputs=$3; shift 3
+            try systemTool(allocator, "wsl"), "--cd",         root,      "--exec",                                                 "/bin/sh",                                                 "-c",
+            \\root="${XDG_CACHE_HOME:-$HOME/.cache}/six/$1" args=$2 inputs=$3 skeleton=$4; shift 4
             \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain: run six fetch' >&2; exit 1; }
+            \\rm -rf -- "$skeleton" && mkdir -p -- "$skeleton" && tar -xf "$inputs/skeleton.tar" -C "$skeleton" || exit 1
             \\/usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / --args 3 "$@" 3<"$args"
             \\status=$?
-            \\rm -rf -- "$inputs"
+            \\rm -rf -- "$inputs" "$skeleton"
             \\exit "$status"
             ,
-            "six",                            toolchain_root, try std.fmt.allocPrint(allocator, "{s}.args", .{work}), try std.fmt.allocPrint(allocator, "{s}.inputs", .{work}),
+            "six",                            toolchain_root, args_path, try std.fmt.allocPrint(allocator, "{s}.inputs", .{work}), try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}),
         });
     } else {
         try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", toolchain_root, "/" });
     }
     const options_start = command.items.len;
-    try command.appendSlice(allocator, &.{
-        "--proc", "/proc",     "--dev",
-        "/dev",   "--tmpfs",   "/tmp",
-        "--dir",  "/tmp/work",
-    });
     // Never reopen an editor's live path after hashing it.
     const snapshots = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});
     try cwd.deleteTree(io, snapshots);
     try cwd.createDirPath(io, snapshots);
     defer cwd.deleteTree(io, snapshots) catch {};
+    // Links and scripts outside copied trees, such as a pnpm layout, live in
+    // one directory bound as /tmp/work: bwrap takes at most 9000 arguments,
+    // fewer than a large layout's links would need one by one. On Windows,
+    // WSL unpacks them from a tar into its own /tmp, where Linux symlinks and
+    // execute bits work.
+    const skeleton = if (windows) try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}) else try std.fs.path.join(allocator, &.{ root, snapshots, "skeleton" });
+    var skeleton_tar: std.Io.Writer.Allocating = .init(allocator);
+    if (!windows) try cwd.createDirPath(io, try std.fmt.allocPrint(allocator, "{s}/skeleton", .{snapshots}));
+    const containers = try allocator.alloc(?usize, action.inputs.len);
+    for (action.inputs, containers) |input, *slot| {
+        slot.* = null;
+        if (input.overlay or (input.link == null and input.script == null)) continue;
+        for (action.inputs, trees, 0..) |outer, tree, j| {
+            const copy = tree orelse continue;
+            if (outer.overlay or !copy.directory or !nested(outer.path, input.path)) continue;
+            if (slot.* == null or action.inputs[slot.*.?].path.len < outer.path.len) slot.* = j;
+        }
+        if (slot.* != null) continue;
+        if (windows) {
+            if (input.link) |target| try tarEntry(&skeleton_tar.writer, '2', input.path, target, 0o777, "") else try tarEntry(&skeleton_tar.writer, '0', input.path, "", 0o755, input.script.?);
+        } else {
+            const place = try std.fmt.allocPrint(allocator, "{s}/skeleton/{s}", .{ snapshots, input.path });
+            try materialize(io, place, input);
+        }
+    }
+    if (windows) {
+        try skeleton_tar.writer.splatByteAll(0, 1024);
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/skeleton.tar", .{snapshots}), .data = skeleton_tar.written() });
+    }
+    try command.appendSlice(allocator, &.{
+        "--proc",    "/proc", "--dev",  "/dev",
+        "--tmpfs",   "/tmp",  "--bind", skeleton,
+        "/tmp/work",
+    });
     // Mount outer directories before the inputs inside them.
     const order = try allocator.alloc(usize, action.inputs.len);
     for (order, 0..) |*slot, i| slot.* = i;
@@ -669,6 +790,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         const entry = trees[i];
         const blobs = contents[i];
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
+        if (input.link != null or input.script != null) if (containers[i]) |j| {
+            // Inside a copied tree: on Linux, write it into that tree's copy.
+            if (!windows) {
+                try materialize(io, try std.fmt.allocPrint(allocator, "{s}/{d}/{s}", .{ snapshots, j, input.path[action.inputs[j].path.len + 1 ..] }), input);
+                continue;
+            }
+        } else continue;
         const tree = entry orelse {
             if (input.link) |target| {
                 try command.appendSlice(allocator, &.{ "--symlink", target, destination });
@@ -681,7 +809,19 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
                 try command.appendSlice(allocator, &.{ "--remount-ro", destination });
                 continue;
             }
-            try command.appendSlice(allocator, &.{ "--ro-bind", if (windows) pinned else try std.fs.path.join(allocator, &.{ root, pinned }), destination });
+            const bound = if (windows) pinned else try std.fs.path.join(allocator, &.{ root, pinned });
+            var inner: std.ArrayList([]const u8) = .empty;
+            for (action.inputs) |other| if (!other.overlay and nested(input.path, other.path)) try inner.append(allocator, other.path[input.path.len + 1 ..]);
+            if (inner.items.len > 0) {
+                var mounted: std.ArrayList([]const u8) = .empty;
+                try mountSplit(io, allocator, &command, pinned, bound, destination, "", inner.items, windows and input.executables.len > 0, &mounted);
+                if (windows and input.executables.len > 0) {
+                    for (input.executables) |file| try command.appendSlice(allocator, &.{ "--chmod", "0755", try std.fmt.allocPrint(allocator, "{s}/{s}", .{ destination, file }) });
+                    for (mounted.items) |path| try command.appendSlice(allocator, &.{ "--remount-ro", path });
+                }
+                continue;
+            }
+            try command.appendSlice(allocator, &.{ "--ro-bind", bound, destination });
             continue;
         };
         const source = try std.fmt.allocPrint(allocator, "{s}/{d}", .{ snapshots, i });
@@ -726,7 +866,6 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         // Windows caps a command line at 32767 characters, which a package
         // manager layout's mounts exceed, so bwrap reads its options from a
         // NUL-separated file in the workspace.
-        const args_path = command.items[options_start - 2];
         var options: std.ArrayList(u8) = .empty;
         for (command.items[options_start..]) |arg| {
             try options.appendSlice(allocator, arg);
@@ -735,7 +874,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try cwd.writeFile(io, .{ .sub_path = args_path, .data = options.items });
         command.shrinkRetainingCapacity(options_start);
     }
-    defer if (windows) cwd.deleteFile(io, command.items[options_start - 2]) catch {};
+    defer if (windows) cwd.deleteFile(io, args_path) catch {};
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
     try log.print("building {s} (pinned toolchain, network off, declared workspace files only)\n", .{task.name});
