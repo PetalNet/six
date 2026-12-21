@@ -67,6 +67,11 @@ assemble() (
     case "${url##*/}" in
       zig-*.tar.xz|roc-*.tar.gz)
         tar -xf "$archive" -C "$root" --strip-components=1 ;;
+      *.pkg.tar.zst)
+        # An Arch Linux package, such as glibc: its files without the package
+        # metadata, headers or docs. glibc programs load /lib64's loader.
+        tar --zstd -xf "$archive" -C "$root" --exclude='.[A-Z]*' --exclude=usr/include --exclude=usr/share
+        [[ -e $root/lib64 || ! -e $root/usr/lib/ld-linux-x86-64.so.2 ]] || ln -s usr/lib "$root/lib64" ;;
       *.tar.zst)
         tar --zstd -xf "$archive" -C "$root" targets/x64musl/{rcrt1.o,libc.a} ;;
       ZigGlue.roc) cp "$archive" "$root/" ;;

@@ -500,6 +500,76 @@ class Six(unittest.TestCase):
         (project / 'pnpm-lock.yaml').write_text(lock.replace("lockfileVersion: '9.0'", "lockfileVersion: '6.0'"))
         self.assertIn('UnsupportedPnpmLockVersion', self.cli('import', 'pnpm', cwd=project, code=1))
 
+    def test_pnpm_glibc(self):
+        # A native package built for each C library, as napi-rs and DuckDB publish them.
+        files = {}
+        _, env, base, _ = self.https(files)
+        packages, lines = {'n@1.0.0': ''}, []
+        for libc in ['musl', 'glibc']:
+            packages[f'n-{libc}@1.0.0'] = f"\n    os: [linux]\n    cpu: [x64]\n    libc: [{libc}]"
+        for release, meta in packages.items():
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as tar:
+                body = json.dumps({'name': release.split('@')[0], 'version': '1.0.0'}).encode()
+                info = tarfile.TarInfo('package/package.json')
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+            files[f'/{release}.tgz'] = data.getvalue()
+            sri = 'sha512-' + base64.b64encode(hashlib.sha512(data.getvalue()).digest()).decode()
+            lines.append(f"  '{release}':\n    resolution: {{integrity: {sri}, tarball: {base}/{release}.tgz}}{meta}\n")
+        lock = textwrap.dedent("""\
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  n:
+                    specifier: 1.0.0
+                    version: 1.0.0
+
+            packages:
+
+            """) + '\n'.join(lines) + textwrap.dedent("""
+            snapshots:
+
+              n@1.0.0:
+                optionalDependencies:
+                  n-glibc: 1.0.0
+                  n-musl: 1.0.0
+
+              n-glibc@1.0.0:
+                optional: true
+
+              n-musl@1.0.0:
+                optional: true
+            """)
+        project = self.work / 'glibc'
+        project.mkdir()
+        (project / 'pnpm-lock.yaml').write_text(lock)
+        (project / 'package.json').write_text(json.dumps({'name': 'glibc', 'version': '1.0.0', 'scripts': {'build':
+            'mkdir -p dist && { ls node_modules/.pnpm; node -p "process.report.getReport().header.glibcVersionRuntime"; } > dist/out.txt'}}))
+        subprocess.run(['git', 'init', '-q', project], check=True)
+
+        def build(*flags):
+            (project / 'node.lock').unlink(missing_ok=True)
+            self.cli('import', 'pnpm', *flags, cwd=project)
+            self.cli('lock', cwd=project, env=env)
+            log = self.cli('package', '--locked', cwd=project, env=env)
+            found = re.search(r'^(?:artifact|cache hit) glibc@1.0.0(?:/result)?: (\S+?)(?:/result)?$', log, re.M)
+            return found[1], (project / found[1] / 'result/out.txt').read_text()
+        # The glibc toolchain runs the official Node build on its own pinned
+        # glibc and lays out the glibc package instead of the musl one.
+        glibc = build('--glibc')
+        self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node-glibc.lock').read_bytes())
+        self.assertEqual(glibc[1], 'n-glibc@1.0.0\nn@1.0.0\nnode_modules\n2.44\n')
+        musl = build()
+        self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node.lock').read_bytes())
+        self.assertEqual(musl[1], 'n-musl@1.0.0\nn@1.0.0\nnode_modules\nundefined\n')
+        self.assertNotEqual(glibc[0], musl[0])
+        # An existing node.lock decides the C library.
+        self.assertIn('node.lock pins Node\'s musl build; remove it to import with --glibc', self.cli('import', 'pnpm', '--glibc', cwd=project, code=1))
+
     def test_pnpm_patches(self):
         data = io.BytesIO()
         with tarfile.open(fileobj=data, mode='w:gz') as tar:

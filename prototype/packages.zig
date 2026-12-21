@@ -822,7 +822,7 @@ fn patchPaths(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, foun
 /// and whether its pnpm puts a package's own executables in its store
 /// entry's `.bin`, which pnpm 12 does and earlier releases don't. Without a
 /// `packageManager` pin, Six follows current pnpm.
-fn layoutOptions(io: std.Io, a: Allocator, root: Str) !pnpm.Options {
+fn layoutOptions(io: std.Io, a: Allocator, root: Str, libc: pnpm.Libc) !pnpm.Options {
     const read = struct {
         fn file(i: std.Io, al: Allocator, dir: Str, name: Str) Str {
             const path = std.fs.path.join(al, &.{ dir, name }) catch return "";
@@ -831,7 +831,38 @@ fn layoutOptions(io: std.Io, a: Allocator, root: Str) !pnpm.Options {
     };
     var out = try pnpm.options(a, read.file(io, a, root, "pnpm-workspace.yaml"), read.file(io, a, root, ".npmrc"));
     if (pnpmMajor(io, a, root)) |major| out.own_bins = major >= 12;
+    out.libc = libc;
     return out;
+}
+
+/// The C library of the Node build the recipes' toolchains pin: glibc for an
+/// official nodejs.org build, musl for the unofficial musl build or when no
+/// toolchain pins Node. The recipes of a package share one `node_modules`, so
+/// they must agree.
+fn nodeLibc(io: std.Io, a: Allocator, manifest: Manifest) !pnpm.Libc {
+    var found: ?pnpm.Libc = null;
+    var recipes: std.ArrayList(Recipe) = .empty;
+    try recipes.append(a, manifest.build);
+    if (manifest.tasks) |tasks| try recipes.appendSlice(a, tasks.map.values());
+    for (recipes.items) |recipe| {
+        const libc = toolchainLibc(io, a, recipe.toolchain) orelse continue;
+        if (found != null and found.? != libc) return error.MixedNodeLibc;
+        found = libc;
+    }
+    return found orelse .musl;
+}
+
+fn toolchainLibc(io: std.Io, a: Allocator, lock: Str) ?pnpm.Libc {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024)) catch return null;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| {
+        const url = line[(std.mem.lastIndexOfScalar(u8, line, ' ') orelse continue) + 1 ..];
+        const file = url[(std.mem.lastIndexOfScalar(u8, url, '/') orelse continue) + 1 ..];
+        if (!std.mem.startsWith(u8, file, "node-v")) continue;
+        if (std.mem.endsWith(u8, file, "-linux-x64-musl.tar.xz")) return .musl;
+        if (std.mem.endsWith(u8, file, "-linux-x64.tar.xz")) return .glibc;
+    }
+    return null;
 }
 
 /// The major version of the pnpm that `root`'s `packageManager` pins.
@@ -871,7 +902,7 @@ fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: 
     try engine.requireRegular(io, lock);
     const prefix = std.fs.path.dirnamePosix(pkg.manifest.pnpm.?) orelse "";
     const root = try pkg.local(a, if (prefix.len == 0) "." else prefix);
-    const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = root }, try layoutOptions(io, a, root));
+    const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = root }, try layoutOptions(io, a, root, try nodeLibc(io, a, pkg.manifest)));
     const downloads, const links, const copies, const ignore, pkg.bins = try convert(a, found, prefix);
     try patchPaths(io, a, log, pkg, found, prefix, downloads);
     for (downloads) |*d| if (std.mem.startsWith(u8, d.url, "file:")) {
@@ -1320,10 +1351,14 @@ fn shimScript(io: std.Io, a: Allocator, host: Str, relative: Str) !?Str {
     return try std.fmt.allocPrint(a, "#!/bin/sh\nexec {s}{s}\"$(dirname \"$0\")/{s}\" \"$@\"\n", .{ interpreter, sep, relative });
 }
 
-/// The embedded node.lock, with Node replaced by the exact version a
-/// `.nvmrc` or `.node-version` names, pinned by its published SHA-256.
-fn nodeLock(io: std.Io, a: Allocator, log: *std.Io.Writer) !Str {
-    const embedded = @embedFile("node.lock");
+/// The embedded node.lock, or node-glibc.lock for glibc, with Node replaced
+/// by the exact version a `.nvmrc` or `.node-version` names, pinned by its
+/// published SHA-256.
+fn nodeLock(io: std.Io, a: Allocator, log: *std.Io.Writer, libc: pnpm.Libc) !Str {
+    const embedded = switch (libc) {
+        .musl => @embedFile("node.lock"),
+        .glibc => @embedFile("node-glibc.lock"),
+    };
     const cwd = std.Io.Dir.cwd();
     const file, const pinned = for ([_]Str{ ".nvmrc", ".node-version" }) |file| {
         const text = cwd.readFileAlloc(io, file, a, .limited(256)) catch continue;
@@ -1332,8 +1367,10 @@ fn nodeLock(io: std.Io, a: Allocator, log: *std.Io.Writer) !Str {
     const version = if (std.mem.startsWith(u8, pinned, "v")) pinned[1..] else pinned;
     if (std.mem.count(u8, version, ".") != 2) return embedded;
     _ = parseVersion(version) catch return embedded;
-    const tarball = try std.fmt.allocPrint(a, "node-v{s}-linux-x64-musl.tar.xz", .{version});
-    const url = try std.fmt.allocPrint(a, "https://unofficial-builds.nodejs.org/download/release/v{s}/", .{version});
+    const tarball, const url = switch (libc) {
+        .musl => .{ try std.fmt.allocPrint(a, "node-v{s}-linux-x64-musl.tar.xz", .{version}), try std.fmt.allocPrint(a, "https://unofficial-builds.nodejs.org/download/release/v{s}/", .{version}) },
+        .glibc => .{ try std.fmt.allocPrint(a, "node-v{s}-linux-x64.tar.xz", .{version}), try std.fmt.allocPrint(a, "https://nodejs.org/dist/v{s}/", .{version}) },
+    };
     try cwd.createDirPath(io, ".out");
     const tmp = ".out/SHASUMS256.txt";
     defer cwd.deleteFile(io, tmp) catch {};
@@ -1361,10 +1398,17 @@ fn nodeLock(io: std.Io, a: Allocator, log: *std.Io.Writer) !Str {
 /// Points the `six.json` package here at `pnpm-lock.yaml`, so its npm packages
 /// mount as pnpm would lay them out. Without a manifest, it starts one from
 /// `package.json` that runs `tsc` when TypeScript is a dependency.
-pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
+pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, glibc: bool) !void {
     const cwd = std.Io.Dir.cwd();
     try engine.requireRegular(io, "pnpm-lock.yaml");
-    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = "." }, try layoutOptions(io, a, "."));
+    // An existing node.lock decides; --glibc only writes a new one.
+    const pinned = toolchainLibc(io, a, "node.lock");
+    if (glibc and pinned == .musl) {
+        try log.print("node.lock pins Node's musl build; remove it to import with --glibc\n", .{});
+        return error.NodeLibcPinned;
+    }
+    const libc: pnpm.Libc = pinned orelse if (glibc) .glibc else .musl;
+    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = "." }, try layoutOptions(io, a, ".", libc));
     var manifest = if (cwd.access(io, "six.json", .{})) |_| try readJson(Manifest, io, a, log, "six.json") else |_| blk: {
         const Info = struct { name: Str = "app", version: Str = "0.0.0", scripts: ?std.json.Value = null };
         const info = std.json.parseFromSliceLeaky(Info, a, try cwd.readFileAlloc(io, "package.json", a, .limited(1024 * 1024)), .{ .ignore_unknown_fields = true }) catch Info{};
@@ -1448,7 +1492,7 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
     defer staged.deinit(io);
     try staged.file.writeStreamingAll(io, try jsonBytes(a, manifest));
     try staged.replace(io);
-    if (cwd.access(io, "node.lock", .{})) |_| {} else |_| try create(io, "node.lock", try nodeLock(io, a, log));
+    if (cwd.access(io, "node.lock", .{})) |_| {} else |_| try create(io, "node.lock", try nodeLock(io, a, log, libc));
     try ignoreStore(io, a);
     try log.print("six.json now reads pnpm-lock.yaml: {d} npm packages and {d} links; run six lock\n", .{ found.downloads.len, found.links.len });
 }

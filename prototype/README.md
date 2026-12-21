@@ -104,7 +104,16 @@ Hoisting follows `hoist`, `hoistPattern`, `publicHoistPattern`,
 `isolated` and a custom `virtualStoreDir`.
 Optional
 packages for other platforms are dropped; actions run on Linux x86-64 with
-musl. The lockfile stays the source of truth: after `pnpm add` or
+the C library of the Node build `node.lock` pins, musl by default.
+
+Some native packages, such as `@duckdb/node-api` 1.x, publish only glibc
+builds, which fail to load on musl with "Error loading shared library
+ld-linux-x86-64.so.2". `six import pnpm --glibc` writes `node.lock` from
+`node-glibc.lock` instead: the official Node build with glibc, libgcc and
+libstdc++ from pinned Arch Linux packages, and busybox, so no host library
+reaches the sandbox. Optional packages then follow glibc, and every action
+keys apart from its musl counterpart. An existing `node.lock` decides the C
+library; remove it to switch. The lockfile stays the source of truth: after `pnpm add` or
 `pnpm update`, run `six lock`, and `--locked` rejects a lockfile that changed
 since.
 
@@ -115,7 +124,8 @@ output. Scripts run with busybox `sh`, `node_modules/.bin` on `PATH`, and every
 top-level entry as a source except `.git`, `dist`, names `.gitignore` lists,
 and Six's own files. When
 `.nvmrc` or `.node-version` names an exact version, `node.lock` pins that Node
-release from `unofficial-builds.nodejs.org` by its published SHA-256.
+release from `unofficial-builds.nodejs.org`, or `nodejs.org` with `--glibc`,
+by its published SHA-256.
 
 A recipe's `"output"` names a directory, such as `dist`, that the tool writes
 in place of copying it from the sources. Six publishes it as the result and
