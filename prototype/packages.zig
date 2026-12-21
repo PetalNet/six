@@ -237,6 +237,7 @@ const Download = struct {
     }
 };
 const Link = struct { path: Str, target: Str };
+const Shim = struct { path: Str, script: Str };
 
 const Recipe = struct {
     toolchain: Str,
@@ -322,6 +323,13 @@ const Package = struct {
     entry: ?Lock.Entry = null,
     /// Dependencies from a pnpm lockfile that may add `node_modules/.bin` links.
     bins: []const pnpm.Bin = &.{},
+    /// `node_modules/.bin` scripts computed from `bins`.
+    shims: []const Shim = &.{},
+    /// Dependency names whose result also mounts at a path, such as a
+    /// workspace member's `dist`, besides `deps/<name>`.
+    mounts: std.StringHashMapUnmanaged(Str) = .empty,
+    /// Built from another package's pnpm lockfile, which pins the downloads.
+    derived: bool = false,
 
     const Edge = struct {
         child: *Package,
@@ -366,6 +374,11 @@ const Package = struct {
                 pinned = pinned or std.mem.eql(u8, link.path, source);
                 try inputs.append(a, .{ .path = link.path, .link = link.target });
             }
+            for (self.shims) |shim| {
+                if (!covers(source, shim.path)) continue;
+                pinned = pinned or std.mem.eql(u8, shim.path, source);
+                try inputs.append(a, .{ .path = shim.path, .script = shim.script });
+            }
             var exclude: std.ArrayList(Str) = .empty;
             for (self.manifest.ignore) |dir| {
                 try engine.checkPath(dir);
@@ -380,6 +393,7 @@ const Package = struct {
         for (deps) |id| {
             const name = id[0..std.mem.indexOfScalar(u8, id, '@').?];
             try inputs.append(a, .{ .path = try std.fmt.allocPrint(a, "deps/{s}", .{name}), .producer = id, .output = "result" });
+            if (self.mounts.get(name)) |path| try inputs.append(a, .{ .path = path, .producer = id, .output = "result" });
         }
         const argv = try a.dupe(Str, recipe.argv);
         var output = native;
@@ -527,8 +541,10 @@ const Resolver = struct {
                 if (try pkg.pinned_deps.fetchPut(self.a, id[0..at], id) != null) return error.StaleLock;
             }
             const locked = p.downloads orelse &.{};
-            if (locked.len != downloads.len) return error.StaleLock;
-            for (locked, downloads) |old, d| if (!old.same(d)) return error.StaleLock;
+            if (!pkg.derived) {
+                if (locked.len != downloads.len) return error.StaleLock;
+                for (locked, downloads) |old, d| if (!old.same(d)) return error.StaleLock;
+            } else if (locked.len != 0) return error.StaleLock;
         }
         pkg.pin = pin;
         for (downloads, 0..) |d, i| {
@@ -581,7 +597,7 @@ const Resolver = struct {
         }
         if (pkg.pin) |p| if (p.dependencies.len != deps.len) return error.StaleLock;
         const downloads = pkg.manifest.downloads;
-        pkg.entry = .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps, .downloads = if (downloads.len == 0) null else downloads };
+        pkg.entry = .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps, .downloads = if (downloads.len == 0 or pkg.derived) null else downloads };
         pkg.build_id = @intCast(index);
         pkg.state = .ready;
         for (pkg.parents.items) |parent| {
@@ -674,7 +690,7 @@ fn convert(a: Allocator, found: pnpm.Layout, prefix: Str) !struct { []Download, 
 }
 
 /// Extends a manifest with its pnpm lockfile's layout, relative to the lockfile.
-fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: Str) !void {
+fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: Str) !pnpm.Layout {
     errdefer log.print("while reading {s}\n", .{lock}) catch {};
     try engine.requireRegular(io, lock);
     const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)));
@@ -687,13 +703,13 @@ fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: 
     // A hash-pinned `packageManager` puts that pnpm on the recipe's PATH, for
     // tools such as turbo that run member scripts through it.
     const Info = struct { packageManager: ?Str = null };
-    const json = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ std.fs.path.dirname(lock) orelse ".", "package.json" }), a, .limited(1024 * 1024)) catch return;
-    const info = std.json.parseFromSliceLeaky(Info, a, json, .{ .ignore_unknown_fields = true }) catch return;
-    const spec = info.packageManager orelse return;
-    if (!std.mem.startsWith(u8, spec, "pnpm@")) return;
-    const plus = std.mem.indexOf(u8, spec, "+sha512.") orelse return;
+    const json = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ std.fs.path.dirname(lock) orelse ".", "package.json" }), a, .limited(1024 * 1024)) catch return found;
+    const info = std.json.parseFromSliceLeaky(Info, a, json, .{ .ignore_unknown_fields = true }) catch return found;
+    const spec = info.packageManager orelse return found;
+    if (!std.mem.startsWith(u8, spec, "pnpm@")) return found;
+    const plus = std.mem.indexOf(u8, spec, "+sha512.") orelse return found;
     const version = spec["pnpm@".len..plus];
-    _ = parseVersion(version) catch return;
+    _ = parseVersion(version) catch return found;
     var digest: [64]u8 = undefined;
     const hex = spec[plus + "+sha512.".len ..];
     if (hex.len != 128) return error.InvalidPackageManager;
@@ -709,12 +725,128 @@ fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: 
         .strip = 1,
     }} });
     pkg.bins = try std.mem.concat(a, pnpm.Bin, &.{ pkg.bins, &.{.{ .modules = modules, .package = path }} });
+    return found;
 }
 
-/// pnpm's `node_modules/.bin` links for direct dependencies, read from each
+/// A Six package name for an npm name: `@scope/pkg` becomes `scope-pkg`.
+fn sixName(a: Allocator, npm: Str) !?Str {
+    var name: std.ArrayList(u8) = .empty;
+    for (npm) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_') try name.append(a, std.ascii.toLower(c)) else if (c == '/' and name.items.len > 0) try name.append(a, '-');
+    }
+    while (name.items.len > 0 and !std.ascii.isLower(name.items[0])) _ = name.orderedRemove(0);
+    checkName(name.items) catch return null;
+    return name.items;
+}
+
+/// One cached package per pnpm workspace member with a `build` script, so a
+/// member rebuilds only when its own files, the workspace's top-level files or
+/// an upstream member's `dist` change. Scripts that turbo.json's `build`
+/// task depends on within the same package, such as `typegen`, run first.
+/// The owner depends on every member, so its tasks see each `dist` in place.
+fn memberBuilds(io: std.Io, a: Allocator, owner: *Package, found: pnpm.Layout, prefix: Str) ![]Package {
+    const at = struct {
+        fn path(al: Allocator, dir: Str, p: Str) !Str {
+            if (std.mem.eql(u8, p, ".")) return if (dir.len == 0) "." else dir;
+            return if (dir.len == 0) p else std.fs.path.join(al, &.{ dir, p });
+        }
+    };
+    const Scripts = std.json.ArrayHashMap(std.json.Value);
+    const Info = struct { name: Str = "", version: Str = "0.0.0", scripts: ?Scripts = null };
+    const Turbo = struct { tasks: ?std.json.ArrayHashMap(struct { dependsOn: []const Str = &.{} }) = null };
+    var first: []const Str = &.{};
+    if (std.Io.Dir.cwd().readFileAlloc(io, try owner.local(a, try at.path(a, prefix, "turbo.json")), a, .limited(1024 * 1024))) |bytes| {
+        const turbo = std.json.parseFromSliceLeaky(Turbo, a, bytes, .{ .ignore_unknown_fields = true }) catch Turbo{};
+        if (turbo.tasks) |tasks| if (tasks.map.get("build")) |build| {
+            var same: std.ArrayList(Str) = .empty;
+            for (build.dependsOn) |dep| if (std.mem.indexOfAny(u8, dep, "^#$") == null) try same.append(a, dep);
+            first = same.items;
+        };
+    } else |_| {}
+    const Member = struct { dir: Str, name: Str, version: Str, script: Str };
+    var built: std.ArrayList(Member) = .empty;
+    for (found.members) |importer| {
+        const dir = try at.path(a, prefix, importer);
+        if (std.mem.indexOfAny(u8, dir, "'\\") != null) continue;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, try owner.local(a, try std.fs.path.join(a, &.{ dir, "package.json" })), a, .limited(1024 * 1024)) catch continue;
+        const info = std.json.parseFromSliceLeaky(Info, a, bytes, .{ .ignore_unknown_fields = true }) catch continue;
+        const scripts = info.scripts orelse continue;
+        const build = scripts.map.get("build") orelse continue;
+        if (build != .string) continue;
+        const name = try sixName(a, info.name) orelse continue;
+        var script: std.ArrayList(u8) = .empty;
+        try script.print(a, "cd '{s}' && export PATH=\"$PWD/node_modules/.bin:$PATH\"", .{dir});
+        for (first) |pre| if (scripts.map.get(pre)) |text| if (text == .string) try script.print(a, " && {{ {s}\n}}", .{text.string});
+        try script.print(a, " && {{ {s}\n}}", .{build.string});
+        try built.append(a, .{ .dir = dir, .name = name, .version = if (parseVersion(info.version)) |_| info.version else |_| "0.0.0", .script = script.items });
+    }
+    if (built.items.len == 0) return &.{};
+    // Built members' `dist` comes from their results, never the checkout.
+    var dists: std.ArrayList(Str) = .empty;
+    var mounts: std.StringHashMapUnmanaged(Str) = .empty;
+    for (built.items) |m| {
+        const dist = try std.fmt.allocPrint(a, "{s}/dist", .{m.dir});
+        try dists.append(a, dist);
+        try mounts.put(a, m.name, dist);
+    }
+    owner.manifest.ignore = try std.mem.concat(a, Str, &.{ owner.manifest.ignore, dists.items });
+    // Top-level files such as tsconfig.json; directories other than the
+    // dependency store would tie every member to unrelated changes.
+    var shared: std.ArrayList(Str) = .empty;
+    for (owner.manifest.build.sources) |source| {
+        if (std.mem.eql(u8, source, try at.path(a, prefix, "node_modules"))) {
+            try shared.append(a, source);
+            continue;
+        }
+        const stat = std.Io.Dir.cwd().statFile(io, try owner.local(a, source), .{ .follow_symlinks = false }) catch continue;
+        if (stat.kind == .file) try shared.append(a, source);
+    }
+    const packages = try a.alloc(Package, built.items.len);
+    var requires: std.ArrayList(Requirement) = .empty;
+    for (built.items, packages) |m, *pkg| {
+        // Every member this one reaches through workspace links.
+        var reach: std.ArrayList(Str) = .empty;
+        try reach.append(a, m.dir);
+        var head: usize = 0;
+        while (head < reach.items.len) : (head += 1) for (found.workspace) |edge| {
+            if (!std.mem.eql(u8, try at.path(a, prefix, edge.from), reach.items[head])) continue;
+            const to = try at.path(a, prefix, edge.to);
+            for (reach.items) |seen| {
+                if (std.mem.eql(u8, seen, to)) break;
+            } else try reach.append(a, to);
+        };
+        var deps: std.ArrayList(Requirement) = .empty;
+        for (reach.items[1..]) |dir| for (built.items) |other| if (std.mem.eql(u8, other.dir, dir)) try deps.append(a, .{ .name = other.name, .version = other.version });
+        const owner_build = owner.manifest.build;
+        const manifest = Manifest{
+            .name = m.name,
+            .version = m.version,
+            .downloads = owner.manifest.downloads,
+            .links = owner.manifest.links,
+            .ignore = owner.manifest.ignore,
+            .dependencies = deps.items,
+            .build = .{
+                .toolchain = owner_build.toolchain,
+                .argv = try a.dupe(Str, &.{ "/bin/sh", "-c", m.script }),
+                .env = owner_build.env,
+                .sources = try std.mem.concat(a, Str, &.{ shared.items, reach.items }),
+                .output = try std.fmt.allocPrint(a, "{s}/dist", .{m.dir}),
+            },
+        };
+        pkg.* = .{ .dir = owner.dir, .remote = false, .manifest = manifest, .declared = manifest, .id = try std.fmt.allocPrint(a, "{s}@{s}", .{ m.name, m.version }), .version = try parseVersion(m.version), .bins = owner.bins, .mounts = mounts, .derived = true };
+        try requires.append(a, .{ .name = m.name, .version = m.version });
+    }
+    owner.manifest.dependencies = try std.mem.concat(a, Requirement, &.{ owner.manifest.dependencies, requires.items });
+    owner.mounts = mounts;
+    return packages;
+}
+
+/// pnpm's `node_modules/.bin` entries for direct dependencies, read from each
 /// unpacked or local `package.json`. The first dependency to claim a name wins.
+/// Like pnpm's shims, each runs its target through the target's `#!` line, so
+/// the target needs no execute bit.
 fn binLinks(io: std.Io, a: Allocator, pkg: *Package) !void {
-    var links: std.ArrayList(Link) = .empty;
+    var shims: std.ArrayList(Shim) = .empty;
     var claimed: std.StringHashMapUnmanaged(void) = .empty;
     for (pkg.bins) |candidate| {
         const dir = for (pkg.manifest.downloads) |d| {
@@ -738,11 +870,41 @@ fn binLinks(io: std.Io, a: Allocator, pkg: *Package) !void {
             const resolved = pnpm.normalize(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ candidate.package, file })) catch continue;
             if (!covers(candidate.package, resolved) or resolved.len == candidate.package.len) continue;
             const path = try std.fmt.allocPrint(a, "{s}/.bin/{s}", .{ candidate.modules, name });
-            if ((try claimed.getOrPut(a, path)).found_existing) continue;
-            try links.append(a, .{ .path = path, .target = try pnpm.relative(a, path, resolved) });
+            if (claimed.contains(path)) continue;
+            const script = try shimScript(io, a, try std.fs.path.join(a, &.{ dir, resolved[candidate.package.len + 1 ..] }), try pnpm.relative(a, path, resolved)) orelse continue;
+            try claimed.put(a, path, {});
+            try shims.append(a, .{ .path = path, .script = script });
         }
     }
-    pkg.manifest.links = try std.mem.concat(a, Link, &.{ pkg.manifest.links, links.items });
+    pkg.shims = shims.items;
+}
+
+/// A `/bin/sh` script that runs `relative`, beside it, with the interpreter
+/// its first line names; JavaScript without one runs with `node`.
+fn shimScript(io: std.Io, a: Allocator, host: Str, relative: Str) !?Str {
+    if (std.mem.indexOfAny(u8, relative, "\"$`\\\n") != null) return null;
+    var head: [256]u8 = undefined;
+    const file = std.Io.Dir.cwd().openFile(io, host, .{}) catch return null;
+    defer file.close(io);
+    const n = file.readPositionalAll(io, &head, 0) catch return null;
+    const line = head[0 .. std.mem.indexOfScalar(u8, head[0..n], '\n') orelse n];
+    var interpreter: Str = "";
+    if (std.mem.startsWith(u8, line, "#!")) {
+        var words = std.mem.tokenizeAny(u8, std.mem.trimEnd(u8, line[2..], "\r"), " \t");
+        var parts: std.ArrayList(Str) = .empty;
+        while (words.next()) |word| try parts.append(a, word);
+        var start: usize = 0;
+        if (parts.items.len > 0 and std.mem.endsWith(u8, parts.items[0], "/env")) start = 1;
+        if (start < parts.items.len and std.mem.eql(u8, parts.items[start], "-S")) start += 1;
+        for (parts.items[start..]) |word| for (word) |c| {
+            if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "_./=-", c) == null) return null;
+        };
+        interpreter = try std.mem.join(a, " ", parts.items[start..]);
+    } else for ([_]Str{ ".js", ".mjs", ".cjs" }) |ext| {
+        if (std.mem.endsWith(u8, relative, ext)) interpreter = "node";
+    }
+    const sep = if (interpreter.len == 0) "" else " ";
+    return try std.fmt.allocPrint(a, "#!/bin/sh\nexec {s}{s}\"$(dirname \"$0\")/{s}\" \"$@\"\n", .{ interpreter, sep, relative });
 }
 
 /// The embedded node.lock, with Node replaced by the exact version a
@@ -899,8 +1061,9 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         } else if (workspace.registry != null) return error.StaleLock;
     }
     const releases = if (workspace.registry) |registry| try registry.load(io, a, log, offline) else &.{};
-    const members = try a.alloc(Package, workspace.members.len + releases.len);
-    for (members, 0..) |*member, i| {
+    const loaded = try a.alloc(Package, workspace.members.len + releases.len);
+    var derived: std.ArrayList(Package) = .empty;
+    for (loaded, 0..) |*member, i| {
         const remote = i >= workspace.members.len;
         const dir = if (remote) workspace.registry.?.url else workspace.members[i];
         const manifest = if (remote) releases[i - workspace.members.len] else blk: {
@@ -914,9 +1077,11 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         if (manifest.pnpm) |lock| {
             if (remote) return error.RegistryPnpmLock;
             try engine.checkPath(lock);
-            try withPnpm(io, a, log, member, try member.local(a, lock));
+            const found = try withPnpm(io, a, log, member, try member.local(a, lock));
+            try derived.appendSlice(a, try memberBuilds(io, a, member, found, std.fs.path.dirnamePosix(lock) orelse ""));
         }
     }
+    const members = try std.mem.concat(a, Package, &.{ loaded, derived.items });
     std.mem.sort(Package, members, {}, Release.lessThan);
     for (members, 0..) |member, i| {
         if (i == 0) continue;

@@ -296,8 +296,8 @@ class Six(unittest.TestCase):
                 'a@1.0.0': "\n    hasBin: true", '@s/b@2.0.0': "\n    hasBin: true"}
         # Executables: a map with names that must not escape, and a bare string.
         bins = {'a@1.0.0': {'package.json': json.dumps({'name': 'a', 'bin': {'a-cli': 'bin/cli.js', '../up': 'bin/cli.js', 'out': '../../../x'}}).encode(),
-                            'bin/cli.js': b'a cli'},
-                '@s/b@2.0.0': {'package.json': json.dumps({'name': '@s/b', 'bin': './b.js'}).encode(), 'b.js': b'b cli'}}
+                            'bin/cli.js': b'#!/usr/bin/env node\nconsole.log(1)\n'},
+                '@s/b@2.0.0': {'package.json': json.dumps({'name': '@s/b', 'bin': './b.js'}).encode(), 'b.js': b'console.log(2)\n'}}
         packages = []
         for release, text in releases.items():
             url = f'/{release.replace("/", "+")}.tgz'
@@ -399,6 +399,19 @@ class Six(unittest.TestCase):
               }
               fprintf(out, "%s: %s\\n", path + hide, line);
             }
+            #include <sys/stat.h>
+            /* A .bin shim: its mode inside the sandbox and the line that runs the target. */
+            static void shim(FILE *out, const char *path) {
+              char line[256] = "missing";
+              struct stat st;
+              FILE *f = fopen(path, "r");
+              if (f) {
+                if (!fgets(line, sizeof line, f) || !fgets(line, sizeof line, f)) line[0] = 0;
+                line[strcspn(line, "\\n")] = 0;
+                fclose(f);
+              }
+              fprintf(out, "%s: %o %s\\n", path, stat(path, &st) ? 0 : st.st_mode & 0777, line);
+            }
             int main(int argc, char **argv) {
               FILE *out = fopen(argc > 1 ? argv[1] : "/tmp/out/result", "w");
               char real[4096], path[4200];
@@ -414,11 +427,11 @@ class Six(unittest.TestCase):
               cat(out, "packages/web/node_modules/a/index.txt", 0);
               cat(out, "packages/web/node_modules/lib/index.txt", 0);
               cat(out, "packages/web/node_modules/stale/hostname", 0);
-              cat(out, "node_modules/.bin/a-cli", 0);
-              cat(out, "node_modules/.bin/b", 0);
-              cat(out, "packages/web/node_modules/.bin/a-cli", 0);
-              cat(out, "packages/web/node_modules/.bin/lib-tool", 0);
-              cat(out, "node_modules/.bin/out", 0);
+              shim(out, "node_modules/.bin/a-cli");
+              shim(out, "node_modules/.bin/b");
+              shim(out, "packages/web/node_modules/.bin/a-cli");
+              shim(out, "packages/web/node_modules/.bin/lib-tool");
+              shim(out, "node_modules/.bin/out");
               cat(out, "packages/web/dist/stale.txt", 0);
               FILE *beside = fopen("packages/web/written.txt", "w");
               fprintf(out, "writable copy: %s\\n", beside && fputs("x", beside) >= 0 ? "yes" : "no");
@@ -444,8 +457,12 @@ class Six(unittest.TestCase):
             'node_modules/win/index.txt: missing', 'node_modules/a/extra/note.txt: dot components',
             'packages/web/node_modules/a/index.txt: a', 'packages/web/node_modules/lib/index.txt: lib',
             'packages/web/node_modules/stale/hostname: missing',
-            'node_modules/.bin/a-cli: a cli', 'node_modules/.bin/b: b cli', 'packages/web/node_modules/.bin/a-cli: a cli',
-            'packages/web/node_modules/.bin/lib-tool: lib', 'node_modules/.bin/out: missing',
+            # The 0644 targets run through their #! interpreter, or node for bare JavaScript.
+            'node_modules/.bin/a-cli: 755 exec node "$(dirname "$0")/../.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a/bin/cli.js" "$@"',
+            'node_modules/.bin/b: 755 exec node "$(dirname "$0")/../.pnpm/@s+b@2.0.0/node_modules/@s/b/b.js" "$@"',
+            'packages/web/node_modules/.bin/a-cli: 755 exec node "$(dirname "$0")/../../../../node_modules/.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a/bin/cli.js" "$@"',
+            'packages/web/node_modules/.bin/lib-tool: 755 exec "$(dirname "$0")/../../../lib/index.txt" "$@"',
+            'node_modules/.bin/out: 0 missing',
             'packages/web/dist/stale.txt: local build', 'writable copy: yes'])
 
         # An output directory replaces the copied source there and stays out of the checkout.
@@ -471,6 +488,55 @@ class Six(unittest.TestCase):
         self.assertIn('UnsupportedPnpmDependency', self.cli('import', 'pnpm', cwd=project, code=1))
         (project / 'pnpm-lock.yaml').write_text(lock.replace("lockfileVersion: '9.0'", "lockfileVersion: '6.0'"))
         self.assertIn('UnsupportedPnpmLockVersion', self.cli('import', 'pnpm', cwd=project, code=1))
+
+    def test_pnpm_member_builds(self):
+        project = self.work / 'members'
+        lock = textwrap.dedent("""\
+            lockfileVersion: '9.0'
+
+            importers:
+
+              .:
+                dependencies:
+                  app:
+                    specifier: workspace:*
+                    version: link:packages/app
+
+              packages/app:
+                dependencies:
+                  mid:
+                    specifier: workspace:*
+                    version: link:../mid
+
+              packages/base: {}
+
+              packages/mid:
+                dependencies:
+                  base:
+                    specifier: workspace:*
+                    version: link:../base
+            """)
+        members = {'app': {'name': '@x/app', 'version': '1.0.0', 'scripts': {'build': 'tsdown'}},
+                   'mid': {'name': '@x/mid', 'version': '0.0.0'},
+                   'base': {'name': '@x/base', 'version': '2.0.0', 'scripts': {'build': 'tsdown'}}}
+        for name, info in members.items():
+            (project / 'packages' / name).mkdir(parents=True)
+            (project / 'packages' / name / 'package.json').write_text(json.dumps(info))
+        subprocess.run(['git', 'init', '-q', project], check=True)
+        (project / 'pnpm-lock.yaml').write_text(lock)
+        (project / 'package.json').write_text(json.dumps({'name': 'ws', 'version': '0.1.0'}))
+        self.cli('import', 'pnpm', cwd=project)
+        # Locking provisions the build toolchain, which members share.
+        manifest = json.loads((project / 'six.json').read_text())
+        manifest['build']['toolchain'] = 'bootstrap.lock'
+        (project / 'six.json').write_text(json.dumps(manifest))
+        shutil.copy(ROOT / 'bootstrap.lock', project)
+        self.assertIn('locked 3 packages', self.cli('lock', cwd=project))
+        # Each member with a build script is a package; app reaches base through
+        # mid, which has none. The owner depends on every member.
+        self.assertEqual({p['id']: p['dependencies'] for p in json.loads((project / 'six.lock').read_text())['packages']}, {
+            'x-base@2.0.0': [], 'x-app@1.0.0': ['x-base@2.0.0'], 'ws@0.1.0': ['x-app@1.0.0', 'x-base@2.0.0']})
+        self.assertEqual(json.loads((project / 'six.json').read_text()), manifest)
 
     def test_tasks_and_captured_output(self):
         project = self.work / 'tasks'

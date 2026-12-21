@@ -21,7 +21,10 @@ pub const Layout = struct {
     /// Importer directories other than the root.
     members: []Str,
     bins: []Bin,
+    /// `workspace:` dependencies, from one importer directory to another.
+    workspace: []Edge,
 };
+pub const Edge = struct { from: Str, to: Str };
 
 // Actions run on Node's musl build for Linux x86-64.
 const platform = .{ .os = "linux", .cpu = "x64", .libc = "musl" };
@@ -215,6 +218,7 @@ pub fn layout(a: Allocator, text: Str) !Layout {
     var ignore: std.ArrayList(Str) = .empty;
     var members: std.ArrayList(Str) = .empty;
     var bins: std.ArrayList(Bin) = .empty;
+    var workspace: std.ArrayList(Edge) = .empty;
     var queue: std.ArrayList(Str) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -239,6 +243,7 @@ pub fn layout(a: Allocator, text: Str) !Layout {
                 const member = try normalize(a, dir);
                 try links.append(a, .{ .path = path, .target = try relative(a, path, member) });
                 try bins.append(a, .{ .modules = base, .package = member });
+                try workspace.append(a, .{ .from = importer, .to = if (member.len == 0) "." else member });
                 continue;
             }
             const key = try Resolve.edge(a, &packages, dep) orelse continue;
@@ -285,5 +290,5 @@ pub fn layout(a: Allocator, text: Str) !Layout {
             return std.mem.lessThan(u8, l.path, r.path);
         }
     }.lessThan);
-    return .{ .downloads = downloads.items, .links = links.items, .ignore = ignore.items, .direct = names.items, .members = members.items, .bins = bins.items };
+    return .{ .downloads = downloads.items, .links = links.items, .ignore = ignore.items, .direct = names.items, .members = members.items, .bins = bins.items, .workspace = workspace.items };
 }

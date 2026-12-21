@@ -34,6 +34,9 @@ pub const Input = struct {
     /// A relative symlink created inside the sandbox, such as a package
     /// manager's layout. Only sandboxed tools resolve it; the host never does.
     link: ?[]const u8 = null,
+    /// An executable file with these bytes, such as a `node_modules/.bin`
+    /// shim. Six writes it, so it runs even where mounts drop the execute bit.
+    script: ?[]const u8 = null,
     /// Subpaths of a directory input left out of its listing and key, such as
     /// a local `node_modules` that downloads and links replace.
     exclude: []const []const u8 = &.{},
@@ -404,6 +407,15 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             contents[i] = &.{};
             continue;
         }
+        if (input.script) |bytes| {
+            if (input.source != null or input.producer != null or input.digest != null) return error.InvalidInput;
+            const tree = Tree{ .directory = false, .files = try allocator.dupe(Tree.File, &.{.{ .path = "", .executable = true }}) };
+            trees[i] = tree;
+            contents[i] = try allocator.dupe([]const u8, &.{bytes});
+            hashBytes(&hash, "script");
+            hashBytes(&hash, bytes);
+            continue;
+        }
         if (input.digest) |digest| {
             const source = input.source orelse return error.InvalidInput;
             try checkPath(source);
@@ -539,6 +551,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         }
         // A private copy, so tools may write beside their sources.
         try command.appendSlice(allocator, &.{ "--bind", if (windows) source else try std.fs.path.join(allocator, &.{ root, source }), destination });
+        // A Windows drive can report every file as 0644 inside WSL.
+        for (tree.files) |file| if (file.executable) {
+            const inside = if (tree.directory) try std.fmt.allocPrint(allocator, "{s}/{s}", .{ destination, file.path }) else destination;
+            try command.appendSlice(allocator, &.{ "--chmod", "0755", inside });
+        };
     }
     // After the inputs, so an output directory shadows a copied source.
     for (action.outputs) |output| if (output.mount) |dir| {

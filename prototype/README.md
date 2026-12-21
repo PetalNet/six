@@ -90,8 +90,11 @@ package into a download pinned by its npm `integrity`, unpacked at
 `node_modules/.pnpm/<id>/node_modules/<name>` as pnpm would, and each
 dependency edge into a link. The sandbox creates those symlinks, so Node
 resolves every package's dependencies from its real path, exactly as with
-pnpm's isolated layout. Each importer's `node_modules/.bin` links the
-executables its direct dependencies declare in `package.json`. Optional
+pnpm's isolated layout. Each importer's `node_modules/.bin` holds a shim for
+every executable its direct dependencies declare in `package.json`. As with
+pnpm, the shim runs the target through the interpreter its `#!` line names,
+or `node` for JavaScript without one, so the target needs no execute bit.
+Optional
 packages for other platforms are dropped; actions run on Linux x86-64 with
 musl. The lockfile stays the source of truth: after `pnpm add` or
 `pnpm update`, run `six lock`, and `--locked` rejects a lockfile that changed
@@ -120,6 +123,18 @@ In a pnpm workspace, the import lays out every importer's `node_modules`, links
 `workspace:` dependencies to the other member's directory, and lists those
 `node_modules` directories under `ignore` so a local install never leaks in.
 
+Each workspace member with a `build` script also becomes its own cached
+package, named after its npm name, such as `eslint-deputy-config` for
+`@eslint-deputy/config`. Its action runs in the member's directory: first
+the same-package scripts that `turbo.json`'s `build` task depends on, such as
+`typegen`, then `build`. Its `dist` is the result. Its sources are the
+workspace's top-level files, the dependency store and the directories of the
+members it reaches through `workspace:` links. Each built member among them
+is a dependency whose result mounts at that member's `dist`. The root package
+depends on every built member, so `six package` and every `six run` task see
+each `dist` in place, never the checkout's. Editing one member rebuilds it and
+the members downstream of it; the rest stay cached.
+
 Two repositories show the result from a fresh clone, with no edits after
 `six import pnpm`:
 
@@ -127,12 +142,15 @@ Two repositories show the result from a fresh clone, with no edits after
   resolution error that native `tsdown` reports, which is the bug the
   repository reproduces. With `tsdown --no-attw`, `dist` matches the native
   build byte for byte, using Rolldown's native musl binding from its tarball.
-- `lishaduck/deputy`: 20 importers become 561 tarballs and 1,194 links.
-  `six run prepare` runs `turbo run typegen build` on Node 25.2.1 from
-  `.nvmrc`, and all 24 turbo tasks succeed. `six run typecheck` reports the
-  same 150 `tsc -b` errors as native `tsc -b` after
-  `pnpm install --ignore-scripts`. Those errors come from members whose `dist`
-  only `prepare` creates, and one task's result is not an input to another.
+- `lishaduck/deputy`: 20 importers become 561 tarballs and 1,194 links, and
+  13 members become cached packages, on Node 25.2.1 from `.nvmrc`.
+  `six run typecheck` builds them in dependency order, then runs `tsc -b`
+  against their `dist`. Editing `define-config` rebuilds it and its 11
+  dependents while `typegen` stays cached, and editing `html` rebuilds only
+  `html`. `tsc -b` reports 2 errors, down from 150 without member builds: both
+  name `src/typegen.d.ts`, which `typegen` writes outside `dist`, so the member's
+  result leaves it out. `six run prepare` still runs `turbo run typegen build`
+  in one action, and all 24 turbo tasks succeed.
 
 The import refuses `link:` and `file:` dependencies inside packages and
 `patchedDependencies`, and never runs install scripts. Tarballs come from
@@ -154,9 +172,11 @@ compiler inside bubblewrap in the default WSL2 distribution. There is no
 unsandboxed fallback. A root recipe with a `{target}` argument builds for
 Windows by default. A recipe without one, such as a Node build, produces the
 same Linux output as on Linux and shares its cache entries. Roc plans and the
-server require Linux. `node_modules/.bin` links run their targets directly, so
-they rely on WSL reporting files on the Windows drive as executable, which
-drvfs does by default.
+server require Linux. Six writes `node_modules/.bin` shims and marks them
+executable inside the sandbox, and a shim needs no execute bit on its target,
+so npm tools run even when WSL reports the drive's files as 0644. Native
+binaries inside npm tarballs, and local scripts run directly, such as
+`./scripts/typegen.ts`, still need WSL to report them as executable.
 
 Use a local drive accessible to WSL2. In the default distribution, install
 the Linux prerequisites above and enable unprivileged user namespaces for
