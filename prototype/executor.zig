@@ -20,7 +20,23 @@ const max_plan_bytes = 16 * 1024 * 1024;
 
 /// Request: magic, ASCII version, kind, u32 group length, group. Response: frames of tag +
 /// u32 length + bytes: 'L' log text, then one 'E' frame with the i32 status.
-const Kind = enum(u8) { build = 'B', status = 'S', stop = 'Q', package = 'P', lock = 'L', locked = 'K', frozen = 'F', fetch = 'D', add = 'A' };
+const Kind = enum(u8) {
+    build = 'B',
+    status = 'S',
+    stop = 'Q',
+    package = 'P',
+    lock = 'L',
+    locked = 'K',
+    frozen = 'F',
+    fetch = 'D',
+    add = 'A',
+    // Distinct request kinds prevent an older server from silently ignoring the target.
+    cross = 'p',
+    cross_locked = 'k',
+    cross_frozen = 'f',
+    cross_lock = 'l',
+    cross_fetch = 'd',
+};
 
 /// Sends one request to a server and streams its log to `out`. Returns null
 /// when no server accepts connections (absent or stale socket).
@@ -305,10 +321,11 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build => {
+            if (comptime !std.mem.eql(u8, engine.native, "linux-x86_64")) return error.UnsupportedRocHost;
             try replace(io, gpa, scratch, state, log);
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
-        .package, .lock, .locked, .frozen, .fetch, .add => {},
+        .package, .lock, .locked, .frozen, .fetch, .add, .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch => {},
     }
     var stats: engine.Stats = .{};
     defer {
@@ -317,14 +334,18 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
     }
     errdefer state.failed += 1;
     if (kind == .build) return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group);
+    const target = switch (kind) {
+        .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch => std.meta.stringToEnum(engine.Platform, group) orelse return error.UnsupportedTarget,
+        else => comptime std.meta.stringToEnum(engine.Platform, engine.native).?,
+    };
     return packages.run(io, scratch, log, &stats, state.jobs, switch (kind) {
-        .package => .build,
-        .lock, .add => .lock,
-        .locked => .locked,
-        .frozen => .frozen,
-        .fetch => .fetch,
+        .package, .cross => .build,
+        .lock, .cross_lock, .add => .lock,
+        .locked, .cross_locked => .locked,
+        .frozen, .cross_frozen => .frozen,
+        .fetch, .cross_fetch => .fetch,
         else => unreachable,
-    }, if (kind == .add) group else null);
+    }, if (kind == .add) group else null, target);
 }
 
 /// Runs one request against `state`, logging errors; returns the exit status.
@@ -474,30 +495,42 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         try serve(io, gpa, try jobLimit(env));
         return 0;
     }
+    var target: ?[]const u8 = null;
+    var flag: ?[]const u8 = null;
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--target") and i + 1 < args.len and target == null) {
+            i += 1;
+            target = args[i];
+        } else if (flag == null) {
+            flag = args[i];
+        } else return error.InvalidArguments;
+    }
+    const option = flag orelse "";
     const kind: Kind = if (std.mem.eql(u8, name, "status") and args.len == 2)
         .status
     else if (std.mem.eql(u8, name, "stop") and args.len == 2)
         .stop
     else if (std.mem.eql(u8, name, "build") and args.len <= 3)
         .build
-    else if (std.mem.eql(u8, name, "package") and args.len == 2)
-        .package
+    else if (std.mem.eql(u8, name, "package") and flag == null)
+        (if (target != null) .cross else .package)
     else if (std.mem.eql(u8, name, "add") and args.len == 3)
         .add
-    else if ((std.mem.eql(u8, name, "lock") or std.mem.eql(u8, name, "update")) and args.len == 2)
-        .lock
-    else if (std.mem.eql(u8, name, "fetch") and args.len == 2)
-        .fetch
-    else if (std.mem.eql(u8, name, "package") and args.len == 3 and std.mem.eql(u8, args[2], "--locked"))
-        .locked
-    else if (std.mem.eql(u8, name, "package") and args.len == 3 and std.mem.eql(u8, args[2], "--frozen"))
-        .frozen
+    else if ((std.mem.eql(u8, name, "lock") or std.mem.eql(u8, name, "update")) and flag == null)
+        (if (target != null) .cross_lock else .lock)
+    else if (std.mem.eql(u8, name, "fetch") and flag == null)
+        (if (target != null) .cross_fetch else .fetch)
+    else if (std.mem.eql(u8, name, "package") and std.mem.eql(u8, option, "--locked"))
+        (if (target != null) .cross_locked else .locked)
+    else if (std.mem.eql(u8, name, "package") and std.mem.eql(u8, option, "--frozen"))
+        (if (target != null) .cross_frozen else .frozen)
     else {
-        std.debug.print("usage: six init NAME | add NAME@VERSION | update | build [GROUP] | package [--locked|--frozen] | lock | fetch | serve | status | stop\n", .{});
+        std.debug.print("usage: six init NAME | add NAME@VERSION | build [GROUP] | package [--locked|--frozen] [--target PLATFORM] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
         return 2;
     };
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
-    const group = if (args.len == 3 and (kind == .build or kind == .add)) args[2] else if (kind == .build) "runtime" else "";
+    const group = target orelse flag orelse if (kind == .build) "runtime" else "";
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     // A starting server holds the lock before it listens, and won't release

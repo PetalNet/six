@@ -3,6 +3,18 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bash provision.sh
 
+# The Roc platform and Cargo toolchain are pinned for x86-64. Package
+# execution only needs the native Zig distribution.
+arch=$(uname -m)
+if [[ $arch != x86_64 ]]; then
+  if [[ $# == 0 ]]; then set -- package; fi
+  [[ $1 == package ]] || { echo 'Only the package executor is available on this host. Run bash run.sh package.' >&2; exit 1; }
+  lock=$(sha256sum "bootstrap-$arch.lock" | cut -d ' ' -f 1)
+  zig=".out/toolchains/$lock/root/zig"
+  "$zig" build-exe executor.zig -target "$arch-linux-musl" -O ReleaseSafe -fstrip -femit-bin=.out/six
+  exec .out/six "$@"
+fi
+
 fingerprint() {
   sha256sum *.zig platform/*.roc bootstrap.lock run.sh provision.sh | sha256sum
 }
@@ -73,4 +85,5 @@ if [[ ! -x .out/six || ! -x .out/roc || ! -x .out/zig || ! -f .out/link.sha256 |
    ! sha256sum --status -c .out/link.sha256; then
   bootstrap
 fi
+if [[ ${1:-} == package ]]; then exec .out/six "$@"; fi
 exec .out/six build "$@"

@@ -41,5 +41,11 @@ assemble() (
   mv -T "$staging" "$base"
 )
 
-assemble bootstrap.lock
-assemble toolchain.lock
+arch=${1:-$(uname -m)}
+case $arch in
+  x86_64)
+    assemble bootstrap.lock
+    assemble toolchain.lock ;;
+  aarch64|riscv64) assemble "bootstrap-$arch.lock" ;;
+  *) echo 'Unsupported Linux host architecture' >&2; exit 1 ;;
+esac

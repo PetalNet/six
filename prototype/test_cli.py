@@ -348,6 +348,57 @@ exec {shutil.which('bwrap')} "$@"
         (nested / 'six.json').symlink_to(self.work / 'six.json')
         self.assertIn('NonRegularFile', self.cli('lock', cwd=nested, code=1))
 
+    def test_target_dependent_discovery(self):
+        # A target-aware dependency supplies data to the native scanner.
+        config = self.work / 'packages/config/six.json'
+        spec = json.loads(config.read_text())
+        spec['build']['argv'][2:2] = ['-target', '{target}']
+        config.write_text(json.dumps(spec))
+        source = config.parent / 'config.c'
+        source.write_text(source.read_text().replace('#if ARRIVING', '#ifndef __aarch64__'))
+        lock = self.work / 'six.lock'
+        pinned = lock.read_bytes()
+        self.cli('fetch')
+        target = ['--target', 'linux-aarch64']
+        self.assertIn('StaleLock', self.cli('package', '--locked', *target, code=1))
+        self.assertEqual(lock.read_bytes(), pinned)
+        log = self.cli('update', *target)
+        self.assertIn('host=linux-x86_64 target=linux-aarch64', log)
+        self.assertIn('host=linux-x86_64 target=linux-x86_64 after config@', log)
+        self.assertIn('goodbye@1.0.0', lock.read_text())
+        self.assertNotIn('hello@', lock.read_text())
+        self.cli('fetch', *target)
+        self.assertIn('StaleLock', self.cli('fetch', code=1))
+
+    def test_cross_packages(self):
+        lock = self.work / 'six.lock'
+        pinned = lock.read_bytes()
+        self.assertIn('UnsupportedTarget', self.cli('package', '--target', 'bogus', code=1))
+        self.cli('lock', '--target', 'linux-aarch64')
+        self.assertEqual(lock.read_bytes(), pinned)
+        self.serve()
+        self.cli('fetch', '--target', 'linux-riscv64')
+        outputs = set()
+        for arch, machine in [('aarch64', 183), ('riscv64', 243), ('x86_64', 62)]:
+            target = f'linux-{arch}'
+            log = self.cli('package', '--target', target, '--locked')
+            self.assertIn(f'host=linux-x86_64 target={target}', log)
+            self.assertIn('cache hit discover:welcome@', log)
+            binary = self.work / log.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
+            outputs.add(binary)
+            # ELF64 little-endian, with e_machine at byte 18.
+            header = binary.read_bytes()[:20]
+            self.assertEqual(header[:6], b'\x7fELF\x02\x01')
+            self.assertEqual(int.from_bytes(header[18:20], 'little'), machine)
+            warm = self.cli('package', '--frozen', '--target', target)
+            self.assertEqual(warm.count('cache hit '), 6)
+            self.assertIn(str(binary.parent.relative_to(self.work)), warm)
+        self.assertEqual(len(outputs), 3)
+        self.assertEqual(lock.read_bytes(), pinned)
+        path = self.work / 'packages/welcome/six.json'
+        path.write_text(path.read_text().replace('{target}', 'x86_64-linux-musl'))
+        self.assertIn('RootRecipeMissingTarget', self.cli('package', '--target', 'linux-aarch64', code=1))
+
     def test_dynamic_packages(self):
         self.serve()
         self.plan.unlink()  # No host configuration or evaluation-time command.

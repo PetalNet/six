@@ -6,6 +6,12 @@ const Str = []const u8;
 const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
 const cwd = std.Io.Dir.cwd();
+const native = std.meta.stringToEnum(engine.Platform, engine.native).?;
+const bootstrap_lock = switch (native) {
+    .@"linux-x86_64" => "bootstrap.lock",
+    .@"linux-aarch64" => "bootstrap-aarch64.lock",
+    .@"linux-riscv64" => "bootstrap-riscv64.lock",
+};
 
 const Workspace = struct {
     root: Requirement,
@@ -167,7 +173,7 @@ const Package = struct {
         }
     };
 
-    fn task(self: Package, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str) !engine.Task {
+    fn task(self: Package, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str, target: engine.Platform) !engine.Task {
         if (recipe.argv.len == 0 or recipe.argv[0].len == 0) return error.InvalidAction;
         for (recipe.argv) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidAction;
         for (recipe.env) |entry| {
@@ -189,17 +195,23 @@ const Package = struct {
             const name = id[0..std.mem.indexOfScalar(u8, id, '@').?];
             input.* = .{ .path = try std.fs.path.join(a, &.{ "deps", name }), .producer = id, .output = "result" };
         }
-        const platform = "linux-x86_64";
+        const argv = try a.dupe(Str, recipe.argv);
+        var output = native;
+        for (argv) |*arg| {
+            if (!std.mem.eql(u8, arg.*, "{target}")) continue;
+            if (!discovery) output = target;
+            arg.* = output.triple();
+        }
         return .{
             .name = if (discovery) try std.fmt.allocPrint(a, "discover:{s}", .{self.id}) else self.id,
             .group = if (discovery) "discovery" else "package",
-            .build = platform,
-            .host = platform,
-            .target = platform,
+            .build = engine.native,
+            .host = engine.native,
+            .target = @tagName(output),
             .deps = deps,
             .action = .{
-                .toolchain = recipe.toolchain,
-                .argv = recipe.argv,
+                .toolchain = if (std.mem.eql(u8, recipe.toolchain, "bootstrap.lock")) bootstrap_lock else recipe.toolchain,
+                .argv = argv,
                 .env = recipe.env,
                 .inputs = inputs,
                 .outputs = if (discovery) &.{.{ .name = "deps.json", .path = "deps.json" }} else &.{.{ .name = "result", .path = "result" }},
@@ -229,6 +241,7 @@ const Resolver = struct {
     members: []Package,
     registry: ?Registry,
     offline: bool,
+    target: engine.Platform,
     pins: std.StringHashMapUnmanaged(Lock.Entry) = .empty,
     locked: bool,
     tasks: std.ArrayList(engine.Task),
@@ -354,7 +367,7 @@ const Resolver = struct {
         const scan = pkg.manifest.discover != null and pkg.state == .waiting;
         const index = self.tasks.items.len;
         const recipe = if (scan) pkg.manifest.discover.? else pkg.manifest.build;
-        try self.tasks.append(self.a, try pkg.task(self.a, recipe, scan, deps));
+        try self.tasks.append(self.a, try pkg.task(self.a, recipe, scan, deps, self.target));
         try self.scheduler.append(self.tasks.items, ids, scan or !self.discovery_only);
         self.scanners[index] = if (scan) pkg else null;
         if (scan) {
@@ -388,7 +401,7 @@ fn create(io: std.Io, path: Str, bytes: Str) !void {
 
 pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     try checkName(name);
-    const bootstrap = @embedFile("bootstrap.lock");
+    const bootstrap = @embedFile(bootstrap_lock);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bootstrap, &digest, .{});
     const key = std.fmt.bytesToHex(digest, .lower);
@@ -398,7 +411,7 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ name, req.version });
     const manifest = Manifest{ .name = name, .version = req.version, .build = .{
         .toolchain = "bootstrap.lock",
-        .argv = &.{ "/zig", "build-exe", "main.zig", "-O", "ReleaseSmall", "-femit-bin=/tmp/out/result" },
+        .argv = &.{ "/zig", "build-exe", "main.zig", "-target", "{target}", "-O", "ReleaseSmall", "-femit-bin=/tmp/out/result" },
         .sources = &.{"main.zig"},
         .env = &.{ .{ .name = "HOME", .value = "/tmp" }, .{ .name = "ZIG_LIB_DIR", .value = "/lib" } },
     } };
@@ -409,8 +422,8 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     errdefer cwd.deleteFile(io, "app/main.zig") catch {};
     try create(io, "app/six.json", try jsonBytes(a, manifest));
     errdefer cwd.deleteFile(io, "app/six.json") catch {};
-    try create(io, "bootstrap.lock", bootstrap);
-    errdefer cwd.deleteFile(io, "bootstrap.lock") catch {};
+    try create(io, bootstrap_lock, bootstrap);
+    errdefer cwd.deleteFile(io, bootstrap_lock) catch {};
     try create(io, "six.lock", try jsonBytes(a, lock));
     errdefer cwd.deleteFile(io, "six.lock") catch {};
     try cwd.createDir(io, ".out", .default_dir);
@@ -423,7 +436,7 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     try create(io, "six.json", try jsonBytes(a, Workspace{ .root = req, .members = &.{"app"} }));
 }
 
-pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str) !void {
+pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform) !void {
     const workspace = try readJson(Workspace, io, a, log, "six.json");
     const offline = mode == .frozen;
     const pins = if (mode == .locked or offline or mode == .fetch) try readJson(Lock, io, a, log, "six.lock") else null;
@@ -473,6 +486,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         .tasks = try .initCapacity(a, capacity),
         .registry = workspace.registry,
         .offline = offline,
+        .target = target,
         .scheduler = &scheduler,
         .scanners = try a.alloc(?*Package, capacity),
         .discovery_only = discovery_only,
@@ -481,6 +495,11 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         if (try resolver.pins.fetchPut(a, entry.id, entry) != null) return error.StaleLock;
     };
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
+    if (target != native) {
+        for (root.manifest.build.argv) |arg| {
+            if (std.mem.eql(u8, arg, "{target}")) break;
+        } else return error.RootRecipeMissingTarget;
+    }
     const original = root.manifest;
     if (add) |spec| {
         if (root.remote) return error.RegistryRootReadOnly;

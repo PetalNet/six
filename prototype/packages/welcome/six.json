@@ -10,7 +10,7 @@
   },
   "build": {
     "toolchain": "bootstrap.lock",
-    "argv": ["/zig", "cc", "-target", "x86_64-linux-musl", "main.c", "-o", "/tmp/out/result"],
+    "argv": ["/zig", "cc", "-target", "{target}", "main.c", "-o", "/tmp/out/result"],
     "env": [{"name": "HOME", "value": "/tmp"}, {"name": "ZIG_LIB_DIR", "value": "/lib"}],
     "sources": ["main.c"]
   }

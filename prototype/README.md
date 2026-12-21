@@ -1,4 +1,4 @@
-# Six: a self-hosting Linux x86-64 build executor
+# Six: a Linux build executor and package manager
 
 Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
 It also builds [local packages](six.json) that discover dependencies at build time.
@@ -13,7 +13,7 @@ In an Amp orb, executable [`.agents/setup`](../.agents/setup) installs these
 prerequisites, including native Cargo, and warms the platform and build caches.
 It is safe to rerun and requires no secrets or background services.
 
-From the repository root:
+From the repository root on Linux x86-64:
 
 ```sh
 bash prototype/run.sh          # build or reuse the runtime binary
@@ -65,6 +65,41 @@ to `welcome` directly. Six resolves and runs discovery before writing the
 manifest and refreshing the entire lockfile. `six update` refreshes the same
 graph without editing the manifest, just like `six lock`. Neither command
 changes the registry digest.
+
+## Build Linux packages for another CPU
+
+From the repository root, `bash prototype/run.sh package --locked` installs
+the executor and builds the example for the host. The package executor has
+Linux x86-64, ARM64 and RISC-V 64 bootstrap paths. The Roc platform, Cargo
+demo, self-build and full check suite require Linux x86-64.
+
+From `prototype/`, select a target for the package graph:
+
+```sh
+.out/six package --locked --target linux-aarch64
+.out/six package --frozen --target linux-riscv64
+.out/six package --target linux-x86_64
+```
+
+Use a separate `"{target}"` argument in a build recipe, as in
+[welcome](packages/welcome/six.json). Six substitutes the Zig target triple
+(`aarch64-linux-musl`, `riscv64-linux-musl` or `x86_64-linux-musl`). The root
+recipe must opt in for a foreign target. Dependencies without the placeholder
+stay native so data and build tools can be reused. Scanners always run on the
+host. Six does not run foreign executables or infer compiler flags.
+
+`lock`, `update` and `fetch` accept the same `--target` option. A lock pins
+packages, not binaries. Targets can share it when discovery selects the same
+dependencies. If a scanner reads target-specific data and selects a different
+graph, `--locked` rejects the mismatch. Use `six lock --target PLATFORM` to
+replace the workspace lock for that graph.
+
+The recipe name `bootstrap.lock` selects the host's pinned compiler. ARM64 and
+RISC-V hosts use `bootstrap-aarch64.lock` and `bootstrap-riscv64.lock`, which
+contain Zig only. `six init` installs the lock for the current host. When
+moving a project to another host, provide its matching lock and provisioned
+toolchain tree. The executor hashes the actual compiler lock and task platforms
+into each action key.
 
 ## A build can decide what to build next
 
@@ -338,8 +373,8 @@ non-deterministic tools still matter. Six trusts the checkout, local action stor
 and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
 on every run. Host tools run the trusted installer scripts during provisioning;
 build and discovery actions are filesystem- and network-isolated. There is no
-registry publishing, scoped lockfile, cross-compilation,
-remote execution, OS activation, or CI emitter. Everything is Linux x86-64 only.
+registry publishing, scoped lockfile, remote execution, OS activation, or CI
+emitter. Sandboxing requires Linux and bubblewrap.
 
 Keep `.out` private. The advisory lock covers cooperating executors in one
 workspace. Do not share the store across workspaces or use this server as a

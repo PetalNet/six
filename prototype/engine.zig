@@ -2,6 +2,21 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+pub const native = "linux-" ++ @tagName(builtin.cpu.arch);
+pub const Platform = enum {
+    @"linux-x86_64",
+    @"linux-aarch64",
+    @"linux-riscv64",
+
+    pub fn triple(self: Platform) []const u8 {
+        return switch (self) {
+            .@"linux-x86_64" => "x86_64-linux-musl",
+            .@"linux-aarch64" => "aarch64-linux-musl",
+            .@"linux-riscv64" => "riscv64-linux-musl",
+        };
+    }
+};
+
 pub const Input = struct {
     path: []const u8,
     source: ?[]const u8 = null,
@@ -190,10 +205,9 @@ fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
 }
 
 fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
-    if (builtin.target.os.tag != .linux or builtin.target.cpu.arch != .x86_64 or
-        !std.mem.eql(u8, task.build, "linux-x86_64") or
-        !std.mem.eql(u8, task.host, "linux-x86_64") or
-        !std.mem.eql(u8, task.target, "linux-x86_64")) return error.UnsupportedPlatform;
+    if (builtin.os.tag != .linux or !std.mem.eql(u8, task.build, native) or
+        !std.mem.eql(u8, task.host, native) or std.meta.stringToEnum(Platform, task.target) == null)
+        return error.UnsupportedPlatform;
 
     if (action.argv.len == 0 or action.outputs.len == 0) return error.InvalidAction;
     try checkPath(action.toolchain);
