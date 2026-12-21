@@ -3,20 +3,28 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bash provision.sh
 
+# The package executor is one static binary that provisions its own
+# toolchains, so it can be copied onto PATH.
+install_six() {
+  install -D -m 755 .out/six "${1:-$HOME/.local/bin}/six"
+  echo "Installed ${1:-$HOME/.local/bin}/six"
+}
+
 # The Roc platform and Cargo toolchain are pinned for x86-64. Package
 # execution only needs the native Zig distribution.
 arch=$(uname -m)
 if [[ $arch != x86_64 ]]; then
   if [[ $# == 0 ]]; then set -- package; fi
-  [[ $1 == package ]] || { echo 'Only the package executor is available on this host. Run bash run.sh package.' >&2; exit 1; }
+  [[ $1 == package || $1 == install ]] || { echo 'Only the package executor is available on this host. Run bash run.sh package.' >&2; exit 1; }
   lock=$(sha256sum "bootstrap-$arch.lock" | cut -d ' ' -f 1)
   zig=".out/toolchains/$lock/root/zig"
   "$zig" build-exe executor.zig -target "$arch-linux-musl" -O ReleaseSafe -fstrip -femit-bin=.out/six
+  if [[ $1 == install ]]; then install_six "${@:2}"; exit; fi
   exec .out/six "$@"
 fi
 
 fingerprint() {
-  sha256sum *.zig platform/*.roc bootstrap.lock run.sh provision.sh | sha256sum
+  sha256sum *.zig platform/*.roc bootstrap*.lock run.sh provision.sh | sha256sum
 }
 
 link_receipt() {
@@ -31,7 +39,7 @@ bootstrap() (
   seed=$(mktemp -d .out/seed.XXXXXX)
   trap 'rm -rf "$seed"' EXIT
   mkdir -p "$seed"/{.out,platform/targets/{x64musl,x64v1musl}}
-  cp *.zig plan.roc bootstrap.lock run.sh provision.sh "$seed/"
+  cp *.zig plan.roc bootstrap*.lock run.sh provision.sh "$seed/"
   cp platform/*.roc "$seed/platform/"
   lock=$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)
   tools="$PWD/.out/toolchains/$lock/root"
@@ -85,5 +93,6 @@ if [[ ! -x .out/six || ! -x .out/roc || ! -x .out/zig || ! -f .out/link.sha256 |
    ! sha256sum --status -c .out/link.sha256; then
   bootstrap
 fi
+if [[ ${1:-} == install ]]; then install_six "${@:2}"; exit; fi
 if [[ ${1:-} == package ]]; then exec .out/six "$@"; fi
 exec .out/six build "$@"

@@ -5,7 +5,6 @@ const engine = @import("engine.zig");
 const Str = []const u8;
 const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
-const windows = @import("builtin").os.tag == .windows;
 const native = std.meta.stringToEnum(engine.Platform, engine.native).?;
 const bootstrap_lock = switch (native) {
     .@"linux-x86_64" => "bootstrap.lock",
@@ -254,6 +253,7 @@ const Resolver = struct {
     discovery_only: bool,
     ready: std.ArrayList(*Package) = .empty,
     entries: std.ArrayList(Lock.Entry) = .empty,
+    toolchains: std.StringHashMapUnmanaged(void) = .empty,
 
     fn select(self: *Resolver, req: Requirement, pin: ?Str) !*Package {
         try checkName(req.name);
@@ -372,6 +372,11 @@ const Resolver = struct {
         const index = self.tasks.items.len;
         const recipe = if (scan) pkg.manifest.discover.? else pkg.manifest.build;
         var task = try pkg.task(self.a, recipe, scan, deps, self.target);
+        const toolchain = task.action.?.toolchain;
+        if (!self.toolchains.contains(toolchain)) {
+            try engine.provision(self.io, self.a, self.log, toolchain, self.offline);
+            try self.toolchains.put(self.a, toolchain, {});
+        }
         // Dependencies keep their stable `result` name for artifact mounts.
         if (pkg == root and !scan and (self.target == .@"windows-x86_64" or self.target == .@"windows-aarch64")) {
             task.action.?.outputs = &.{.{ .name = "result.exe", .path = "result" }};
@@ -412,12 +417,6 @@ fn create(io: std.Io, path: Str, bytes: Str) !void {
 pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     const cwd = std.Io.Dir.cwd();
     try checkName(name);
-    const bootstrap = @embedFile(bootstrap_lock);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bootstrap, &digest, .{});
-    const key = std.fmt.bytesToHex(digest, .lower);
-    const tools = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "toolchains", &key });
-    if (!windows) try cwd.access(io, try std.fs.path.join(a, &.{ tools, ".complete" }), .{});
     const req = Requirement{ .name = name, .version = "0.1.0" };
     const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ name, req.version });
     const manifest = Manifest{ .name = name, .version = req.version, .build = .{
@@ -433,19 +432,32 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     errdefer cwd.deleteFile(io, "app/main.zig") catch {};
     try create(io, "app/six.json", try jsonBytes(a, manifest));
     errdefer cwd.deleteFile(io, "app/six.json") catch {};
-    try create(io, bootstrap_lock, bootstrap);
-    errdefer cwd.deleteFile(io, bootstrap_lock) catch {};
+    // Every host's compiler lock, so a clone builds on any supported host.
+    try create(io, "bootstrap.lock", @embedFile("bootstrap.lock"));
+    errdefer cwd.deleteFile(io, "bootstrap.lock") catch {};
+    try create(io, "bootstrap-aarch64.lock", @embedFile("bootstrap-aarch64.lock"));
+    errdefer cwd.deleteFile(io, "bootstrap-aarch64.lock") catch {};
+    try create(io, "bootstrap-riscv64.lock", @embedFile("bootstrap-riscv64.lock"));
+    errdefer cwd.deleteFile(io, "bootstrap-riscv64.lock") catch {};
     try create(io, "six.lock", try jsonBytes(a, lock));
     errdefer cwd.deleteFile(io, "six.lock") catch {};
     try cwd.createDir(io, ".out", .default_dir);
     errdefer cwd.deleteDir(io, ".out") catch {};
     try create(io, "six.json", try jsonBytes(a, Workspace{ .root = req, .members = &.{"app"} }));
     errdefer cwd.deleteFile(io, "six.json") catch {};
-    if (windows) return;
-    try cwd.createDir(io, ".out/toolchains", .default_dir);
-    errdefer cwd.deleteDir(io, ".out/toolchains") catch {};
-    const link = try std.fs.path.join(a, &.{ ".out/toolchains", &key });
-    try cwd.symLink(io, tools, link, .{ .is_directory = true });
+    // Keep the private store out of version control, extending an existing ignore file.
+    const ignore = cwd.readFileAlloc(io, ".gitignore", a, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return create(io, ".gitignore", ".out/\n"),
+        else => return err,
+    };
+    var lines = std.mem.tokenizeAny(u8, ignore, "\r\n");
+    while (lines.next()) |line| {
+        for ([_]Str{ ".out", ".out/", "/.out", "/.out/" }) |entry| if (std.mem.eql(u8, line, entry)) return;
+    }
+    const file = try cwd.openFile(io, ".gitignore", .{ .mode = .write_only });
+    defer file.close(io);
+    const separator = if (ignore.len > 0 and ignore[ignore.len - 1] != '\n') "\n" else "";
+    try file.writePositionalAll(io, try std.mem.concat(a, u8, &.{ separator, ".out/\n" }), ignore.len);
 }
 
 pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform) !void {

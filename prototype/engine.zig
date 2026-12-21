@@ -224,6 +224,50 @@ pub fn systemTool(allocator: std.mem.Allocator, comptime name: []const u8) ![]co
     return std.fs.path.join(allocator, &.{ try std.unicode.wtf16LeToWtf8Alloc(allocator, buffer[0..n]), name ++ ".exe" });
 }
 
+const provisioner = @embedFile("provision.sh");
+
+/// Makes a workspace toolchain lock usable, assembling its pinned tree in the
+/// user cache on first use. Like run.sh, provisioning runs trusted host tools
+/// (curl, tar and the lock's installers) for a trusted checkout. On Windows
+/// the tree lives in the WSL2 user's cache, where actions run.
+pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, offline: bool) !void {
+    try checkPath(lock);
+    const cwd = std.Io.Dir.cwd();
+    const bytes = try cwd.readFileAlloc(io, lock, allocator, .limited(2048));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const complete = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}/.complete", .{std.fmt.bytesToHex(digest, .lower)});
+    if (!windows) if (cwd.access(io, complete, .{})) |_| return else |_| {};
+    var argv: std.ArrayList([]const u8) = .empty;
+    if (windows) try argv.appendSlice(allocator, &.{
+        try systemTool(allocator, "wsl"), "--cd", try std.process.currentPathAlloc(io, allocator), "--exec",
+    });
+    try argv.appendSlice(allocator, &.{ "bash", "-c", provisioner, "six-provision", if (windows) "--cache" else "--link" });
+    if (offline) try argv.append(allocator, "--offline");
+    try argv.append(allocator, lock);
+    try cwd.createDirPath(io, ".out");
+    const log_path = ".out/provision.log";
+    const term = blk: {
+        const log_file = try cwd.createFile(io, log_path, .{});
+        defer log_file.close(io);
+        var child = std.process.spawn(io, .{
+            .argv = argv.items,
+            .stdin = .ignore,
+            .stdout = .{ .file = log_file },
+            .stderr = .{ .file = log_file },
+        }) catch |err| {
+            if (windows and err == error.FileNotFound) return error.WslUnavailable;
+            return err;
+        };
+        break :blk try child.wait(io);
+    };
+    if (cwd.readFileAlloc(io, log_path, allocator, .limited(1024 * 1024))) |text| {
+        try log.writeAll(text);
+    } else |_| {}
+    if (term != .exited or term.exited != 0) return error.ToolchainUnavailable;
+    if (!windows) try cwd.access(io, complete, .{});
+}
+
 fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
     if (!std.mem.eql(u8, task.build, native) or
         !std.mem.eql(u8, task.host, native) or std.meta.stringToEnum(Platform, task.target) == null)
@@ -303,8 +347,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         // toolchain path is relative to the WSL user's cache.
         try command.appendSlice(allocator, &.{
             try systemTool(allocator, "wsl"), "--cd",         root, "--exec", "/bin/sh", "-c",
-            \\root="$HOME/.cache/six/$1"; shift
-            \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain: run bash provision.sh --wsl in WSL2' >&2; exit 1; }
+            \\root="${XDG_CACHE_HOME:-$HOME/.cache}/six/$1"; shift
+            \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain: run six fetch' >&2; exit 1; }
             \\exec /usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / "$@"
             ,
             "six",                            toolchain_root,

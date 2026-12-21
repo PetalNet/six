@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parent
@@ -37,6 +38,14 @@ class Six(unittest.TestCase):
             shutil.copy(source, self.work)
         self.plan = self.work / 'plan.roc'
         self.sock = self.out / 'executor.sock'
+        # Packages outside this checkout link toolchains from a private user cache.
+        roc = os.environ.get('ROC_CACHE_DIR') or Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'roc'
+        self.cache = self.work / 'cache'
+        (self.cache / 'six/.out').mkdir(parents=True)
+        (self.cache / 'six/.out/toolchains').symlink_to(ROOT / '.out/toolchains')
+        patch = mock.patch.dict(os.environ, XDG_CACHE_HOME=str(self.cache), ROC_CACHE_DIR=str(roc))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def cli(self, *args, code=0, env=None, cwd=None):
         result = subprocess.run([SIX, *args], cwd=cwd or self.work, env=env, stdout=subprocess.PIPE,
@@ -281,18 +290,34 @@ exec {shutil.which('bwrap')} "$@"
     def test_init(self):
         project = self.work / 'starter'
         project.mkdir()
+        git = ['git', '-c', 'user.name=six', '-c', 'user.email=six@example.invalid', '-c', 'commit.gpgsign=false']
+        subprocess.run([*git, 'init', '-q', project], check=True)
+        (project / '.gitignore').write_text('node_modules')
         self.assertIn('InvalidPackageName', self.cli('init', '../bad', cwd=project, code=1))
         (project / 'six.json').write_text('keep me')
         self.cli('init', 'sample', cwd=project, code=1)
         self.assertEqual((project / 'six.json').read_text(), 'keep me')
-        self.assertEqual(list(project.iterdir()), [project / 'six.json'])
+        self.assertEqual(sorted(p.name for p in project.iterdir()), ['.git', '.gitignore', 'six.json'])
         (project / 'six.json').unlink()
         self.cli('init', 'sample', cwd=project)
-        log = self.cli('package', '--frozen', cwd=project / 'app')
-        binary = project / log.split('artifact sample@0.1.0/result: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([binary], stderr=subprocess.STDOUT), b'Hello, Six!\n')
+        self.assertEqual((project / '.gitignore').read_text(), 'node_modules\n.out/\n')
         self.cli('init', 'other', cwd=project, code=1)
-        self.assertIn('cache hit sample@', self.cli('package', '--locked', cwd=project))
+        subprocess.run([*git, 'add', '-A'], cwd=project, check=True)
+        subprocess.run([*git, 'commit', '-qm', 'Adopt six'], cwd=project, check=True)
+
+        # A clone has no .out; an empty cache needs the network, then links.
+        clone = self.work / 'clone'
+        subprocess.run(['git', 'clone', '-q', project, clone], check=True)
+        empty = dict(os.environ, XDG_CACHE_HOME=str(self.work / 'empty'))
+        self.assertIn('run six fetch while online', self.cli('package', '--frozen', cwd=clone / 'app', env=empty, code=1))
+        log = self.cli('package', '--frozen', cwd=clone / 'app')
+        binary = clone / log.split('artifact sample@0.1.0/result: ')[1].splitlines()[0]
+        self.assertEqual(subprocess.check_output([binary], stderr=subprocess.STDOUT), b'Hello, Six!\n')
+        [tools] = (clone / '.out/toolchains').iterdir()
+        self.assertEqual(tools.resolve(), (ROOT / '.out/toolchains' / tools.name).resolve())
+        self.assertIn('cache hit sample@', self.cli('package', '--locked', cwd=clone))
+        self.assertEqual(subprocess.run(['git', 'status', '--porcelain'], cwd=clone, capture_output=True,
+                                        text=True, check=True).stdout, '')
 
     def test_windows_packages(self):
         project = self.work / 'windows'

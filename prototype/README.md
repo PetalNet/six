@@ -43,20 +43,35 @@ cd prototype
 .out/six stop
 ```
 
-## Start a package workspace
+## Adopt Six in a repository
 
-Put the provisioned `prototype/.out` on `PATH` and run these commands in an
-empty directory:
+Install the package executor, a single static binary, onto `PATH`:
+
+```sh
+bash prototype/run.sh install          # copies .out/six to ~/.local/bin/six
+bash prototype/run.sh install /usr/local/bin
+```
+
+Then, at the root of an existing repository:
 
 ```sh
 six init sample
-six package --frozen
+six package --locked
+git add -A && git commit -m 'Build with six'
 ```
 
-`init` creates a Zig executable in `app/`, its workspace and package manifests,
-and a lockfile. It links the pinned Zig toolchain from beside the Six binary
-into `.out/toolchains`, so keep that installation in place. It refuses to
-overwrite existing files. Run the printed result to see `Hello, Six!`.
+`init` creates a Zig executable in `app/`, the workspace and package manifests,
+a lockfile and the compiler locks for every supported Linux host. It adds `.out/`
+to `.gitignore`, creating that file if needed, and refuses to overwrite other
+files. Run the printed result to see `Hello, Six!`.
+
+A fresh clone needs only the installed `six`. The first build that needs a
+toolchain lock assembles it from its pinned, checksummed archives in
+`${XDG_CACHE_HOME:-~/.cache}/six`, then links it into the clone's private
+`.out/toolchains`. Later clones and workspaces reuse the cached tree, and
+identical sources produce the same action keys in every clone. `six fetch`
+fills the toolchain and source caches; `six package --frozen` never downloads
+and asks for `six fetch` when a toolchain is missing.
 
 `six add NAME@VERSION` adds a direct dependency to the local workspace root
 package. The release must be available in the workspace or its pinned registry.
@@ -76,11 +91,12 @@ needs a `{target}` argument. Roc plans and the server require Linux.
 
 Use a local drive accessible to WSL2. In the default distribution, install
 the Linux prerequisites above and enable unprivileged user namespaces for
-`/usr/bin/bwrap`. From `prototype/` on that drive, run:
+`/usr/bin/bwrap`. `six.exe` assembles missing toolchains in the WSL user's
+cache, as on Linux. To build `six.exe`, run this from `prototype/` on that drive:
 
 ```sh
-bash provision.sh --wsl
-tools="$HOME/.cache/six/.out/toolchains/$(sha256sum bootstrap.lock | cut -d ' ' -f 1)/root"
+bash provision.sh --cache
+tools="${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains/$(sha256sum bootstrap.lock | cut -d ' ' -f 1)/root"
 mkdir -p .out
 "$tools/zig" build-exe executor.zig -target x86_64-windows-gnu -O ReleaseSafe -fstrip -femit-bin=.out/six.exe
 ```
@@ -134,9 +150,8 @@ replace the workspace lock for that graph.
 
 The recipe name `bootstrap.lock` selects the host's pinned compiler. ARM64 and
 RISC-V hosts use `bootstrap-aarch64.lock` and `bootstrap-riscv64.lock`, which
-contain Zig only. `six init` installs the lock for the current host. When
-moving a project to another host, provide its matching lock and provisioned
-toolchain tree. The executor hashes the actual compiler lock and task platforms
+contain Zig only. `six init` writes all three, so each host provisions its own
+compiler. The executor hashes the actual compiler lock and task platforms
 into each action key.
 
 ## A build can decide what to build next
@@ -409,7 +424,8 @@ The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
 non-deterministic tools still matter. Six trusts the checkout, local action store
 and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
-on every run. Host tools run the trusted installer scripts during provisioning;
+on every run. Host tools run the trusted installer scripts during provisioning,
+including when a build assembles a toolchain lock from a cloned workspace;
 build and discovery actions are filesystem- and network-isolated. There is no
 registry publishing, scoped lockfile, remote execution, OS activation, or CI
 emitter. Sandboxing requires Linux and bubblewrap.
