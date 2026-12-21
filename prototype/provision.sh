@@ -73,7 +73,17 @@ assemble() (
       node-v*-linux-*.tar.xz)
         mkdir -p "$root/usr/local"
         tar -xJf "$archive" -C "$root/usr/local" --strip-components=1 ;;
-      *.apk) tar --warning=no-unknown-keyword -xf "$archive" -C "$root" --exclude='.SIGN*' --exclude='.PKGINFO' ;;
+      *.apk)
+        tar --warning=no-unknown-keyword -xf "$archive" -C "$root" --exclude='.SIGN*' --exclude='.PKGINFO' \
+          --exclude='.post-*' --exclude='.pre-*' --exclude='.trigger'
+        # Alpine's install trigger would link each busybox applet; do it here.
+        if [[ ${url##*/} == busybox-[0-9]*.apk ]]; then
+          while read -r applet; do
+            [[ $applet =~ ^[a-z/]+/[^/]+$ && ! -e $root/$applet && ! -L $root/$applet ]] || continue
+            mkdir -p "$root/${applet%/*}"
+            ln -s /bin/busybox "$root/$applet"
+          done < "$root/etc/busybox-paths.d/busybox"
+        fi ;;
       *.tar.xz)
         tar -xJf "$archive" -C "$staging"
         component="${archive##*/}"

@@ -717,7 +717,7 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
                     &.{ "/usr/local/bin/node", "node_modules/typescript/lib/tsc.js", "--outDir", "/tmp/out/result" }
                 else
                     &.{ "/usr/local/bin/node", "-e", "throw new Error('Set build.argv in six.json')" },
-                .env = &.{.{ .name = "HOME", .value = "/tmp" }},
+                .env = &.{ .{ .name = "HOME", .value = "/tmp" }, .{ .name = "PATH", .value = "/usr/local/bin:/usr/bin:/bin" } },
                 .sources = sources.items,
             },
         };

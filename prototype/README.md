@@ -97,11 +97,13 @@ package from `package.json` whose recipe runs `tsc` if TypeScript is a
 dependency. Edit `build.argv` and `sources` to match the project's build.
 
 For example, `lishaduck/tsdown-js-dts-repro` builds with this recipe, and the
-result matches `pnpm exec tsdown --no-attw` byte for byte, using Rolldown's
-native musl binding from its tarball:
+result matches `pnpm exec tsdown` byte for byte, using Rolldown's native musl
+binding from its tarball. tsdown's ATTW check runs `npm pack` through busybox
+`sh`:
 
 ```json
-"argv": ["/usr/local/bin/node", "node_modules/tsdown/dist/run.mjs", "--no-attw", "--out-dir", "/tmp/out/result"],
+"argv": ["/usr/local/bin/node", "node_modules/tsdown/dist/run.mjs", "--out-dir", "/tmp/out/result"],
+"env": [{"name": "HOME", "value": "/tmp"}, {"name": "PATH", "value": "/usr/local/bin:/usr/bin:/bin"}],
 "sources": ["package.json", "tsconfig.json", "tsdown.config.ts", "src", "node_modules"]
 ```
 
@@ -127,8 +129,9 @@ scripts or chain member builds into one another yet.
 The import refuses
 `link:` and `file:` dependencies inside packages and `patchedDependencies`, never runs install
 scripts, and creates no `node_modules/.bin` entries, so recipes name a
-package's script file. `node.lock` provides no shell, so tools that spawn
-`/bin/sh`, such as tsdown's ATTW check, fail. Tarballs come from
+package's script file. `node.lock` includes busybox, so tools that spawn
+`/bin/sh` or `npm` work when the recipe sets `PATH`, as the import's recipe
+does. Tarballs come from
 `registry.npmjs.org` unless the lockfile records a `tarball` URL.
 
 `six add NAME@VERSION` adds a direct dependency to the local workspace root
@@ -353,7 +356,8 @@ six package --locked --target windows-x86_64  # Lua and the app as Windows binar
 TypeScript program with `tsc` from the `typescript` npm tarball, resolving `zod`
 from a second tarball unpacked at `node_modules/zod`. Its
 [`node.lock`](examples/typescript/node.lock) pins Node 22's musl build and the
-Alpine musl, libgcc and libstdc++ packages it loads, for Linux x86-64 hosts.
+Alpine musl, libgcc and libstdc++ packages it loads, plus busybox for
+`/bin/sh`, for Linux x86-64 hosts.
 A type error fails the action with `tsc`'s diagnostics:
 
 ```sh
