@@ -99,8 +99,11 @@ discovery runs as a cached, network-isolated action. Its inputs can come from
 the same build, even with an empty store. A scanner can select workspace packages;
 it cannot supply commands, URLs or host paths. As each scanner finishes, Six
 resolves its requests and schedules ready work without waiting for unrelated
-scanners. A package waits for its own discovery and dependency outputs. The
-lockfile lists dependencies in a stable order regardless of completion order.
+scanners. Six appends tasks to the package graph in memory, leaving the Roc
+plan snapshot alone. Each completed action wakes only the tasks waiting on it.
+When the last input arrives, the task joins the ready queue. `lock` and `fetch`
+run only scanners and the builds they need. The lockfile lists dependencies in
+a stable order regardless of completion order.
 Six does not emulate a deterministic VM.
 
 ### Pin remote source files in the package manifest

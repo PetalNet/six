@@ -365,6 +365,36 @@ exec {shutil.which('bwrap')} "$@"
         source.write_text('[]')
         self.assertIn('locked 3 packages', self.cli('lock'))
 
+    def test_incremental_discovery(self):
+        # More scanners than slots, all sharing the same prerequisite and
+        # discovering the same leaf. Only the prerequisite runs during lock.
+        spec = json.loads((self.work / 'packages/hello/six.json').read_text())
+        root = self.work / 'packages/welcome/six.json'
+        workspace = json.loads((self.work / 'six.json').read_text())
+        names = [f'branch{i}' for i in range(8)]
+        for name in names:
+            path = self.work / name
+            path.mkdir()
+            workspace['members'].append(name)
+            (path / 'six.json').write_text(json.dumps(dict(spec, name=name, dependencies=[
+                {'name': 'config', 'version': '1.0.0'}])))
+            (path / 'message.c').write_text('[{"name":"world","version":"0.2.3"}]')
+        (self.work / 'six.json').write_text(json.dumps(workspace))
+        root.write_text(json.dumps(dict(spec, name='welcome', version='1.0.0', discover=None,
+                                       dependencies=[{'name': n, 'version': '1.2.0'} for n in names])))
+        (root.parent / 'message.c').write_text('[]')
+        snapshot = self.out / 'graph.bin'
+        snapshot.write_bytes(b'Roc plan snapshot')
+        log = self.cli('lock')
+        self.assertEqual(log.count('building '), len(names) + 1, log)
+        self.assertEqual(log.count('building config@'), 1)
+        built = self.cli('package', '--locked')
+        self.assertEqual(built.count('building world@'), 1)
+        self.assertEqual(built.count('building '), len(names) + 2)
+        self.assertEqual(built.count('cache hit '), len(names) + 1)
+        self.assertEqual(built.count('[discovery:action]'), len(names))
+        self.assertEqual(snapshot.read_bytes(), b'Roc plan snapshot')
+
     def test_discovery_order_and_shared_dependency(self):
         source = self.work / 'packages/hello/message.c'
         deps = [{'name': 'world', 'version': '^0.2.0'}, {'name': 'config', 'version': '1.0.0'}]

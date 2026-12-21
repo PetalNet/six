@@ -102,10 +102,6 @@ const Recipe = struct {
 const Requirement = struct {
     name: Str,
     version: Str,
-
-    fn lessThan(_: void, a: Requirement, b: Requirement) bool {
-        return std.mem.lessThan(u8, a.name, b.name);
-    }
 };
 
 fn checkName(name: Str) !void {
@@ -144,9 +140,22 @@ const Package = struct {
     id: Str,
     version: Version,
     state: enum { pending, visiting, waiting, scanning, ready } = .pending,
-    scan: ?usize = null,
-    requests: ?[]Requirement = null,
+    pin: ?Lock.Entry = null,
+    children: []Edge = &.{},
+    parents: std.ArrayList(*Package) = .empty,
+    remaining: usize = 0,
+    height: usize = 1,
+    build_id: u32 = undefined,
     entry: ?Lock.Entry = null,
+
+    const Edge = struct {
+        child: *Package,
+        declared: bool,
+
+        fn lessThan(_: void, a: Edge, b: Edge) bool {
+            return std.mem.lessThan(u8, a.child.manifest.name, b.child.manifest.name);
+        }
+    };
 
     fn task(self: Package, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str) !engine.Task {
         if (recipe.argv.len == 0 or recipe.argv[0].len == 0) return error.InvalidAction;
@@ -224,6 +233,10 @@ const Resolver = struct {
     offline: bool,
     pins: ?Lock,
     tasks: std.ArrayList(engine.Task),
+    scheduler: *engine.Scheduler,
+    scanners: []?*Package,
+    discovery_only: bool,
+    ready: std.ArrayList(*Package) = .empty,
     entries: std.ArrayList(Lock.Entry) = .empty,
 
     fn select(self: *Resolver, req: Requirement, pin: ?Str) !*Package {
@@ -242,32 +255,35 @@ const Resolver = struct {
         return if (pin != null) error.StaleLock else error.UnresolvedPackage;
     }
 
-    fn resolve(self: *Resolver, pkg: *Package, pin: ?Lock.Entry, depth: usize) anyerror!?[]const Str {
-        const requests = pkg.requests.?;
-        // Scanner iteration order must not affect lock bytes or action keys.
-        std.mem.sort(Requirement, requests, {}, Requirement.lessThan);
-        const deps = try self.a.alloc(Str, requests.len);
-        var ready = true;
-        for (requests, 0..) |req, i| {
-            if (i != 0 and std.mem.eql(u8, requests[i - 1].name, req.name)) return error.DuplicateDependency;
-            const child = try self.select(req, if (pin) |p| try p.dependency(req.name) else null);
+    fn resolve(self: *Resolver, pkg: *Package, requests: []const Requirement, depth: usize) anyerror!void {
+        const edges = try self.a.alloc(Package.Edge, pkg.children.len + requests.len);
+        @memcpy(edges[0..pkg.children.len], pkg.children);
+        for (requests, edges[pkg.children.len..]) |req, *edge| {
+            const child = try self.select(req, if (pkg.pin) |p| try p.dependency(req.name) else null);
             if (pkg.remote and !child.remote) return error.RegistryRequiresLocalPackage;
-            try self.visit(child, depth + 1);
-            if (child.state != .ready) ready = false;
-            deps[i] = child.id;
+            edge.* = .{ .child = child, .declared = pkg.state != .scanning };
         }
-        return if (ready) deps else null;
+        std.mem.sort(Package.Edge, edges, {}, Package.Edge.lessThan);
+        for (edges, 0..) |edge, i| {
+            const child = edge.child;
+            if (i != 0 and std.mem.eql(u8, edges[i - 1].child.manifest.name, child.manifest.name)) return error.DuplicateDependency;
+            if (edge.declared and pkg.state == .scanning) continue;
+            try self.visit(child, depth + 1);
+            if (child.state != .ready) {
+                try child.parents.append(self.a, pkg);
+                pkg.remaining += 1;
+            }
+        }
+        pkg.children = edges;
+        if (pkg.state == .visiting) pkg.state = .waiting;
+        if (pkg.remaining == 0) try self.ready.append(self.a, pkg);
     }
 
-    fn discovered(self: *Resolver, index: usize, store: Str) !void {
+    fn discovered(self: *Resolver, pkg: *Package, store: Str) !void {
+        errdefer self.log.print("required by {s}\n", .{pkg.id}) catch {};
         const path = try std.fs.path.join(self.a, &.{ store, "deps.json" });
         const found = try readJson([]const Requirement, self.io, self.a, self.log, path);
-        for (self.members) |*pkg| {
-            if (pkg.state == .waiting) pkg.state = .pending;
-            if (pkg.scan != index) continue;
-            pkg.state = .pending;
-            pkg.requests = try std.mem.concat(self.a, Requirement, &.{ pkg.manifest.dependencies, found });
-        }
+        try self.resolve(pkg, found, 0);
     }
 
     // Emit declared dependencies before discovered ones, independent of which
@@ -276,11 +292,8 @@ const Resolver = struct {
         const entry = pkg.entry orelse return;
         pkg.entry = null;
         for ([_]bool{ true, false }) |declared| {
-            for (pkg.requests.?, entry.dependencies) |req, id| {
-                const explicit = for (pkg.manifest.dependencies) |dep| {
-                    if (std.mem.eql(u8, dep.name, req.name)) break true;
-                } else false;
-                if (explicit == declared) try self.collect(try self.select(req, id));
+            for (pkg.children) |edge| {
+                if (edge.declared == declared) try self.collect(edge.child);
             }
         }
         try self.entries.append(self.a, entry);
@@ -305,29 +318,46 @@ const Resolver = struct {
                     !std.mem.eql(u8, old.sha256, d.sha256)) return error.StaleLock;
             }
         }
-        if (pkg.requests == null) {
-            for (downloads, 0..) |d, i| {
-                for (downloads[0..i]) |other| if (std.mem.eql(u8, other.path, d.path)) return error.DuplicateInputPath;
-                if (pkg.remote) try self.registry.?.checkSource(d.url);
-                try d.fetch(self.io, self.a, self.log, self.offline, pkg.remote);
-            }
-            pkg.requests = try self.a.dupe(Requirement, pkg.manifest.dependencies);
+        pkg.pin = pin;
+        for (downloads, 0..) |d, i| {
+            for (downloads[0..i]) |other| if (std.mem.eql(u8, other.path, d.path)) return error.DuplicateInputPath;
+            if (pkg.remote) try self.registry.?.checkSource(d.url);
+            try d.fetch(self.io, self.a, self.log, self.offline, pkg.remote);
         }
+        try self.resolve(pkg, pkg.manifest.dependencies, depth);
+    }
 
-        const deps = try self.resolve(pkg, pin, depth) orelse {
-            pkg.state = .waiting;
-            return;
-        };
-        if (pkg.manifest.discover != null and pkg.scan == null) {
-            pkg.scan = self.tasks.items.len;
-            try self.tasks.append(self.a, try pkg.task(self.a, pkg.manifest.discover.?, true, deps));
+    // A package can publish its build task as soon as its children have IDs.
+    // The scheduler separately waits for their artifacts before running it.
+    fn publish(self: *Resolver, pkg: *Package) !void {
+        errdefer self.log.print("required by {s}\n", .{pkg.id}) catch {};
+        const deps = try self.a.alloc(Str, pkg.children.len);
+        const ids = try self.a.alloc(u32, deps.len);
+        for (pkg.children, deps, ids) |edge, *name, *id| {
+            name.* = edge.child.id;
+            id.* = edge.child.build_id;
+            pkg.height = @max(pkg.height, edge.child.height + 1);
+        }
+        if (pkg.height > 256) return error.PackageGraphTooDeep;
+        const scan = pkg.manifest.discover != null and pkg.state == .waiting;
+        const index = self.tasks.items.len;
+        const recipe = if (scan) pkg.manifest.discover.? else pkg.manifest.build;
+        try self.tasks.append(self.a, try pkg.task(self.a, recipe, scan, deps));
+        try self.scheduler.append(self.tasks.items, ids, scan or !self.discovery_only);
+        self.scanners[index] = if (scan) pkg else null;
+        if (scan) {
             pkg.state = .scanning;
             return;
         }
-        if (pin) |p| if (p.dependencies.len != deps.len) return error.StaleLock;
+        if (pkg.pin) |p| if (p.dependencies.len != deps.len) return error.StaleLock;
+        const downloads = pkg.manifest.downloads;
         pkg.entry = .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps, .downloads = if (downloads.len == 0) null else downloads };
-        try self.tasks.append(self.a, try pkg.task(self.a, pkg.manifest.build, false, deps));
+        pkg.build_id = @intCast(index);
         pkg.state = .ready;
+        for (pkg.parents.items) |parent| {
+            parent.remaining -= 1;
+            if (parent.remaining == 0) try self.ready.append(self.a, parent);
+        }
     }
 };
 
@@ -366,30 +396,36 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
     // Reserve one scanner and one build per member. Appending never moves
     // the task prefix still in use by an independent worker.
     const capacity = members.len * 2;
-    var resolver = Resolver{ .io = io, .a = a, .log = log, .members = members, .pins = pins, .tasks = try .initCapacity(a, capacity), .registry = workspace.registry, .offline = offline };
-    const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
     var scheduler = try engine.Scheduler.init(io, a, log, stats, capacity);
     defer scheduler.deinit();
     const discovery_only = mode == .lock or mode == .fetch;
+    var resolver = Resolver{
+        .io = io,
+        .a = a,
+        .log = log,
+        .members = members,
+        .pins = pins,
+        .tasks = try .initCapacity(a, capacity),
+        .registry = workspace.registry,
+        .offline = offline,
+        .scheduler = &scheduler,
+        .scanners = try a.alloc(?*Package, capacity),
+        .discovery_only = discovery_only,
+    };
+    const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
+    try resolver.visit(root, 0);
+    var head: usize = 0;
     while (true) {
-        try resolver.visit(root, 0);
-        if (root.state == .ready) {
-            try resolver.collect(root);
-            if (pins) |lock| if (lock.packages.len != resolver.entries.items.len) return error.StaleLock;
-            if (discovery_only) break;
-        }
-        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer scratch.deinit();
-        const plan = try engine.analyze(io, scratch.allocator(), log, resolver.tasks.items);
-        try scheduler.select(scratch.allocator(), &plan, if (discovery_only) "discovery" else null);
-        while (try scheduler.next(&plan)) |index| {
-            if (!std.mem.eql(u8, plan.tasks[index].group, "discovery")) continue;
-            try resolver.discovered(index, scheduler.results[index].?);
-            break;
-        } else {
-            if (root.state != .ready) return error.DependencyCycle;
-            return;
-        }
+        while (head < resolver.ready.items.len) : (head += 1) try resolver.publish(resolver.ready.items[head]);
+        if (root.state == .ready) break;
+        const index = try scheduler.next(resolver.tasks.items) orelse return error.DependencyCycle;
+        if (resolver.scanners[index]) |pkg| try resolver.discovered(pkg, scheduler.results[index].?);
+    }
+    try resolver.collect(root);
+    if (pins) |lock| if (lock.packages.len != resolver.entries.items.len) return error.StaleLock;
+    if (!discovery_only) {
+        while (try scheduler.next(resolver.tasks.items)) |_| {}
+        return;
     }
     const closure = Lock{ .format = 1, .root = root.id, .packages = resolver.entries.items, .registry = workspace.registry };
     if (mode == .fetch) return log.print("verified sources for {d} packages\n", .{closure.packages.len});
