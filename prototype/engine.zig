@@ -205,8 +205,106 @@ fn executable(stat: std.Io.File.Stat) bool {
     return std.Io.File.Permissions.has_executable_bit and stat.permissions.toMode() & 0o100 != 0;
 }
 
-/// Windows records no execute bit, so a script that starts with `#!`, such
-/// as `./scripts/typegen.ts`, counts as executable, as git checks it in.
+/// The execute bits git tracks, by workspace-relative path, read from the
+/// repository's index file without running git. Windows sets it per run.
+pub var tracked: ?std.StringHashMapUnmanaged(bool) = null;
+
+/// Reads `.git/index` (versions 2 to 4) of the repository holding the
+/// current directory. Without a repository or index, files fall back to
+/// their `#!` line; an unreadable index is an error.
+pub fn loadTracked(io: std.Io, a: std.mem.Allocator) !void {
+    tracked = null;
+    const cwd = std.Io.Dir.cwd();
+    var dir: []const u8 = try std.process.currentPathAlloc(io, a);
+    var prefix: []const u8 = "";
+    const git = while (true) {
+        const candidate = try std.fs.path.join(a, &.{ dir, ".git" });
+        if (cwd.statFile(io, candidate, .{})) |stat| {
+            if (stat.kind == .directory) break candidate;
+            // A worktree or submodule names its git directory in a file.
+            const text = try cwd.readFileAlloc(io, candidate, a, .limited(4096));
+            const line = std.mem.trim(u8, text, " \t\r\n");
+            if (!std.mem.startsWith(u8, line, "gitdir: ")) return error.InvalidGitFile;
+            const target = line["gitdir: ".len..];
+            break if (std.fs.path.isAbsolute(target)) target else try std.fs.path.join(a, &.{ dir, target });
+        } else |_| {}
+        const parent = std.fs.path.dirname(dir) orelse return;
+        const name = std.fs.path.basename(dir);
+        prefix = if (prefix.len == 0) name else try std.fmt.allocPrint(a, "{s}/{s}", .{ name, prefix });
+        dir = parent;
+    };
+    const index = cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ git, "index" }), a, .limited(256 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    const config = cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ git, "config" }), a, .limited(1024 * 1024)) catch "";
+    var compact: std.ArrayList(u8) = .empty;
+    for (config) |c| if (c != ' ' and c != '\t') try compact.append(a, std.ascii.toLower(c));
+    const oid: usize = if (std.mem.indexOf(u8, compact.items, "objectformat=sha256") != null) 32 else 20;
+    tracked = try parseIndex(a, index, oid, prefix);
+}
+
+fn parseIndex(a: std.mem.Allocator, index: []const u8, oid: usize, prefix: []const u8) !std.StringHashMapUnmanaged(bool) {
+    if (index.len < 12 or !std.mem.eql(u8, index[0..4], "DIRC")) return error.InvalidGitIndex;
+    const version = std.mem.readInt(u32, index[4..8], .big);
+    if (version < 2 or version > 4) return error.UnsupportedGitIndex;
+    const count = std.mem.readInt(u32, index[8..12], .big);
+    var modes: std.StringHashMapUnmanaged(bool) = .empty;
+    var at: usize = 12;
+    var previous: []const u8 = "";
+    for (0..count) |_| {
+        const start = at;
+        if (at + 40 + oid + 2 > index.len) return error.InvalidGitIndex;
+        const mode = std.mem.readInt(u32, index[at + 24 ..][0..4], .big);
+        at += 40 + oid;
+        const flags = std.mem.readInt(u16, index[at..][0..2], .big);
+        at += 2;
+        if (version >= 3 and flags & 0x4000 != 0) at += 2;
+        var name: []const u8 = undefined;
+        if (version == 4) {
+            // The name drops a varint count of bytes from the previous one.
+            var strip: usize = 0;
+            while (true) {
+                if (at >= index.len) return error.InvalidGitIndex;
+                const c = index[at];
+                at += 1;
+                strip = (strip << 7) | (c & 0x7f);
+                if (c & 0x80 == 0) break;
+                strip += 1;
+            }
+            if (strip > previous.len) return error.InvalidGitIndex;
+            const end = std.mem.indexOfScalarPos(u8, index, at, 0) orelse return error.InvalidGitIndex;
+            name = try std.mem.concat(a, u8, &.{ previous[0 .. previous.len - strip], index[at..end] });
+            at = end + 1;
+        } else {
+            const end = std.mem.indexOfScalarPos(u8, index, at, 0) orelse return error.InvalidGitIndex;
+            name = index[at..end];
+            // Entries end with 1 to 8 NUL bytes, at a multiple of 8.
+            at = start + ((end - start + 8) & ~@as(usize, 7));
+        }
+        previous = name;
+        if (mode & 0o170000 != 0o100000) continue;
+        const path = if (prefix.len == 0) name else if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len and name[prefix.len] == '/') name[prefix.len + 1 ..] else continue;
+        try modes.put(a, path, mode & 0o111 != 0);
+    }
+    return modes;
+}
+
+/// Windows records no execute bit: a file git tracks takes git's mode, and
+/// any other file that starts with `#!`, such as a generated script, counts
+/// as executable.
+fn windowsExecutable(io: std.Io, dir: std.Io.Dir, basename: []const u8, path: []const u8) bool {
+    if (tracked) |modes| {
+        var key: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (path.len <= key.len) {
+            @memcpy(key[0..path.len], path);
+            std.mem.replaceScalar(u8, key[0..path.len], '\\', '/');
+            if (modes.get(key[0..path.len])) |exec| return exec;
+        }
+    }
+    return script(io, dir, basename);
+}
+
 fn script(io: std.Io, dir: std.Io.Dir, path: []const u8) bool {
     if (!windows) return false;
     const file = dir.openFile(io, path, .{}) catch return false;
@@ -230,7 +328,7 @@ pub const Tree = struct {
     pub fn list(io: std.Io, allocator: std.mem.Allocator, path: []const u8, exclude: []const []const u8) !Tree {
         const stat = try statEntry(io, path);
         switch (stat.kind) {
-            .file => return .{ .directory = false, .files = try allocator.dupe(File, &.{.{ .path = "", .executable = executable(stat) or script(io, std.Io.Dir.cwd(), path) }}) },
+            .file => return .{ .directory = false, .files = try allocator.dupe(File, &.{.{ .path = "", .executable = if (windows) windowsExecutable(io, std.Io.Dir.cwd(), path, path) else executable(stat) }}) },
             .directory => {},
             else => return error.NonRegularFile,
         }
@@ -249,7 +347,8 @@ pub const Tree = struct {
                 .file => {
                     const info = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
                     if (info.kind != .file) return error.NonRegularFile;
-                    try files.append(allocator, .{ .path = name, .executable = executable(info) or script(io, entry.dir, entry.basename) });
+                    const exec = if (windows) windowsExecutable(io, entry.dir, entry.basename, try std.fmt.allocPrint(allocator, "{s}/{s}", .{ path, name })) else executable(info);
+                    try files.append(allocator, .{ .path = name, .executable = exec });
                 },
                 else => return error.NonRegularFile,
             }

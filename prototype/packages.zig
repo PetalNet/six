@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const engine = @import("engine.zig");
 const pnpm = @import("pnpm.zig");
+const patch = @import("patch.zig");
 const Str = []const u8;
 const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
@@ -69,6 +70,10 @@ const Download = struct {
     unpack: ?Str = null,
     /// Leading path components to drop from each archive entry.
     strip: ?u8 = null,
+    /// A git-style diff applied to the unpacked tree, such as a pnpm patch,
+    /// relative to the workspace root and pinned by its SHA-256.
+    patch: ?Str = null,
+    patch_sha256: ?Str = null,
 
     /// Names the pinned bytes: the SHA-256 hex digest, or `sha512-` and hex.
     fn key(self: Download, a: Allocator) !Str {
@@ -97,13 +102,17 @@ const Download = struct {
     /// What recipes mount at `path`: the file, or the tree unpacked from it.
     fn sourcePath(self: Download, a: Allocator) !Str {
         if (self.unpack == null) return self.cachePath(a);
+        if (self.patch_sha256) |hash| return std.fmt.allocPrint(a, ".out/sources/{s}-{d}-patch-{s}", .{ try self.key(a), self.strip orelse 0, hash });
         return std.fmt.allocPrint(a, ".out/sources/{s}-{d}", .{ try self.key(a), self.strip orelse 0 });
     }
 
     /// Names the verified bytes, and the unpacked tree derived from them.
     fn identity(self: Download, a: Allocator) !Str {
         const pin = if (self.sha256 != null) try std.fmt.allocPrint(a, "sha256:{s}", .{try self.key(a)}) else try self.key(a);
-        if (self.unpack) |format| return std.fmt.allocPrint(a, "{s} {s} strip={d} unpack-v1", .{ pin, format, self.strip orelse 0 });
+        if (self.unpack) |format| {
+            const patched = if (self.patch_sha256) |hash| try std.fmt.allocPrint(a, " patch=sha256:{s} patch-v1", .{hash}) else "";
+            return std.fmt.allocPrint(a, "{s} {s} strip={d} unpack-v1{s}", .{ pin, format, self.strip orelse 0, patched });
+        }
         return pin;
     }
 
@@ -111,7 +120,21 @@ const Download = struct {
         return std.mem.eql(u8, self.path, other.path) and std.mem.eql(u8, self.url, other.url) and
             std.mem.eql(u8, self.sha256 orelse "", other.sha256 orelse "") and
             std.mem.eql(u8, self.integrity orelse "", other.integrity orelse "") and (self.strip orelse 0) == (other.strip orelse 0) and
-            std.mem.eql(u8, self.unpack orelse "", other.unpack orelse "");
+            std.mem.eql(u8, self.unpack orelse "", other.unpack orelse "") and
+            std.mem.eql(u8, self.patch orelse "", other.patch orelse "") and std.mem.eql(u8, self.patch_sha256 orelse "", other.patch_sha256 orelse "");
+    }
+
+    /// The patch file's bytes, after checking them against `patch_sha256`.
+    fn patchText(self: Download, io: std.Io, a: Allocator) !?Str {
+        const path = self.patch orelse return if (self.patch_sha256 != null) error.InvalidPatchPin else null;
+        const hash = self.patch_sha256 orelse return error.InvalidPatchPin;
+        try engine.checkPath(path);
+        if (self.unpack == null) return error.PatchWithoutUnpack;
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), hash)) return error.PatchChecksumMismatch;
+        return text;
     }
 
     /// Unpacks the verified archive into a fresh tree, then renames it into
@@ -183,6 +206,13 @@ const Download = struct {
                     return error.UnsupportedArchiveEntry;
                 },
             }
+        }
+        if (try self.patchText(io, a)) |text| {
+            const added = patch.apply(io, a, root, text) catch |err| {
+                try log.print("patch {s} does not apply to {s}\n", .{ self.patch.?, self.path });
+                return err;
+            };
+            for (added) |name| try exec_list.print(a, "{s}\n", .{name});
         }
         try cwd.rename(tmp, cwd, tree, io);
         var staged = try cwd.createFileAtomic(io, modes, .{ .replace = true });
@@ -709,7 +739,7 @@ fn convert(a: Allocator, found: pnpm.Layout, prefix: Str) !struct { []Download, 
         }
     };
     const downloads = try a.alloc(Download, found.downloads.len);
-    for (found.downloads, downloads) |d, *out| out.* = .{ .path = try at.path(a, prefix, d.path), .url = d.url, .integrity = d.integrity, .unpack = d.unpack, .strip = d.strip };
+    for (found.downloads, downloads) |d, *out| out.* = .{ .path = try at.path(a, prefix, d.path), .url = d.url, .integrity = d.integrity, .unpack = d.unpack, .strip = d.strip, .patch_sha256 = d.patch_hash };
     const links = try a.alloc(Link, found.links.len);
     for (found.links, links) |l, *out| out.* = .{ .path = try at.path(a, prefix, l.path), .target = l.target };
     const ignore = try a.alloc(Str, found.ignore.len);
@@ -719,6 +749,43 @@ fn convert(a: Allocator, found: pnpm.Layout, prefix: Str) !struct { []Download, 
     return .{ downloads, links, ignore, bins };
 }
 
+/// Points each patched download at its patch file: the path the lockfile
+/// records (pnpm 9), else the one `pnpm-workspace.yaml` or `package.json`'s
+/// `pnpm.patchedDependencies` gives for the same key.
+fn patchPaths(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, found: pnpm.Layout, prefix: Str, downloads: []Download) !void {
+    var listed: []const pnpm.Patch = &.{};
+    for (downloads) |*d| {
+        const hash = d.patch_sha256 orelse continue;
+        const entry = for (found.patches) |p| {
+            if (std.mem.eql(u8, p.hash, hash)) break p;
+        } else return error.InvalidPnpmLock;
+        const path = entry.path orelse blk: {
+            if (listed.len == 0) {
+                const yaml = std.Io.Dir.cwd().readFileAlloc(io, try pkg.local(a, try std.fs.path.join(a, &.{ prefix, "pnpm-workspace.yaml" })), a, .limited(1024 * 1024)) catch "";
+                listed = try pnpm.workspacePatches(a, yaml);
+                const Info = struct { pnpm: ?struct { patchedDependencies: ?std.json.ArrayHashMap(Str) = null } = null };
+                const json = std.Io.Dir.cwd().readFileAlloc(io, try pkg.local(a, try std.fs.path.join(a, &.{ prefix, "package.json" })), a, .limited(1024 * 1024)) catch "{}";
+                const info = std.json.parseFromSliceLeaky(Info, a, json, .{ .ignore_unknown_fields = true }) catch Info{};
+                if (info.pnpm) |config| if (config.patchedDependencies) |map| for (map.map.keys(), map.map.values()) |key, value| {
+                    listed = try std.mem.concat(a, pnpm.Patch, &.{ listed, &.{.{ .key = key, .path = value }} });
+                };
+            }
+            for (listed) |p| if (std.mem.eql(u8, p.key, entry.key)) break :blk p.path.?;
+            try log.print("no patch file for {s} in pnpm-workspace.yaml or package.json\n", .{entry.key});
+            return error.MissingPnpmPatch;
+        };
+        // six.lock records this path, so it uses `/` on every host.
+        const joined = if (prefix.len == 0) path else try std.fmt.allocPrint(a, "{s}/{s}", .{ prefix, path });
+        const relative = pnpm.normalize(a, joined) catch return error.InvalidPatchPath;
+        d.patch = if (std.mem.eql(u8, pkg.dir, ".")) relative else try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg.dir, relative });
+        // A patch edited since `pnpm install` no longer matches the lockfile.
+        _ = d.patchText(io, a) catch |err| {
+            try log.print("patch {s} does not match pnpm-lock.yaml; run pnpm install\n", .{d.patch.?});
+            return err;
+        };
+    }
+}
+
 /// Extends a manifest with its pnpm lockfile's layout, relative to the lockfile.
 fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: Str) !pnpm.Layout {
     errdefer log.print("while reading {s}\n", .{lock}) catch {};
@@ -726,6 +793,7 @@ fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: 
     const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)));
     const prefix = std.fs.path.dirnamePosix(pkg.manifest.pnpm.?) orelse "";
     const downloads, const links, const ignore, pkg.bins = try convert(a, found, prefix);
+    try patchPaths(io, a, log, pkg, found, prefix, downloads);
     const manifest = &pkg.manifest;
     manifest.downloads = try std.mem.concat(a, Download, &.{ manifest.downloads, downloads });
     manifest.links = try std.mem.concat(a, Link, &.{ manifest.links, links });
@@ -1220,6 +1288,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         break :blk Workspace{ .root = .{ .name = manifest.name, .version = manifest.version }, .members = &.{"."} };
     };
     const offline = mode == .frozen;
+    if (builtin.os.tag == .windows) try engine.loadTracked(io, a);
     const pins = if (mode == .locked or offline or mode == .fetch) try readJson(Lock, io, a, log, "six.lock") else null;
     if (pins) |lock| {
         if (lock.format != 1) return error.UnknownLockFormat;

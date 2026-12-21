@@ -163,9 +163,18 @@ Two repositories show the result from a fresh clone, with no edits after
   `six run prepare` still runs `turbo run typegen build` in one action, and
   all 24 turbo tasks succeed.
 
-The import refuses `link:` and `file:` dependencies inside packages and
-`patchedDependencies`, and never runs install scripts. Tarballs come from
-`registry.npmjs.org` unless the lockfile records a `tarball` URL.
+The import refuses `link:` and `file:` dependencies inside packages, and
+never runs install scripts. Tarballs come from `registry.npmjs.org` unless the
+lockfile records a `tarball` URL.
+
+`pnpm patch` output applies as pnpm applies it. Six reads each patched
+release's hash from `patchedDependencies` and its file from the lockfile
+(pnpm 9), `pnpm-workspace.yaml`, or `package.json`'s `pnpm` field, checks the
+file's SHA-256 against the lockfile, and applies the git-style diff to the
+unpacked tarball before any action sees it. The patched tree has its own cache
+entry. A patch edited since `pnpm install` fails with `PatchChecksumMismatch`,
+and one that no longer applies fails with `PatchDoesNotApply`; Six refuses
+rename, copy and binary patches.
 
 `six add NAME@VERSION` adds a direct dependency to the local workspace root
 package. The release must be available in the workspace or its pinned registry.
@@ -188,9 +197,11 @@ server require Linux.
 A Windows drive records no execute bits, and WSL may report its files as
 0644, so Six marks files executable inside the sandbox itself: its
 `node_modules/.bin` shims; entries an npm tarball packs with the execute bit,
-such as turbo's native binary; and copied files that start with `#!`, such as
-`./scripts/typegen.ts`. A file git marks executable without a `#!` line is
-not executable on Windows, so its actions key differently from Linux. Six
+such as turbo's native binary; and copied files git tracks as executable,
+such as `./scripts/typegen.ts`. Six reads those modes from `.git/index`
+directly, so it needs no Git installation, and the same commit keys the same
+actions as on Linux. Outside a Git checkout, or for untracked files, a file is
+executable when it starts with `#!`. Six
 passes bwrap's options through a file, since a pnpm layout's mounts exceed
 Windows' 32,767-character command line, and removes each action's input
 copies from inside WSL, so Windows never handles the Linux symlinks bwrap

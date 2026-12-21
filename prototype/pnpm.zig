@@ -6,7 +6,11 @@ const engine = @import("engine.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
-pub const Download = struct { path: Str, url: Str, integrity: Str, unpack: Str = "tar.gz", strip: u8 = 1 };
+pub const Download = struct { path: Str, url: Str, integrity: Str, unpack: Str = "tar.gz", strip: u8 = 1, patch_hash: ?Str = null };
+/// A `patchedDependencies` entry: the SHA-256 of a patch file, and its path
+/// when the lockfile records one (pnpm 9); later pnpm keeps paths in
+/// `pnpm-workspace.yaml`.
+pub const Patch = struct { key: Str, hash: Str = "", path: ?Str = null };
 pub const Link = struct { path: Str, target: Str };
 /// A direct dependency whose `package.json` may declare executables, which
 /// pnpm links into the importer's `node_modules/.bin`.
@@ -23,6 +27,7 @@ pub const Layout = struct {
     bins: []Bin,
     /// `workspace:` dependencies, from one importer directory to another.
     workspace: []Edge,
+    patches: []Patch,
 };
 pub const Edge = struct { from: Str, to: Str };
 
@@ -141,7 +146,8 @@ pub fn layout(a: Allocator, text: Str) !Layout {
     var packages: std.StringHashMapUnmanaged(Info) = .empty;
     var snapshots: std.StringHashMapUnmanaged(Snapshot) = .empty;
     var importers: std.StringArrayHashMapUnmanaged(std.ArrayList(Dep)) = .empty;
-    var section: enum { other, importers, packages, snapshots } = .other;
+    var section: enum { other, importers, packages, snapshots, patches } = .other;
+    var patches: std.ArrayList(Patch) = .empty;
     var direct: ?*std.ArrayList(Dep) = null;
     var group: ?bool = null; // optional dependency group, when collecting
     var dep_name: ?Str = null;
@@ -159,10 +165,9 @@ pub fn layout(a: Allocator, text: Str) !Layout {
         const key, const value = try entry(body);
         switch (indent) {
             0 => {
-                section = if (std.mem.eql(u8, key, "importers")) .importers else if (std.mem.eql(u8, key, "packages")) .packages else if (std.mem.eql(u8, key, "snapshots")) .snapshots else .other;
+                section = if (std.mem.eql(u8, key, "importers")) .importers else if (std.mem.eql(u8, key, "packages")) .packages else if (std.mem.eql(u8, key, "snapshots")) .snapshots else if (std.mem.eql(u8, key, "patchedDependencies")) .patches else .other;
                 if (std.mem.eql(u8, key, "lockfileVersion") and !std.mem.startsWith(u8, unquote(value), "9.")) return error.UnsupportedPnpmLockVersion;
                 if (std.mem.eql(u8, key, "lockfileVersion")) version_seen = true;
-                if (std.mem.eql(u8, key, "patchedDependencies")) return error.UnsupportedPnpmPatches;
             },
             2 => switch (section) {
                 .importers => {
@@ -176,6 +181,7 @@ pub fn layout(a: Allocator, text: Str) !Layout {
                     snapshot = (try snapshots.getOrPutValue(a, key, .{})).value_ptr;
                     group = null;
                 },
+                .patches => try patches.append(a, .{ .key = key, .hash = unquote(value) }),
                 .other => {},
             },
             4 => switch (section) {
@@ -197,6 +203,11 @@ pub fn layout(a: Allocator, text: Str) !Layout {
                     }
                 },
                 .snapshots => group = if (std.mem.eql(u8, key, "optionalDependencies")) true else if (std.mem.eql(u8, key, "dependencies")) false else null,
+                .patches => if (patches.items.len > 0) {
+                    const last = &patches.items[patches.items.len - 1];
+                    if (std.mem.eql(u8, key, "hash")) last.hash = unquote(value);
+                    if (std.mem.eql(u8, key, "path")) last.path = unquote(value);
+                },
                 .other => {},
             },
             6 => switch (section) {
@@ -265,10 +276,17 @@ pub fn layout(a: Allocator, text: Str) !Layout {
         const tarball = pkg.tarball orelse try std.fmt.allocPrint(a, "https://registry.npmjs.org/{s}/-/{s}-{s}.tgz", .{
             name, name[if (std.mem.indexOfScalar(u8, name, '/')) |slash| slash + 1 else 0..], id[name.len + 1 ..],
         });
+        // A patched snapshot carries `(patch_hash=<sha256>)` among its suffixes.
+        const patch_hash = if (std.mem.indexOf(u8, key, "(patch_hash=")) |i| blk: {
+            const start = i + "(patch_hash=".len;
+            const end = std.mem.indexOfScalarPos(u8, key, start, ')') orelse return error.InvalidPnpmLock;
+            break :blk key[start..end];
+        } else null;
         try downloads.append(a, .{
             .path = own,
             .url = tarball,
             .integrity = pkg.integrity orelse return error.UnpinnedPnpmPackage,
+            .patch_hash = patch_hash,
         });
         const snap = snapshots.get(key) orelse Snapshot{};
         for (snap.deps.items) |dep| {
@@ -290,5 +308,26 @@ pub fn layout(a: Allocator, text: Str) !Layout {
             return std.mem.lessThan(u8, l.path, r.path);
         }
     }.lessThan);
-    return .{ .downloads = downloads.items, .links = links.items, .ignore = ignore.items, .direct = names.items, .members = members.items, .bins = bins.items, .workspace = workspace.items };
+    return .{ .downloads = downloads.items, .links = links.items, .ignore = ignore.items, .direct = names.items, .members = members.items, .bins = bins.items, .workspace = workspace.items, .patches = patches.items };
+}
+
+/// The `patchedDependencies` paths a `pnpm-workspace.yaml` lists, as
+/// `name@version: patches/name@version.patch` entries.
+pub fn workspacePatches(a: Allocator, text: Str) ![]Patch {
+    var patches: std.ArrayList(Patch) = .empty;
+    var inside = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r ");
+        const body = std.mem.trimStart(u8, line, " ");
+        if (body.len == 0 or body[0] == '#') continue;
+        if (body.len == line.len) {
+            inside = std.mem.eql(u8, line, "patchedDependencies:");
+            continue;
+        }
+        if (!inside) continue;
+        const key, const value = try entry(body);
+        try patches.append(a, .{ .key = key, .path = unquote(value) });
+    }
+    return patches.items;
 }

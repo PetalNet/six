@@ -490,6 +490,102 @@ class Six(unittest.TestCase):
         (project / 'pnpm-lock.yaml').write_text(lock.replace("lockfileVersion: '9.0'", "lockfileVersion: '6.0'"))
         self.assertIn('UnsupportedPnpmLockVersion', self.cli('import', 'pnpm', cwd=project, code=1))
 
+    def test_pnpm_patches(self):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            for name, body in {'index.txt': b'one\ntwo\nthree\n', 'gone.txt': b'old\n'}.items():
+                info = tarfile.TarInfo('package/' + name)
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+        files = {'/p.tgz': data.getvalue()}
+        _, env, base, _ = self.https(files)
+        sri = 'sha512-' + base64.b64encode(hashlib.sha512(files['/p.tgz']).digest()).decode()
+        diff = textwrap.dedent("""\
+            diff --git a/index.txt b/index.txt
+            --- a/index.txt
+            +++ b/index.txt
+            @@ -1,3 +1,3 @@
+             one
+            -two
+            +patched
+             three
+            diff --git a/gone.txt b/gone.txt
+            deleted file mode 100644
+            --- a/gone.txt
+            +++ /dev/null
+            @@ -1 +0,0 @@
+            -old
+            diff --git a/run.sh b/run.sh
+            new file mode 100755
+            --- /dev/null
+            +++ b/run.sh
+            @@ -0,0 +1,2 @@
+            +#!/bin/sh
+            +echo added
+            """)
+        project = self.work / 'patched'
+        (project / 'patches').mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', project], check=True)
+        (project / 'package.json').write_text(json.dumps({'name': 'pp', 'version': '1.0.0'}))
+
+        def pin(text, entry):
+            (project / 'patches/p@1.0.0.patch').write_text(text)
+            h = hashlib.sha256(text.encode()).hexdigest()
+            (project / 'pnpm-lock.yaml').write_text(textwrap.dedent("""\
+                lockfileVersion: '9.0'
+
+                patchedDependencies:
+                  p@1.0.0:ENTRY
+
+                importers:
+
+                  .:
+                    dependencies:
+                      p:
+                        specifier: 1.0.0
+                        version: 1.0.0(patch_hash=HASH)
+
+                packages:
+
+                  p@1.0.0:
+                    resolution: {integrity: SRI, tarball: BASE/p.tgz}
+
+                snapshots:
+
+                  p@1.0.0(patch_hash=HASH): {}
+                """).replace('ENTRY', entry.format(h=h)).replace('HASH', h).replace('SRI', sri).replace('BASE', base))
+
+        def build():
+            log = self.cli('package', '--locked', cwd=project, env=env)
+            found = re.search(r'^(?:artifact pp@1.0.0/result|cache hit pp@1.0.0): (\S+?)(?:/result)?$', log, re.M)
+            return log, (project / found[1] / 'result').read_text()
+
+        # pnpm 9 records the patch path in the lockfile.
+        pin(diff, "\n    hash: {h}\n    path: patches/p@1.0.0.patch")
+        self.cli('import', 'pnpm', cwd=project)
+        manifest = json.loads((project / 'six.json').read_text())
+        manifest['build']['argv'] = ['/bin/sh', '-c', 'cd node_modules/p && { cat index.txt; ls; ./run.sh; } > /tmp/out/result']
+        (project / 'six.json').write_text(json.dumps(manifest))
+        self.cli('lock', cwd=project, env=env)
+        log, result = build()
+        self.assertEqual(result, 'one\npatched\nthree\nindex.txt\nrun.sh\nadded\n')
+
+        # Later pnpm keeps the path in pnpm-workspace.yaml.
+        pin(diff, " {h}")
+        (project / 'pnpm-workspace.yaml').write_text('patchedDependencies:\n  p@1.0.0: patches/p@1.0.0.patch\n')
+        self.cli('lock', cwd=project, env=env)
+        self.assertEqual(build()[1], result)
+
+        # A patch edited after pnpm install no longer matches the lockfile.
+        (project / 'patches/p@1.0.0.patch').write_text(diff.replace('+patched', '+tampered'))
+        self.assertIn('PatchChecksumMismatch', self.cli('package', '--locked', cwd=project, env=env, code=1))
+
+        # A pinned patch whose context is missing from the package fails the fetch.
+        pin(diff.replace(' three', ' four'), " {h}")
+        failed = self.cli('lock', cwd=project, env=env, code=1)
+        self.assertIn('patch patches/p@1.0.0.patch does not apply to node_modules/.pnpm/p@1.0.0_patch_hash=', failed)
+        self.assertIn('PatchDoesNotApply', failed)
+
     def test_pnpm_member_builds(self):
         project = self.work / 'members'
         lock = textwrap.dedent("""\
