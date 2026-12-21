@@ -42,6 +42,29 @@ cd prototype
 .out/six stop
 ```
 
+## Start a package workspace
+
+Put the provisioned `prototype/.out` on `PATH` and run these commands in an
+empty directory:
+
+```sh
+six init sample
+six package --frozen
+```
+
+`init` creates a Zig executable in `app/`, its workspace and package manifests,
+and a lockfile. It links the pinned Zig toolchain from beside the Six binary
+into `.out/toolchains`, so keep that installation in place. It refuses to
+overwrite existing files. Run the printed result to see `Hello, Six!`.
+
+`six add NAME@VERSION` adds a direct dependency to the local workspace root
+package. The release must be available in the workspace or its pinned registry.
+For example, in `prototype/`, `six add world@^0.2.0` makes `world` available
+to `welcome` directly. Six resolves and runs discovery before writing the
+manifest and refreshing the entire lockfile. `six update` refreshes the same
+graph without editing the manifest, just like `six lock`. Neither command
+changes the registry digest.
+
 ## A build can decide what to build next
 
 After `bash prototype/run.sh`, try this from `prototype/`:

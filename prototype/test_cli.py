@@ -278,6 +278,52 @@ exec {shutil.which('bwrap')} "$@"
         (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n"Fixed!"\n#endif\n')
         self.assertIn('building welcome@', self.cli('package'))
 
+    def test_init(self):
+        project = self.work / 'starter'
+        project.mkdir()
+        self.assertIn('InvalidPackageName', self.cli('init', '../bad', cwd=project, code=1))
+        (project / 'six.json').write_text('keep me')
+        self.cli('init', 'sample', cwd=project, code=1)
+        self.assertEqual((project / 'six.json').read_text(), 'keep me')
+        self.assertEqual(list(project.iterdir()), [project / 'six.json'])
+        (project / 'six.json').unlink()
+        self.cli('init', 'sample', cwd=project)
+        log = self.cli('package', '--frozen', cwd=project / 'app')
+        binary = project / log.split('artifact sample@0.1.0/result: ')[1].splitlines()[0]
+        self.assertEqual(subprocess.check_output([binary], stderr=subprocess.STDOUT), b'Hello, Six!\n')
+        self.cli('init', 'other', cwd=project, code=1)
+        self.assertIn('cache hit sample@', self.cli('package', '--locked', cwd=project))
+
+    def test_add_and_update(self):
+        self.serve()
+        root = self.work / 'packages/welcome/six.json'
+        lock = self.work / 'six.lock'
+        before = root.read_bytes(), lock.read_bytes()
+        for spec, reason in [('unknown@1.0.0', 'UnresolvedPackage'), ('config@1.0.0', 'DuplicateDependency'),
+                             ('welcome@1.0.0', 'DependencyCycle'), ('world', 'ExpectedNameAtVersion')]:
+            self.assertIn(reason, self.cli('add', spec, code=1))
+            self.assertEqual((root.read_bytes(), lock.read_bytes()), before)
+        lock.unlink()
+        lock.mkdir()
+        self.cli('add', 'world@^0.2.0', code=1)
+        self.assertEqual(root.read_bytes(), before[0])
+        lock.rmdir()
+        self.cli('add', 'world@^0.2.0', cwd=self.work / 'packages/hello')
+        self.assertEqual(json.loads(root.read_text())['dependencies'][-1], {'name': 'world', 'version': '^0.2.0'})
+        self.assertIn('world@0.2.3', json.loads(lock.read_text())['packages'][-1]['dependencies'])
+        self.cli('fetch')
+        workspace = self.work / 'six.json'
+        spec = json.loads(workspace.read_text())
+        spec['members'].append('upgrade')
+        workspace.write_text(json.dumps(spec))
+        shutil.copytree(self.work / 'packages/world', self.work / 'upgrade')
+        path = self.work / 'upgrade/six.json'
+        path.write_text(path.read_text().replace('0.2.3', '0.2.9'))
+        self.cli('update')
+        self.assertIn('world@0.2.9', lock.read_text())
+        self.assertNotIn('world@0.2.3', lock.read_text())
+        self.cli('fetch')
+
     def test_workspace_discovery(self):
         nested = self.work / 'packages/hello/src/subdir'
         nested.mkdir(parents=True)

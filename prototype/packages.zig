@@ -373,7 +373,57 @@ const Resolver = struct {
     }
 };
 
-pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }) !void {
+fn jsonBytes(a: Allocator, value: anytype) !Str {
+    const data = try std.json.Stringify.valueAlloc(a, value, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    if (data.len >= 1024 * 1024) return error.JsonTooLarge;
+    return std.mem.concat(a, u8, &.{ data, "\n" });
+}
+
+fn create(io: std.Io, path: Str, bytes: Str) !void {
+    const file = try cwd.createFile(io, path, .{ .exclusive = true });
+    defer file.close(io);
+    errdefer cwd.deleteFile(io, path) catch {};
+    try file.writeStreamingAll(io, bytes);
+}
+
+pub fn init(io: std.Io, a: Allocator, name: Str) !void {
+    try checkName(name);
+    const bootstrap = @embedFile("bootstrap.lock");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bootstrap, &digest, .{});
+    const key = std.fmt.bytesToHex(digest, .lower);
+    const tools = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "toolchains", &key });
+    try cwd.access(io, try std.fs.path.join(a, &.{ tools, ".complete" }), .{});
+    const req = Requirement{ .name = name, .version = "0.1.0" };
+    const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ name, req.version });
+    const manifest = Manifest{ .name = name, .version = req.version, .build = .{
+        .toolchain = "bootstrap.lock",
+        .argv = &.{ "/zig", "build-exe", "main.zig", "-O", "ReleaseSmall", "-femit-bin=/tmp/out/result" },
+        .sources = &.{"main.zig"},
+        .env = &.{ .{ .name = "HOME", .value = "/tmp" }, .{ .name = "ZIG_LIB_DIR", .value = "/lib" } },
+    } };
+    const lock = Lock{ .format = 1, .root = id, .packages = &.{.{ .id = id, .path = "app", .dependencies = &.{} }} };
+    try cwd.createDir(io, "app", .default_dir);
+    errdefer cwd.deleteDir(io, "app") catch {};
+    try create(io, "app/main.zig", "pub fn main() void { @import(\"std\").debug.print(\"Hello, Six!\\n\", .{}); }\n");
+    errdefer cwd.deleteFile(io, "app/main.zig") catch {};
+    try create(io, "app/six.json", try jsonBytes(a, manifest));
+    errdefer cwd.deleteFile(io, "app/six.json") catch {};
+    try create(io, "bootstrap.lock", bootstrap);
+    errdefer cwd.deleteFile(io, "bootstrap.lock") catch {};
+    try create(io, "six.lock", try jsonBytes(a, lock));
+    errdefer cwd.deleteFile(io, "six.lock") catch {};
+    try cwd.createDir(io, ".out", .default_dir);
+    errdefer cwd.deleteDir(io, ".out") catch {};
+    try cwd.createDir(io, ".out/toolchains", .default_dir);
+    errdefer cwd.deleteDir(io, ".out/toolchains") catch {};
+    const link = try std.fs.path.join(a, &.{ ".out/toolchains", &key });
+    try cwd.symLink(io, tools, link, .{ .is_directory = true });
+    errdefer cwd.deleteFile(io, link) catch {};
+    try create(io, "six.json", try jsonBytes(a, Workspace{ .root = req, .members = &.{"app"} }));
+}
+
+pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str) !void {
     const workspace = try readJson(Workspace, io, a, log, "six.json");
     const offline = mode == .frozen;
     const pins = if (mode == .locked or offline or mode == .fetch) try readJson(Lock, io, a, log, "six.lock") else null;
@@ -431,6 +481,13 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         if (try resolver.pins.fetchPut(a, entry.id, entry) != null) return error.StaleLock;
     };
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
+    const original = root.manifest;
+    if (add) |spec| {
+        if (root.remote) return error.RegistryRootReadOnly;
+        const at = std.mem.indexOfScalar(u8, spec, '@') orelse return error.ExpectedNameAtVersion;
+        const req = Requirement{ .name = spec[0..at], .version = spec[at + 1 ..] };
+        root.manifest.dependencies = try std.mem.concat(a, Requirement, &.{ root.manifest.dependencies, &.{req} });
+    }
     try resolver.visit(root, 0);
     var head: usize = 0;
     while (true) {
@@ -447,10 +504,27 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
     }
     const closure = Lock{ .format = 1, .root = root.id, .packages = resolver.entries.items, .registry = workspace.registry };
     if (mode == .fetch) return log.print("verified sources for {d} packages\n", .{closure.packages.len});
-    const data = try std.json.Stringify.valueAlloc(a, closure, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
-    if (data.len >= 1024 * 1024) return error.LockTooLarge;
-    const tmp = ".out/six.lock.tmp";
-    try cwd.writeFile(io, .{ .sub_path = tmp, .data = try std.mem.concat(a, u8, &.{ data, "\n" }) });
-    try cwd.rename(tmp, cwd, "six.lock", io);
+    var staged = try cwd.createFileAtomic(io, "six.lock", .{ .replace = true });
+    defer staged.deinit(io);
+    try staged.file.writeStreamingAll(io, try jsonBytes(a, closure));
+    if (add != null) {
+        const path = try std.fs.path.join(a, &.{ root.dir, "six.json" });
+        try engine.requireRegular(io, path);
+        const bytes = try cwd.readFileAlloc(io, path, a, .limited(1024 * 1024));
+        const current = try std.json.parseFromSliceLeaky(Manifest, a, bytes, .{});
+        if (!std.mem.eql(u8, try jsonBytes(a, original), try jsonBytes(a, current))) return error.ManifestChanged;
+        const options = std.Io.Dir.CreateFileAtomicOptions{ .replace = true, .permissions = (try cwd.statFile(io, path, .{})).permissions };
+        var restore = try cwd.createFileAtomic(io, path, options);
+        defer restore.deinit(io);
+        try restore.file.writeStreamingAll(io, bytes);
+        var edit = try cwd.createFileAtomic(io, path, options);
+        defer edit.deinit(io);
+        try edit.file.writeStreamingAll(io, try jsonBytes(a, root.manifest));
+        try edit.replace(io);
+        staged.replace(io) catch |err| {
+            try restore.replace(io);
+            return err;
+        };
+    } else try staged.replace(io);
     return log.print("locked {d} packages for {s} in six.lock\n", .{ closure.packages.len, root.id });
 }
