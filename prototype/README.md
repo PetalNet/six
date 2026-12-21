@@ -187,14 +187,17 @@ unless the lockfile records a `tarball` URL.
 Local dependencies resolve as pnpm resolves them, at any depth. A `link:`
 dependency is a symlink to its directory. A `file:` directory is copied into
 the store with the files pnpm packs: `files`, else `.npmignore` or
-`.gitignore`, with negations, `**`, classes, braces and the ignore files of
+`.gitignore`, with negations, `**`, classes, braces, brace ranges such as
+`{1..3}`, extended globs such as `@(a|b)` and `!(x)`, and the ignore files of
 nested directories. pnpm 10 picks them as npm-packlist 5.1.3 does and drops
-every symlink. pnpm 11 and later use npm-packlist 10's rules, which differ in
-how anchored patterns reach directories and how `files` negations apply, and
-keep each symlink that resolves to a file inside the directory, as a relative
-link. Six follows the pnpm
-that `packageManager` pins, or pnpm 12 without a pin. It refuses extended globs,
-brace ranges and `bundleDependencies`. A `file:` tarball is pinned
+every symlink. pnpm 11 uses npm-packlist 10's rules, which differ in how
+anchored patterns reach directories and how `files` negations apply, and keep
+each symlink that resolves to a file inside the directory, as a relative link.
+pnpm 12 ports those rules, but its globs also match an empty path segment, so
+`src/!(x)` leaves out all of `src`. Six follows the pnpm that `packageManager`
+pins, or pnpm 12 without a pin. Like pnpm in a fresh checkout,
+`bundleDependencies` adds nothing when the directory has no `node_modules`;
+Six refuses bundled packages a local install put there. A `file:` tarball is pinned
 by the lockfile's integrity like a download, and Six fails with "run pnpm
 install" once the file no longer matches. Each workspace member's action sees
 only the local directories its dependencies reach, so editing one rebuilds the

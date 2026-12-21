@@ -673,7 +673,8 @@ class Six(unittest.TestCase):
                 'mkdir -p dist && d=$(realpath node_modules/dir-a) && { cat $d/lib/a.txt $d/../link-b/b.txt; cd $d; find . -mindepth 1 | sort; readlink lib/alias.txt;'
                 ' ls -A /tmp/work/packages/app/node_modules/.bin /tmp/work/node_modules/.pnpm/node_modules; } > /tmp/work/packages/app/dist/out.txt'}},
             'packages/other/package.json': {'name': 'other', 'version': '1.0.0', 'scripts': {'build': 'mkdir -p dist && cat node_modules/tgz-c/c.txt > dist/out.txt'}},
-            'vendor/dir-a/package.json': {'name': 'dir-a', 'version': '1.0.0', 'files': ['lib', '!lib/drop.txt'], 'bin': {'@x/a': 'lib/a.js'}},
+            'vendor/dir-a/package.json': {'name': 'dir-a', 'version': '1.0.0', 'files': ['lib', '!lib/drop.txt'], 'bin': {'@x/a': 'lib/a.js'},
+                                          'bundleDependencies': ['link-b']},
             'vendor/link-b/package.json': {'name': 'link-b', 'version': '1.0.0', 'bin': {'b': 'b.sh'}},
             'package.json': {'name': 'local', 'version': '1.0.0'},
         }
@@ -686,12 +687,13 @@ class Six(unittest.TestCase):
         (project / 'vendor/link-b/b.txt').write_text('b1\n')
         (project / 'vendor/link-b/b.sh').write_text('#!/bin/sh\n')
         # npm-packlist 10's rules: negated `files`, nested ignore files, `**`,
-        # and symlinks that stay inside the package.
+        # extended globs, and symlinks that stay inside the package. Nothing
+        # is installed to bundle.
         (project / 'vendor/dir-a/lib/a.js').write_text('#!/bin/sh\n')
         (project / 'vendor/dir-a/lib/drop.txt').write_text('')
-        (project / 'vendor/dir-a/lib/.npmignore').write_text('**/*.tmp\n')
+        (project / 'vendor/dir-a/lib/.npmignore').write_text('**/*.@(tmp|bak)\n')
         (project / 'vendor/dir-a/lib/deep').mkdir()
-        for name in ['lib/x.tmp', 'lib/deep/k.tmp', 'lib/deep/k.txt']:
+        for name in ['lib/x.tmp', 'lib/y.bak', 'lib/deep/k.tmp', 'lib/deep/k.txt']:
             (project / 'vendor/dir-a' / name).write_text('')
         (project / 'vendor/dir-a/lib/alias.txt').symlink_to('a.txt')
         # Links out of the workspace and a nested install never reach the copy.

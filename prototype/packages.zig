@@ -909,8 +909,10 @@ fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: 
         // six.lock records this path, so it uses `/` on every host.
         d.url = if (std.mem.eql(u8, pkg.dir, ".")) d.url else try std.fmt.allocPrint(a, "file:{s}/{s}", .{ pkg.dir, d.url[5..] });
     };
-    // pnpm 11 moved to npm-packlist 10's rules; without a pin, Six follows current pnpm.
-    const rules: packlist.Rules = if ((pnpmMajor(io, a, root) orelse 12) <= 10) .npm_packlist_5 else .npm_packlist_10;
+    // pnpm 11 moved to npm-packlist 10's rules and pnpm 12 to its own port;
+    // without a pin, Six follows current pnpm.
+    const major = pnpmMajor(io, a, root) orelse 12;
+    const rules: packlist.Rules = if (major <= 10) .npm_packlist_5 else if (major == 11) .npm_packlist_10 else .pnpm_12;
     var copied_links: std.ArrayList(Link) = .empty;
     for (copies) |*c| {
         const packed_copy = packExcludes(io, a, try pkg.local(a, c.source), rules) catch |err| {

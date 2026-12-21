@@ -44,7 +44,6 @@ fn parse(a: Allocator, raw: Str) !Rule {
     var bangs: usize = 0;
     while (bangs < raw.len and raw[bangs] == '!') bangs += 1;
     const pattern = raw[bangs..];
-    for ([_]Str{ "@(", "+(", "*(", "?(", "!(" }) |ext| if (std.mem.indexOf(u8, pattern, ext) != null) return error.UnsupportedPackPattern;
     var alternatives: std.ArrayList(Str) = .empty;
     try expand(a, pattern, &alternatives);
     var set: std.ArrayList([]const Segment) = .empty;
@@ -95,8 +94,9 @@ fn expand(a: Allocator, pattern: Str, out: *std.ArrayList(Str)) !void {
                 else => {},
             };
             if (parts.items.len == 0) {
-                if (std.mem.indexOf(u8, body, "..") != null) return error.UnsupportedPackPattern;
-                continue; // `{x}` stays literal
+                const items = try range(a, body) orelse continue; // `{x}` stays literal
+                for (items) |item| try expand(a, try std.mem.concat(a, u8, &.{ pattern[0..open.?], item, pattern[i + 1 ..] }), out);
+                return;
             }
             try parts.append(a, body[from..]);
             for (parts.items) |part| try expand(a, try std.mem.concat(a, u8, &.{ pattern[0..open.?], part, pattern[i + 1 ..] }), out);
@@ -107,13 +107,115 @@ fn expand(a: Allocator, pattern: Str, out: *std.ArrayList(Str)) !void {
     try out.append(a, pattern);
 }
 
+/// brace-expansion's sequences: `{1..3}`, `{01..10..3}` and `{a..e..2}`,
+/// counting down when the end comes first.
+fn range(a: Allocator, body: Str) !?[]const Str {
+    var bounds = std.mem.splitSequence(u8, body, "..");
+    const first = bounds.next().?;
+    const last = bounds.next() orelse return null;
+    const by = bounds.next();
+    if (bounds.next() != null) return null;
+    const step: u64 = if (by) |text| @abs(std.fmt.parseInt(i64, text, 10) catch return null) else 1;
+    var items: std.ArrayList(Str) = .empty;
+    if (std.fmt.parseInt(i64, first, 10)) |x| {
+        const y = std.fmt.parseInt(i64, last, 10) catch return null;
+        const padded = for ([_]Str{ first, last }) |bound| {
+            const digits = if (bound.len > 0 and bound[0] == '-') bound[1..] else bound;
+            if (digits.len > 1 and digits[0] == '0') break true;
+        } else false;
+        const width = if (padded) @max(first.len, last.len) else 0;
+        var at = x;
+        while (if (x <= y) at <= y else at >= y) : (at = if (x <= y) at + @as(i64, @intCast(@max(step, 1))) else at - @as(i64, @intCast(@max(step, 1)))) {
+            const digits = try std.fmt.allocPrint(a, "{d}", .{@abs(at)});
+            const sign: Str = if (at < 0) "-" else "";
+            const zeros = try a.alloc(u8, width -| (digits.len + sign.len));
+            @memset(zeros, '0');
+            try items.append(a, try std.mem.concat(a, u8, &.{ sign, zeros, digits }));
+        }
+    } else |_| {
+        if (first.len != 1 or last.len != 1) return null;
+        const x = first[0];
+        const y = last[0];
+        var at: i32 = x;
+        const delta: i32 = @intCast(@max(step, 1));
+        while (if (x <= y) at <= y else at >= y) : (at = if (x <= y) at + delta else at - delta) {
+            const c: u8 = @intCast(at);
+            // A backslash in an alphabetic range stays escaped.
+            try items.append(a, if (c == '\\') "\\\\" else try a.dupe(u8, &.{c}));
+        }
+    }
+    return items.items;
+}
+
 fn magic(segment: Str) bool {
-    return std.mem.indexOfAny(u8, segment, "*?[\\") != null;
+    return std.mem.indexOfAny(u8, segment, "*?[\\") != null or
+        std.mem.indexOf(u8, segment, "@(") != null or std.mem.indexOf(u8, segment, "+(") != null or std.mem.indexOf(u8, segment, "!(") != null;
+}
+
+/// The extended glob `@(a|b)`, `?(…)`, `*(…)`, `+(…)` or `!(…)` that starts
+/// `pattern`: its kind, its alternatives, and the pattern after it.
+fn extglob(a: Allocator, pattern: Str) ?struct { u8, []const Str, Str } {
+    if (pattern.len < 2 or std.mem.indexOfScalar(u8, "@?*+!", pattern[0]) == null or pattern[1] != '(') return null;
+    var alternatives: std.ArrayList(Str) = .empty;
+    var depth: usize = 0;
+    var from: usize = 2;
+    var i: usize = 2;
+    while (i < pattern.len) : (i += 1) switch (pattern[i]) {
+        '\\' => i += 1,
+        '(' => depth += 1,
+        '|' => if (depth == 0) {
+            alternatives.append(a, pattern[from..i]) catch return null;
+            from = i + 1;
+        },
+        ')' => if (depth == 0) {
+            alternatives.append(a, pattern[from..i]) catch return null;
+            return .{ pattern[0], alternatives.items, pattern[i + 1 ..] };
+        } else {
+            depth -= 1;
+        },
+        else => {},
+    };
+    return null;
+}
+
+/// Whether one of `alternatives` matches `name[0..k]` and `rest` the remainder.
+fn oneThen(alternatives: []const Str, rest: Str, name: Str, nocase: bool, from: usize) bool {
+    var k = from;
+    while (k <= name.len) : (k += 1) for (alternatives) |alternative| {
+        if (segmentMatch(alternative, name[0..k], nocase) and segmentMatch(rest, name[k..], nocase)) return true;
+    };
+    return false;
+}
+
+/// `+(…)`: one or more alternatives in a row, then `rest`.
+fn repeated(alternatives: []const Str, rest: Str, name: Str, nocase: bool) bool {
+    var k: usize = 1;
+    while (k <= name.len) : (k += 1) for (alternatives) |alternative| {
+        if (!segmentMatch(alternative, name[0..k], nocase)) continue;
+        if (segmentMatch(rest, name[k..], nocase) or repeated(alternatives, rest, name[k..], nocase)) return true;
+    };
+    return false;
 }
 
 /// One path segment against a glob segment: `*`, `?`, `[...]` and `\` escapes.
 fn segmentMatch(pattern: Str, name: Str, nocase: bool) bool {
     if (pattern.len == 0) return name.len == 0;
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    if (extglob(fixed.allocator(), pattern)) |found| {
+        const kind, const alternatives, const rest = found;
+        return switch (kind) {
+            '@' => oneThen(alternatives, rest, name, nocase, 0),
+            '?' => segmentMatch(rest, name, nocase) or oneThen(alternatives, rest, name, nocase, 0),
+            '+' => repeated(alternatives, rest, name, nocase),
+            '*' => segmentMatch(rest, name, nocase) or repeated(alternatives, rest, name, nocase),
+            // Like minimatch's lookahead: no alternative followed by `rest`
+            // may match here, and some tail must match `rest`.
+            else => !oneThen(alternatives, rest, name, nocase, 0) and for (0..name.len + 1) |q| {
+                if (segmentMatch(rest, name[q..], nocase)) break true;
+            } else false,
+        };
+    }
     switch (pattern[0]) {
         '*' => {
             var i: usize = 0;
@@ -170,7 +272,13 @@ fn same(p: u8, c: u8, nocase: bool) bool {
     return if (nocase) std.ascii.toLower(p) == std.ascii.toLower(c) else p == c;
 }
 
-const Mode = struct { match_base: bool, literal_nocase: bool };
+const Mode = struct {
+    match_base: bool,
+    literal_nocase: bool,
+    /// Whether a glob segment such as `*` or `!(x)` matches an empty one, as
+    /// in `src/`. JavaScript's minimatch never lets it; pnpm 12's port does.
+    empty_magic: bool = false,
+};
 
 /// minimatch's `match` with `flipNegate`: whether the pattern itself matches.
 fn match(a: Allocator, rule: Rule, path: Str, partial: bool, mode: Mode) bool {
@@ -220,7 +328,7 @@ fn matchOne(file: []const Str, pattern: []const Segment, partial: bool, mode: Mo
         .text => |p| {
             const f = file[fi];
             const hit = if (magic(p))
-                !std.mem.eql(u8, f, ".") and !std.mem.eql(u8, f, "..") and segmentMatch(p, f, true)
+                (f.len > 0 or mode.empty_magic) and !std.mem.eql(u8, f, ".") and !std.mem.eql(u8, f, "..") and segmentMatch(p, f, true)
             else if (mode.literal_nocase) std.ascii.eqlIgnoreCase(p, f) else std.mem.eql(u8, p, f);
             if (!hit) return false;
         },
@@ -295,6 +403,9 @@ const Manifest = struct {
     bin: ?[]const Str = null,
     /// The `bin` paths as written, which npm-packlist 10 keeps.
     bin_raw: []const Str = &.{},
+    /// `bundleDependencies` names, which npm-packlist packs from the
+    /// package's own `node_modules`.
+    bundled: []const Str = &.{},
 };
 
 /// npm-packlist's manifest: `files` when it is a list of strings, and the
@@ -325,9 +436,13 @@ fn readManifest(a: Allocator, json: Str) !Manifest {
     // npm-normalize-package-bin keeps each path inside the package.
     for (bins.items) |*file| file.* = try normalizeBin(a, file.*);
     out.bin = bins.items;
-    for ([_]Str{ "bundleDependencies", "bundledDependencies" }) |key| if (obj.get(key)) |v| {
-        if (v == .bool and v.bool or v == .array and v.array.items.len > 0) return error.UnsupportedBundledDependencies;
+    var bundled: std.ArrayList(Str) = .empty;
+    for ([_]Str{ "bundleDependencies", "bundledDependencies" }) |key| if (obj.get(key)) |v| switch (v) {
+        .bool => |all| if (all) if (obj.get("dependencies")) |deps| if (deps == .object) try bundled.appendSlice(a, deps.object.keys()),
+        .array => |names| for (names.items) |name| if (name == .string) try bundled.append(a, name.string),
+        else => {},
     };
+    out.bundled = bundled.items;
     return out;
 }
 
@@ -373,15 +488,22 @@ fn globFiles(io: std.Io, a: Allocator, host: Str, rule: Rule, out: *std.ArrayLis
     }
 }
 
-/// Which npm-packlist's rules pick the files: pnpm 10 bundles 5.1.3, and
-/// pnpm 11 bundles 10.0.4, which pnpm 12 ports.
-pub const Rules = enum { npm_packlist_5, npm_packlist_10 };
+/// Which npm-packlist's rules pick the files: pnpm 10 bundles 5.1.3, pnpm 11
+/// bundles 10.0.4, and pnpm 12 ports 10.0.4 with its own glob matching.
+pub const Rules = enum { npm_packlist_5, npm_packlist_10, pnpm_12 };
 
 /// The files npm-packlist would pack from `host`, relative to it with `/`.
 pub fn files(io: std.Io, a: Allocator, host: Str, rules: Rules) ![]Str {
+    // Bundled packages come from a local install inside the package, so a
+    // fresh checkout has none and packs as if it bundled nothing.
+    const manifest = try readManifest(a, try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ host, "package.json" }), a, .limited(1024 * 1024)));
+    for (manifest.bundled) |name| {
+        if (std.Io.Dir.cwd().access(io, try std.fs.path.join(a, &.{ host, "node_modules", name }), .{})) |_| return error.UnsupportedBundledDependencies else |_| {}
+    }
     return switch (rules) {
         .npm_packlist_5 => files5(io, a, host),
-        .npm_packlist_10 => files10(io, a, host),
+        .npm_packlist_10 => files10(io, a, host, false),
+        .pnpm_12 => files10(io, a, host, true),
     };
 }
 
@@ -508,6 +630,7 @@ const Walker10 = struct {
     /// Files `files` names directly inside this directory.
     required: []const Str,
     rules: [5]?[]const Rule = .{ null, null, null, null, null },
+    empty_magic: bool,
 
     fn filterEntry(w: *const Walker10, a: Allocator, entry: Str, partial: bool, base: ?Str) bool {
         var included = true;
@@ -522,16 +645,17 @@ const Walker10 = struct {
                 const last_empty = segments.len > 0 and segments[segments.len - 1] == .text and segments[segments.len - 1].text.len == 0;
                 if (segments.len <= @as(usize, if (last_empty) 2 else 1)) break true;
             } else false;
+            const mode = Mode{ .match_base = true, .literal_nocase = true, .empty_magic = w.empty_magic };
             const m = struct {
-                fn one(al: Allocator, r: Rule, comptime fmt: Str, name: Str, p: bool) bool {
-                    return match(al, r, std.fmt.allocPrint(al, fmt, .{name}) catch return false, p, ignore_rules);
+                fn one(al: Allocator, md: Mode, r: Rule, comptime fmt: Str, name: Str, p: bool) bool {
+                    return match(al, r, std.fmt.allocPrint(al, fmt, .{name}) catch return false, p, md);
                 }
             }.one;
-            const hit = m(a, rule, "/{s}", entry, false) or m(a, rule, "{s}", entry, false) or partial and
-                (m(a, rule, "/{s}/", entry, false) or m(a, rule, "{s}/", entry, false) or
-                    rule.negate and (m(a, rule, "/{s}", entry, true) or m(a, rule, "{s}", entry, true)) or
-                    relative and (m(a, rule, "/{s}/", base.?, false) or m(a, rule, "{s}/", base.?, false) or
-                        rule.negate and (m(a, rule, "/{s}", base.?, true) or m(a, rule, "{s}", base.?, true))));
+            const hit = m(a, mode, rule, "/{s}", entry, false) or m(a, mode, rule, "{s}", entry, false) or partial and
+                (m(a, mode, rule, "/{s}/", entry, false) or m(a, mode, rule, "{s}/", entry, false) or
+                    rule.negate and (m(a, mode, rule, "/{s}", entry, true) or m(a, mode, rule, "{s}", entry, true)) or
+                    relative and (m(a, mode, rule, "/{s}/", base.?, false) or m(a, mode, rule, "{s}/", base.?, false) or
+                        rule.negate and (m(a, mode, rule, "/{s}", base.?, true) or m(a, mode, rule, "{s}", base.?, true))));
             if (hit) included = rule.negate;
         };
         return included;
@@ -553,10 +677,10 @@ fn stripDotSlash(path: Str) Str {
 }
 
 /// npm-packlist 10.0.4 as pnpm 11 runs it on a `file:` directory.
-fn files10(io: std.Io, a: Allocator, host: Str) ![]Str {
+fn files10(io: std.Io, a: Allocator, host: Str, empty_magic: bool) ![]Str {
     const cwd = std.Io.Dir.cwd();
     const manifest = try readManifest(a, try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ host, "package.json" }), a, .limited(1024 * 1024)));
-    var root = Walker10{ .parent = null, .basename = std.fs.path.basename(host), .host = host, .rel = "", .exact = false, .required = &.{} };
+    var root = Walker10{ .parent = null, .basename = std.fs.path.basename(host), .host = host, .rel = "", .exact = false, .required = &.{}, .empty_magic = empty_magic };
     // processPackage: `files` entries that are files become strict rules,
     // directories include their contents, and anything else is a pattern.
     var strict: std.ArrayList(Str) = .empty;
@@ -653,7 +777,7 @@ fn walk10(io: std.Io, a: Allocator, w: *Walker10, result: *std.StringArrayHashMa
                 var required: std.ArrayList(Str) = .empty;
                 for (w.required) |file| if (std.mem.eql(u8, std.fs.path.dirnamePosix(file) orelse "", name)) try required.append(a, std.fs.path.basenamePosix(file));
                 const exact = pass_file or w.filterEntry(a, try std.mem.concat(a, u8, &.{ name, "/" }), false, null);
-                var child = Walker10{ .parent = w, .basename = name, .host = host, .rel = rel, .exact = exact, .required = required.items };
+                var child = Walker10{ .parent = w, .basename = name, .host = host, .rel = rel, .exact = exact, .required = required.items, .empty_magic = w.empty_magic };
                 try walk10(io, a, &child, result);
             },
             .file, .sym_link => if (pass_file) try result.put(a, rel, {}),
