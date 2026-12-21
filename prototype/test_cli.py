@@ -38,14 +38,14 @@ class Six(unittest.TestCase):
         self.plan = self.work / 'plan.roc'
         self.sock = self.out / 'executor.sock'
 
-    def cli(self, *args, code=0, env=None):
-        result = subprocess.run([SIX, *args], cwd=self.work, env=env, stdout=subprocess.PIPE,
+    def cli(self, *args, code=0, env=None, cwd=None):
+        result = subprocess.run([SIX, *args], cwd=cwd or self.work, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=180)
         self.assertEqual(result.returncode, code, result.stdout)
         return result.stdout
 
-    def serve(self):
-        server = subprocess.Popen([SIX, 'serve'], cwd=self.work, umask=0)
+    def serve(self, cwd=None):
+        server = subprocess.Popen([SIX, 'serve'], cwd=cwd or self.work, umask=0)
 
         def cleanup():
             if server.poll() is None:
@@ -277,6 +277,30 @@ exec {shutil.which('bwrap')} "$@"
         self.assertFalse(list((self.out / 'work').glob('*.inputs')))
         (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n"Fixed!"\n#endif\n')
         self.assertIn('building welcome@', self.cli('package'))
+
+    def test_workspace_discovery(self):
+        nested = self.work / 'packages/hello/src/subdir'
+        nested.mkdir(parents=True)
+        self.assertIn('building //app:generate', self.cli('build', 'internal', cwd=nested))
+        self.plan.unlink()
+        (self.work / 'six.lock').unlink()
+        self.assertIn('locked 4 packages', self.cli('lock', cwd=nested))
+        self.assertTrue((self.work / 'six.lock').exists())
+        server = self.serve(cwd=nested)
+        self.assertIn(f'pid {server.pid}:', self.cli('status', cwd=self.work / 'demo'))
+        self.assertIn('verified sources for 4 packages', self.cli('fetch', cwd=nested))
+        self.cli('stop', cwd=nested)
+        self.assertEqual(server.wait(timeout=5), 0)
+        self.assertFalse(list((self.work / 'packages').rglob('.out')))
+
+        (nested / '.git').touch()
+        self.assertIn('WorkspaceNotFound', self.cli('lock', cwd=nested, code=1))
+        self.assertFalse((nested / '.out').exists())
+        (nested / 'six.json').write_text('{"root":{"name":"other","version":"1.0.0"}}')
+        self.assertIn('UnresolvedPackage', self.cli('lock', cwd=nested, code=1))
+        (nested / 'six.json').unlink()
+        (nested / 'six.json').symlink_to(self.work / 'six.json')
+        self.assertIn('NonRegularFile', self.cli('lock', cwd=nested, code=1))
 
     def test_dynamic_packages(self):
         self.serve()

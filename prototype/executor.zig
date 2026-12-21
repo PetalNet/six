@@ -426,9 +426,44 @@ fn jobLimit(env: std.process.Environ) !usize {
     return jobs;
 }
 
+fn exists(io: std.Io, path: []const u8) !bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+// Resolve once before connecting or taking the store lock, while single-threaded.
+// A member's six.json describes a package, not an independent workspace.
+fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
+    const start = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(start);
+    var path: []const u8 = start;
+    while (true) {
+        if (control and try exists(io, socket_path)) return;
+        if (try exists(io, "plan.roc")) return;
+        if (try exists(io, "six.json")) {
+            try engine.requireRegular(io, "six.json");
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "six.json", gpa, .limited(1024 * 1024));
+            defer gpa.free(bytes);
+            const json = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+            defer json.deinit();
+            if (json.value != .object) return error.InvalidManifest;
+            if (json.value.object.contains("root")) return;
+            if (!json.value.object.contains("name")) return error.InvalidManifest;
+        }
+        if (try exists(io, ".git") or std.mem.eql(u8, std.fs.path.basename(path), ".out")) break;
+        path = std.fs.path.dirname(path) orelse break;
+        try std.process.setCurrentPath(io, "..");
+    }
+    return error.WorkspaceNotFound;
+}
+
 fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: std.process.Environ) !u8 {
     const name = if (args.len >= 2) args[1] else "";
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
+        try enterWorkspace(io, gpa, false);
         try serve(io, gpa, try jobLimit(env));
         return 0;
     }
@@ -452,6 +487,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         std.debug.print("usage: six build [GROUP] | package [--locked|--frozen] | lock | fetch | serve | status | stop\n", .{});
         return 2;
     };
+    try enterWorkspace(io, gpa, kind == .status or kind == .stop);
     const group = if (kind != .build) "" else if (args.len == 3) args[2] else "runtime";
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);

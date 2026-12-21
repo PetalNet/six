@@ -76,6 +76,12 @@ Package requests read manifests directly and leave the server's Roc generation a
 
 ### Workspace and package contracts
 
+Run Six from the workspace root or any subdirectory. Six walks up to the
+nearest `plan.roc` or `six.json` with a `root` requirement, stopping at a Git
+or `.out` boundary. A member's `six.json` alone does not start a workspace.
+The server, store, lockfile and printed artifact paths all use the workspace
+root, even when the command starts inside a member.
+
 The workspace [six.json](six.json) lists member directories and a root requirement.
 Each member has a [six.json](packages/welcome/six.json) with a unique `name@version`,
 a `build` recipe and optional `dependencies`, `discover` and `downloads`. Names match
