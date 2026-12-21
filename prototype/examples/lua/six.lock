@@ -1,0 +1,27 @@
+{
+  "format": 1,
+  "root": "hello-lua@0.1.0",
+  "packages": [
+    {
+      "id": "lua@5.4.7",
+      "path": "lua",
+      "dependencies": [],
+      "downloads": [
+        {
+          "path": "upstream",
+          "url": "https://www.lua.org/ftp/lua-5.4.7.tar.gz",
+          "sha256": "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30",
+          "unpack": "tar.gz",
+          "strip": 1
+        }
+      ]
+    },
+    {
+      "id": "hello-lua@0.1.0",
+      "path": "app",
+      "dependencies": [
+        "lua@5.4.7"
+      ]
+    }
+  ]
+}

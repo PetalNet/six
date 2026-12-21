@@ -51,9 +51,87 @@ const Download = struct {
     path: Str,
     url: Str,
     sha256: Str,
+    /// "tar.gz": after verifying the archive, mount its files as a tree.
+    unpack: ?Str = null,
+    /// Leading path components to drop from each archive entry.
+    strip: ?u8 = null,
 
     fn cachePath(self: Download, a: Allocator) !Str {
         return std.fmt.allocPrint(a, ".out/sources/{s}", .{self.sha256});
+    }
+
+    /// What recipes mount at `path`: the file, or the tree unpacked from it.
+    fn sourcePath(self: Download, a: Allocator) !Str {
+        if (self.unpack == null) return self.cachePath(a);
+        return std.fmt.allocPrint(a, ".out/sources/{s}-{d}", .{ self.sha256, self.strip orelse 0 });
+    }
+
+    fn same(self: Download, other: Download) bool {
+        return std.mem.eql(u8, self.path, other.path) and std.mem.eql(u8, self.url, other.url) and
+            std.mem.eql(u8, self.sha256, other.sha256) and (self.strip orelse 0) == (other.strip orelse 0) and
+            std.mem.eql(u8, self.unpack orelse "", other.unpack orelse "");
+    }
+
+    /// Unpacks the verified archive into a fresh tree, then renames it into
+    /// place. Only directories and regular files with checked relative paths
+    /// are created; links and special entries fail.
+    fn extract(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
+        const cwd = std.Io.Dir.cwd();
+        const tree = try self.sourcePath(a);
+        if (cwd.access(io, tree, .{})) |_| return else |_| {}
+        const tmp = ".out/sources/.unpacking";
+        try cwd.deleteTree(io, tmp);
+        defer cwd.deleteTree(io, tmp) catch {};
+        try cwd.createDirPath(io, tmp);
+        var root = try cwd.openDir(io, tmp, .{});
+        defer root.close(io);
+        const archive = try cwd.openFile(io, try self.cachePath(a), .{});
+        defer archive.close(io);
+        var read_buffer: [64 * 1024]u8 = undefined;
+        var reader = archive.readerStreaming(io, &read_buffer);
+        const window = try a.alloc(u8, std.compress.flate.max_window_len);
+        var gzip = std.compress.flate.Decompress.init(&reader.interface, .gzip, window);
+        var names: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var links: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var entries = std.tar.Iterator.init(&gzip.reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
+        var budget: u64 = 1024 * 1024 * 1024;
+        while (try entries.next()) |entry| {
+            var name = std.mem.trimEnd(u8, entry.name, "/");
+            while (std.mem.startsWith(u8, name, "./")) name = name[2..];
+            for (0..self.strip orelse 0) |_| {
+                const slash = std.mem.indexOfScalar(u8, name, '/') orelse name.len;
+                name = name[@min(slash + 1, name.len)..];
+            }
+            if (name.len == 0 or std.mem.eql(u8, name, ".")) {
+                if (entry.kind == .directory) continue;
+                return error.ArchiveEntryOutsideStrip;
+            }
+            engine.checkPath(name) catch |err| {
+                try log.print("unsafe archive entry {s} in {s}\n", .{ entry.name, self.path });
+                return err;
+            };
+            switch (entry.kind) {
+                .directory => try root.createDirPath(io, name),
+                .file => {
+                    if (entry.size > budget) return error.ArchiveTooLarge;
+                    budget -= entry.size;
+                    if (std.fs.path.dirname(name)) |parent| try root.createDirPath(io, parent);
+                    const permissions: std.Io.File.Permissions = if (entry.mode & 0o100 != 0) .executable_file else .default_file;
+                    const file = try root.createFile(io, name, .{ .exclusive = true, .permissions = permissions });
+                    defer file.close(io);
+                    var write_buffer: [64 * 1024]u8 = undefined;
+                    var writer = file.writerStreaming(io, &write_buffer);
+                    try entries.streamRemaining(entry, &writer.interface);
+                    try writer.interface.flush();
+                },
+                .sym_link => {
+                    try log.print("archive link {s} in {s} is unsupported\n", .{ entry.name, self.path });
+                    return error.UnsupportedArchiveEntry;
+                },
+            }
+        }
+        try cwd.rename(tmp, cwd, tree, io);
+        try log.print("unpacked {s}: {s}\n", .{ self.path, tree });
     }
 
     fn verify(self: Download, io: std.Io, path: Str) !void {
@@ -73,9 +151,13 @@ const Download = struct {
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
         if (self.sha256.len != 64) return error.InvalidChecksum;
         for (self.sha256) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidChecksum;
+        if (self.unpack) |format| if (!std.mem.eql(u8, format, "tar.gz")) return error.UnsupportedArchive;
+        if (self.unpack == null and self.strip != null) return error.StripWithoutUnpack;
         const dest = try self.cachePath(a);
         if (self.verify(io, dest)) |_| {
-            return log.print("source hit {s}: {s}\n", .{ self.path, dest });
+            try log.print("source hit {s}: {s}\n", .{ self.path, dest });
+            if (self.unpack != null) try self.extract(io, a, log);
+            return;
         } else |err| switch (err) {
             error.FileNotFound => {},
             error.SourceChecksumMismatch, error.StreamTooLong => if (offline) return err else try cwd.deleteFile(io, dest),
@@ -99,6 +181,7 @@ const Download = struct {
         if (term != .exited or term.exited != 0) return error.SourceFetchFailed;
         try self.verify(io, tmp);
         try cwd.rename(tmp, cwd, dest, io);
+        if (self.unpack != null) try self.extract(io, a, log);
     }
 };
 const Recipe = struct {
@@ -190,7 +273,7 @@ const Package = struct {
             try engine.checkPath(source);
             if (std.mem.startsWith(u8, source, "deps/") or std.mem.eql(u8, source, "deps")) return error.ReservedInputPath;
             const path = for (self.manifest.downloads) |download| {
-                if (std.mem.eql(u8, download.path, source)) break try download.cachePath(a);
+                if (std.mem.eql(u8, download.path, source)) break try download.sourcePath(a);
             } else if (self.remote) return error.UnpinnedRegistrySource else try std.fmt.allocPrint(a, "{s}/{s}", .{ self.dir, source });
             inputs[i] = .{ .path = source, .source = path };
         }
@@ -201,9 +284,9 @@ const Package = struct {
         const argv = try a.dupe(Str, recipe.argv);
         var output = native;
         for (argv) |*arg| {
-            if (!std.mem.eql(u8, arg.*, "{target}")) continue;
+            if (std.mem.indexOf(u8, arg.*, "{target}") == null) continue;
             if (!discovery) output = target;
-            arg.* = output.triple();
+            arg.* = try std.mem.replaceOwned(u8, a, arg.*, "{target}", output.triple());
         }
         return .{
             .name = if (discovery) try std.fmt.allocPrint(a, "discover:{s}", .{self.id}) else self.id,
@@ -342,10 +425,7 @@ const Resolver = struct {
             }
             const locked = p.downloads orelse &.{};
             if (locked.len != downloads.len) return error.StaleLock;
-            for (locked, downloads) |old, d| {
-                if (!std.mem.eql(u8, old.path, d.path) or !std.mem.eql(u8, old.url, d.url) or
-                    !std.mem.eql(u8, old.sha256, d.sha256)) return error.StaleLock;
-            }
+            for (locked, downloads) |old, d| if (!old.same(d)) return error.StaleLock;
         }
         pkg.pin = pin;
         for (downloads, 0..) |d, i| {
@@ -522,7 +602,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
     if (target != native and (!discovery_only or target != engine.default_target)) {
         for (root.manifest.build.argv) |arg| {
-            if (std.mem.eql(u8, arg, "{target}")) break;
+            if (std.mem.indexOf(u8, arg, "{target}") != null) break;
         } else return error.RootRecipeMissingTarget;
     }
     const original = root.manifest;

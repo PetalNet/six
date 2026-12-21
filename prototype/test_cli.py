@@ -2,6 +2,7 @@
 
 import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import shutil
 import socket
 import ssl
 import subprocess
+import tarfile
+import textwrap
 import tempfile
 import threading
 import time
@@ -159,6 +162,89 @@ class Six(unittest.TestCase):
             (self.work / 'six.json').write_text(json.dumps(spec))
             self.assertIn(reason, self.cli('lock', env=env, code=1))
         self.assertEqual(requests, ['/index.json'] * 5)
+
+    def test_trees_and_archives(self):
+        def archive(entries):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as tar:
+                for name, body, mode in entries:
+                    info = tarfile.TarInfo(name)
+                    if body is None:
+                        info.type, info.linkname = tarfile.SYMTYPE, 'main.c'
+                    else:
+                        info.size, info.mode = len(body), mode
+                    tar.addfile(info, io.BytesIO(body or b''))
+            return data.getvalue()
+
+        tool = textwrap.dedent("""\
+            #include <stdio.h>
+            #include <sys/stat.h>
+            #include "shout.h"
+            int main(void) {
+              mkdir("/tmp/out/result", 0755);
+              mkdir("/tmp/out/result/upper", 0755);
+              FILE *in = fopen("data/nested/b.txt", "r"), *out = fopen("/tmp/out/result/upper/b.txt", "w");
+              if (!in || !out) return 1;
+              shout(in, out);
+              return 0;
+            }
+            """).encode()
+        shout = b'#include <ctype.h>\nstatic void shout(FILE *i, FILE *o) { for (int c; (c = fgetc(i)) != EOF;) fputc(toupper(c), o); }\n'
+        files = {'/kit.tgz': archive([('kit-1.0/src/main.c', tool, 0o644), ('kit-1.0/src/include/shout.h', shout, 0o644)])}
+        _, env, base, _ = self.https(files)
+        project = self.work / 'trees'
+        (project / 'tool').mkdir(parents=True)
+        (project / 'app/data/nested').mkdir(parents=True)
+        shutil.copy(ROOT / 'bootstrap.lock', project)
+        (project / 'six.json').write_text(json.dumps({'root': {'name': 'app', 'version': '1.0.0'}, 'members': ['tool', 'app']}))
+        zig_env = [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}]
+        download = {'path': 'kit', 'url': base + '/kit.tgz', 'sha256': hashlib.sha256(files['/kit.tgz']).hexdigest(),
+                    'unpack': 'tar.gz', 'strip': 1}
+        manifest = {'name': 'tool', 'version': '1.0.0', 'downloads': [download], 'build': {
+            'toolchain': 'bootstrap.lock', 'env': zig_env, 'sources': ['kit'],
+            'argv': ['/zig', 'cc', '-target', 'x86_64-linux-musl', '-Ikit/src/include', 'kit/src/main.c', '-o', '/tmp/out/result']}}
+        (project / 'tool/six.json').write_text(json.dumps(manifest))
+        app = {'name': 'app', 'version': '1.0.0', 'dependencies': [{'name': 'tool', 'version': '1.0.0'}],
+               'build': {'toolchain': 'bootstrap.lock', 'argv': ['/tmp/work/deps/tool'], 'sources': ['data']}}
+        (project / 'app/six.json').write_text(json.dumps(app))
+        (project / 'app/data/a.txt').write_text('alpha\n')
+        (project / 'app/data/nested/b.txt').write_text('bravo\n')
+
+        self.assertIn('unpacked kit: ', self.cli('lock', cwd=project, env=env))
+        self.assertEqual(json.loads((project / 'six.lock').read_text())['packages'][0]['downloads'], [download])
+        log = self.cli('package', '--frozen', cwd=project)
+        built = lambda name: project / log.split(f'artifact {name}@1.0.0/result: ')[1].splitlines()[0]
+        self.assertTrue(os.access(built('tool'), os.X_OK))
+        result = built('app')
+        self.assertEqual(sorted(str(p.relative_to(result)) for p in result.rglob('*')), ['upper', 'upper/b.txt'])
+        self.assertEqual((result / 'upper/b.txt').read_text(), 'BRAVO\n')
+
+        # Nested edits and modes rebuild the consumer alone.
+        (project / 'app/data/nested/b.txt').write_text('charlie\n')
+        log = self.cli('package', '--frozen', cwd=project)
+        self.assertIn('cache hit tool@1.0.0', log)
+        self.assertEqual((built('app') / 'upper/b.txt').read_text(), 'CHARLIE\n')
+        (project / 'app/data/a.txt').chmod(0o755)
+        self.assertIn('building app@1.0.0', self.cli('package', '--frozen', cwd=project))
+        self.assertEqual(self.cli('package', '--frozen', cwd=project).count('cache hit '), 2)
+
+        (project / 'app/data/link').symlink_to('a.txt')
+        self.assertIn('NonRegularFile', self.cli('package', '--frozen', cwd=project, code=1))
+        (project / 'app/data/link').unlink()
+        app['build']['sources'] = ['data', 'data/a.txt']
+        (project / 'app/six.json').write_text(json.dumps(app))
+        self.assertIn('OverlappingInputPath', self.cli('package', '--frozen', cwd=project, code=1))
+
+        download['strip'] = 0
+        (project / 'tool/six.json').write_text(json.dumps(manifest))
+        self.assertIn('StaleLock', self.cli('package', '--locked', cwd=project, code=1))
+        for entries, error in [([('kit-1.0/../evil.c', tool, 0o644)], 'InvalidPath'),
+                               ([('kit-1.0/src/main.c', tool, 0o644), ('kit-1.0/link.c', None, 0)], 'UnsupportedArchiveEntry')]:
+            files['/bad.tgz'] = archive(entries)
+            download.update(url=base + '/bad.tgz', sha256=hashlib.sha256(files['/bad.tgz']).hexdigest(), strip=1)
+            (project / 'tool/six.json').write_text(json.dumps(manifest))
+            self.assertIn(error, self.cli('package', cwd=project, env=env, code=1))
+            self.assertFalse((project / f'.out/sources/{download["sha256"]}-1').exists())
 
     def test_https_sources(self):
         payload = b'"from HTTPS"\n'

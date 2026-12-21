@@ -159,13 +159,69 @@ pub fn checkPath(path: []const u8) !void {
 }
 
 pub fn requireRegular(io: std.Io, path: []const u8) !void {
+    if ((try statEntry(io, path)).kind != .file) return error.NonRegularFile;
+}
+
+/// Stats a path whose parent components are real directories, not links.
+fn statEntry(io: std.Io, path: []const u8) !std.Io.File.Stat {
     const cwd = std.Io.Dir.cwd();
     for (path, 0..) |byte, i| {
         if (std.fs.path.isSep(byte) and (try cwd.statFile(io, path[0..i], .{ .follow_symlinks = false })).kind != .directory)
             return error.NonRegularFile;
     }
-    if ((try cwd.statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return error.NonRegularFile;
+    return cwd.statFile(io, path, .{ .follow_symlinks = false });
 }
+
+fn executable(stat: std.Io.File.Stat) bool {
+    return std.Io.File.Permissions.has_executable_bit and stat.permissions.toMode() & 0o100 != 0;
+}
+
+/// An artifact or source: one regular file, or a directory of them. Only the
+/// owner's execute bit survives; empty directories do not.
+pub const Tree = struct {
+    directory: bool,
+    /// In byte order, with `/` separators. A file root has one empty path.
+    files: []const File,
+
+    pub const File = struct { path: []const u8, executable: bool };
+
+    /// Symlinks and special files fail, so neither hashing, snapshots nor
+    /// publication follows a link out of the tree.
+    pub fn list(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Tree {
+        const stat = try statEntry(io, path);
+        switch (stat.kind) {
+            .file => return .{ .directory = false, .files = try allocator.dupe(File, &.{.{ .path = "", .executable = executable(stat) }}) },
+            .directory => {},
+            else => return error.NonRegularFile,
+        }
+        var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(allocator);
+        defer walker.deinit();
+        var files: std.ArrayList(File) = .empty;
+        while (try walker.next(io)) |entry| switch (entry.kind) {
+            .directory => {},
+            .file => {
+                const name = try allocator.dupe(u8, entry.path);
+                if (windows) std.mem.replaceScalar(u8, name, '\\', '/');
+                const info = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
+                if (info.kind != .file) return error.NonRegularFile;
+                try files.append(allocator, .{ .path = name, .executable = executable(info) });
+            },
+            else => return error.NonRegularFile,
+        };
+        std.mem.sort(File, files.items, {}, struct {
+            fn lessThan(_: void, a: File, b: File) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.lessThan);
+        return .{ .directory = true, .files = files.items };
+    }
+
+    pub fn join(self: Tree, allocator: std.mem.Allocator, root: []const u8, file: File) ![]const u8 {
+        return if (self.directory) std.fs.path.join(allocator, &.{ root, file.path }) else root;
+    }
+};
 
 fn syncDir(io: std.Io, path: []const u8) !void {
     if (windows) return;
@@ -186,16 +242,24 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []
     try cwd.deleteTree(io, pending);
     try cwd.createDirPath(io, pending);
     errdefer cwd.deleteTree(io, pending) catch {};
+    var synced: std.StringHashMapUnmanaged(void) = .empty;
     for (outputs) |output| {
         const built = try std.fs.path.join(allocator, &.{ work, output.path });
-        try requireRegular(io, built);
-        const staged = try std.fs.path.join(allocator, &.{ pending, output.name });
-        try cwd.copyFile(built, cwd, staged, io, .{ .make_path = true });
-        const file = try cwd.openFile(io, staged, .{ .mode = if (windows) .read_write else .read_only });
-        defer file.close(io);
-        try file.sync(io);
-        var parent = std.fs.path.dirname(staged).?;
-        while (parent.len > pending.len) : (parent = std.fs.path.dirname(parent).?) try syncDir(io, parent);
+        const tree = try Tree.list(io, allocator, built);
+        const root = try std.fs.path.join(allocator, &.{ pending, output.name });
+        if (tree.directory) try cwd.createDirPath(io, root);
+        for (tree.files) |entry| {
+            const staged = try tree.join(allocator, root, entry);
+            try cwd.copyFile(try tree.join(allocator, built, entry), cwd, staged, io, .{ .make_path = true });
+            const file = try cwd.openFile(io, staged, .{ .mode = if (windows) .read_write else .read_only });
+            defer file.close(io);
+            try file.sync(io);
+            var parent = std.fs.path.dirname(staged).?;
+            while (parent.len > pending.len) : (parent = std.fs.path.dirname(parent).?) {
+                if ((try synced.getOrPut(allocator, parent)).found_existing) break;
+                try syncDir(io, parent);
+            }
+        }
     }
     const receipt = try cwd.createFile(io, pending ++ "/.complete", .{});
     defer receipt.close(io);
@@ -282,18 +346,22 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
     if (!windows) try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hashBytes(&hash, "six-action-v3"); // inputs are read-only snapshots with normalized modes
+    hashBytes(&hash, "six-action-v4"); // file or tree inputs: read-only snapshots keeping the execute bit
     hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, task, .{}));
     hashBytes(&hash, toolchain);
     const cwd = std.Io.Dir.cwd();
     var inputs = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer inputs.deinit();
-    const contents = try allocator.alloc([]const u8, action.inputs.len);
+    const trees = try allocator.alloc(Tree, action.inputs.len);
+    const contents = try allocator.alloc([]const []const u8, action.inputs.len);
     var remaining: usize = 64 * 1024 * 1024;
     for (action.inputs, 0..) |input, i| {
         try checkPath(input.path);
         for (action.inputs[0..i]) |previous| {
             if (std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
+            // A mount inside another read-only mount has nowhere to go.
+            const inner, const outer = if (previous.path.len > input.path.len) .{ previous.path, input.path } else .{ input.path, previous.path };
+            if (std.mem.startsWith(u8, inner, outer) and inner[outer.len] == '/') return error.OverlappingInputPath;
         }
         const path = if (input.source) |source| blk: {
             if (input.producer != null or input.output != null) return error.InvalidInput;
@@ -303,10 +371,21 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const producer = try Plan.producerOf(tasks, task, input);
             break :blk try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, input.output.? });
         };
-        try requireRegular(io, path);
-        contents[i] = try cwd.readFileAlloc(io, path, inputs.allocator(), .limited(remaining));
-        remaining -= contents[i].len;
-        hashBytes(&hash, contents[i]);
+        const tree = try Tree.list(io, allocator, path);
+        trees[i] = tree;
+        const blobs = try allocator.alloc([]const u8, tree.files.len);
+        contents[i] = blobs;
+        var count: [8]u8 = undefined;
+        std.mem.writeInt(u64, &count, tree.files.len, .little);
+        hashBytes(&hash, if (tree.directory) "tree" else "file");
+        hashBytes(&hash, &count);
+        for (tree.files, blobs) |file, *blob| {
+            blob.* = try cwd.readFileAlloc(io, try tree.join(allocator, path, file), inputs.allocator(), .limited(remaining));
+            remaining -= blob.len;
+            hashBytes(&hash, file.path);
+            hashBytes(&hash, if (file.executable) "x" else "-");
+            hashBytes(&hash, blob.*);
+        }
     }
     for (action.outputs, 0..) |output, i| {
         try checkPath(output.name);
@@ -324,7 +403,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const complete = try std.fmt.allocPrint(allocator, "{s}/.complete", .{store});
     if (cwd.access(io, complete, .{})) |_| {
         for (action.outputs) |output| {
-            try requireRegular(io, try std.fs.path.join(allocator, &.{ store, output.name }));
+            const kind = (try statEntry(io, try std.fs.path.join(allocator, &.{ store, output.name }))).kind;
+            if (kind != .file and kind != .directory) return error.NonRegularFile;
         }
         try log.print("cache hit {s}: {s}\n", .{ task.name, store });
         stats.hits += 1;
@@ -366,9 +446,15 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try cwd.deleteTree(io, snapshots);
     try cwd.createDirPath(io, snapshots);
     defer cwd.deleteTree(io, snapshots) catch {};
-    for (action.inputs, contents, 0..) |input, bytes, i| {
+    for (action.inputs, trees, contents, 0..) |input, tree, blobs, i| {
         const source = try std.fmt.allocPrint(allocator, "{s}/{d}", .{ snapshots, i });
-        try cwd.writeFile(io, .{ .sub_path = source, .data = bytes });
+        if (tree.directory) try cwd.createDirPath(io, source);
+        for (tree.files, blobs) |file, bytes| {
+            const snapshot = try tree.join(allocator, source, file);
+            if (std.fs.path.dirname(snapshot)) |parent| try cwd.createDirPath(io, parent);
+            const permissions: std.Io.File.Permissions = if (file.executable) .executable_file else .default_file;
+            try cwd.writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
+        }
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
         try command.appendSlice(allocator, &.{ "--ro-bind", if (windows) source else try std.fs.path.join(allocator, &.{ root, source }), destination });
     }
