@@ -5,7 +5,7 @@ const engine = @import("engine.zig");
 const Str = []const u8;
 const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
-const cwd = std.Io.Dir.cwd();
+const windows = @import("builtin").os.tag == .windows;
 const native = std.meta.stringToEnum(engine.Platform, engine.native).?;
 const bootstrap_lock = switch (native) {
     .@"linux-x86_64" => "bootstrap.lock",
@@ -58,6 +58,7 @@ const Download = struct {
     }
 
     fn verify(self: Download, io: std.Io, path: Str) !void {
+        const cwd = std.Io.Dir.cwd();
         try engine.requireRegular(io, path);
         const a = std.heap.page_allocator;
         const bytes = try cwd.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
@@ -68,6 +69,7 @@ const Download = struct {
     }
 
     fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool, registry: bool) !void {
+        const cwd = std.Io.Dir.cwd();
         try engine.checkPath(self.path);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
         if (self.sha256.len != 64) return error.InvalidChecksum;
@@ -91,7 +93,7 @@ const Download = struct {
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
         var child = try std.process.spawn(io, .{
-            .argv = &.{ "curl", "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", if (registry) "0" else "50", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
+            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", if (registry) "0" else "50", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
             .stdin = .ignore,
         });
         const term = try child.wait(io);
@@ -143,6 +145,7 @@ const Release = struct {
 };
 
 fn readJson(comptime T: type, io: std.Io, a: Allocator, log: *std.Io.Writer, path: Str) !T {
+    const cwd = std.Io.Dir.cwd();
     errdefer log.print("while reading {s}\n", .{path}) catch {};
     try engine.requireRegular(io, path);
     const bytes = try cwd.readFileAlloc(io, path, a, .limited(1024 * 1024));
@@ -189,12 +192,12 @@ const Package = struct {
             if (std.mem.startsWith(u8, source, "deps/") or std.mem.eql(u8, source, "deps")) return error.ReservedInputPath;
             const path = for (self.manifest.downloads) |download| {
                 if (std.mem.eql(u8, download.path, source)) break try download.cachePath(a);
-            } else if (self.remote) return error.UnpinnedRegistrySource else try std.fs.path.join(a, &.{ self.dir, source });
+            } else if (self.remote) return error.UnpinnedRegistrySource else try std.fmt.allocPrint(a, "{s}/{s}", .{ self.dir, source });
             inputs[i] = .{ .path = source, .source = path };
         }
         for (deps, inputs[recipe.sources.len..]) |id, *input| {
             const name = id[0..std.mem.indexOfScalar(u8, id, '@').?];
-            input.* = .{ .path = try std.fs.path.join(a, &.{ "deps", name }), .producer = id, .output = "result" };
+            input.* = .{ .path = try std.fmt.allocPrint(a, "deps/{s}", .{name}), .producer = id, .output = "result" };
         }
         const argv = try a.dupe(Str, recipe.argv);
         var output = native;
@@ -399,6 +402,7 @@ fn jsonBytes(a: Allocator, value: anytype) !Str {
 }
 
 fn create(io: std.Io, path: Str, bytes: Str) !void {
+    const cwd = std.Io.Dir.cwd();
     const file = try cwd.createFile(io, path, .{ .exclusive = true });
     defer file.close(io);
     errdefer cwd.deleteFile(io, path) catch {};
@@ -406,13 +410,14 @@ fn create(io: std.Io, path: Str, bytes: Str) !void {
 }
 
 pub fn init(io: std.Io, a: Allocator, name: Str) !void {
+    const cwd = std.Io.Dir.cwd();
     try checkName(name);
     const bootstrap = @embedFile(bootstrap_lock);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bootstrap, &digest, .{});
     const key = std.fmt.bytesToHex(digest, .lower);
     const tools = try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "toolchains", &key });
-    try cwd.access(io, try std.fs.path.join(a, &.{ tools, ".complete" }), .{});
+    if (!windows) try cwd.access(io, try std.fs.path.join(a, &.{ tools, ".complete" }), .{});
     const req = Requirement{ .name = name, .version = "0.1.0" };
     const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ name, req.version });
     const manifest = Manifest{ .name = name, .version = req.version, .build = .{
@@ -434,15 +439,17 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     errdefer cwd.deleteFile(io, "six.lock") catch {};
     try cwd.createDir(io, ".out", .default_dir);
     errdefer cwd.deleteDir(io, ".out") catch {};
+    try create(io, "six.json", try jsonBytes(a, Workspace{ .root = req, .members = &.{"app"} }));
+    errdefer cwd.deleteFile(io, "six.json") catch {};
+    if (windows) return;
     try cwd.createDir(io, ".out/toolchains", .default_dir);
     errdefer cwd.deleteDir(io, ".out/toolchains") catch {};
     const link = try std.fs.path.join(a, &.{ ".out/toolchains", &key });
     try cwd.symLink(io, tools, link, .{ .is_directory = true });
-    errdefer cwd.deleteFile(io, link) catch {};
-    try create(io, "six.json", try jsonBytes(a, Workspace{ .root = req, .members = &.{"app"} }));
 }
 
 pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform) !void {
+    const cwd = std.Io.Dir.cwd();
     const workspace = try readJson(Workspace, io, a, log, "six.json");
     const offline = mode == .frozen;
     const pins = if (mode == .locked or offline or mode == .fetch) try readJson(Lock, io, a, log, "six.lock") else null;
@@ -501,7 +508,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         if (try resolver.pins.fetchPut(a, entry.id, entry) != null) return error.StaleLock;
     };
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
-    if (target != native) {
+    if (target != native and (!discovery_only or target != engine.default_target)) {
         for (root.manifest.build.argv) |arg| {
             if (std.mem.eql(u8, arg, "{target}")) break;
         } else return error.RootRecipeMissingTarget;

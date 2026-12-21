@@ -5,6 +5,7 @@
 // executor for that build. Either way, only an executor holding
 // `.out/executor.lock` writes the action store.
 const std = @import("std");
+const windows = @import("builtin").os.tag == .windows;
 const linux = std.os.linux;
 const engine = @import("engine.zig");
 const packages = @import("packages.zig");
@@ -312,7 +313,7 @@ fn replace(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state
 }
 
 fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, group: []const u8, log: *std.Io.Writer) !void {
-    const pid = linux.getpid();
+    const pid = if (windows) 0 else linux.getpid();
     switch (kind) {
         .status => return log.print("executor pid {d}: generation {d}, {d} tasks, {d} requests, {d} rejected plans, {d} failed builds, {d} cache hits, {d} actions run, job limit {d}\n", .{
             pid,               state.generation,    if (state.plan) |plan| plan.tasks.len else 0,
@@ -321,7 +322,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build => {
-            if (comptime !std.mem.eql(u8, engine.native, "linux-x86_64")) return error.UnsupportedRocHost;
+            if (windows or comptime !std.mem.eql(u8, engine.native, "linux-x86_64")) return error.UnsupportedRocHost;
             try replace(io, gpa, scratch, state, log);
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
@@ -336,7 +337,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
     if (kind == .build) return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group);
     const target = switch (kind) {
         .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch => std.meta.stringToEnum(engine.Platform, group) orelse return error.UnsupportedTarget,
-        else => comptime std.meta.stringToEnum(engine.Platform, engine.native).?,
+        else => engine.default_target,
     };
     return packages.run(io, scratch, log, &stats, state.jobs, switch (kind) {
         .package, .cross => .build,
@@ -395,8 +396,19 @@ fn handle(io: std.Io, gpa: std.mem.Allocator, state: *State, stream: std.Io.net.
     return kind == .stop;
 }
 
+extern "kernel32" fn CreateFileW(path: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, creation: u32, flags: u32, template: ?*anyopaque) callconv(.winapi) *anyopaque;
+
 fn lockStore(io: std.Io) !?std.Io.File {
     try std.Io.Dir.cwd().createDirPath(io, ".out");
+    if (windows) {
+        // OPEN_ALWAYS with no sharing: closing the handle releases the lock.
+        const lock_handle = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral(lock_path), 0x40000000, 0, null, 4, 0, null);
+        if (lock_handle == std.os.windows.INVALID_HANDLE_VALUE) {
+            if (std.os.windows.GetLastError() == .SHARING_VIOLATION) return null;
+            return error.StoreLockFailed;
+        }
+        return .{ .handle = lock_handle, .flags = .{ .nonblocking = false } };
+    }
     const file = try std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false });
     errdefer file.close(io);
     if (try file.tryLock(io, .exclusive)) return file;
@@ -441,7 +453,11 @@ fn serve(io: std.Io, gpa: std.mem.Allocator, jobs: usize) !void {
 }
 
 fn jobLimit(env: std.process.Environ) !usize {
-    const value = env.getPosix("SIX_JOBS") orelse return @min(8, std.Thread.getCpuCount() catch 1);
+    const value = env.getAlloc(std.heap.page_allocator, "SIX_JOBS") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return @min(8, std.Thread.getCpuCount() catch 1),
+        else => return err,
+    };
+    defer std.heap.page_allocator.free(value);
     const jobs = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidJobLimit;
     if (jobs == 0 or jobs > 256) return error.InvalidJobLimit;
     return jobs;
@@ -454,6 +470,8 @@ fn exists(io: std.Io, path: []const u8) !bool {
     };
     return true;
 }
+
+extern "kernel32" fn SetCurrentDirectoryW(path: [*:0]const u16) callconv(.winapi) i32;
 
 // Resolve once before connecting or taking the store lock, while single-threaded.
 // A member's six.json describes a package, not an independent workspace.
@@ -476,7 +494,11 @@ fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
         }
         if (try exists(io, ".git") or std.mem.eql(u8, std.fs.path.basename(path), ".out")) break;
         path = std.fs.path.dirname(path) orelse break;
-        try std.process.setCurrentPath(io, "..");
+        if (windows) {
+            const parent = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, path);
+            defer gpa.free(parent);
+            if (SetCurrentDirectoryW(parent) == 0) return error.BadPathName;
+        } else try std.process.setCurrentPath(io, "..");
     }
     return error.WorkspaceNotFound;
 }
@@ -491,6 +513,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         return 0;
     }
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
+        if (windows) return error.ServerUnavailableOnWindows;
         try enterWorkspace(io, gpa, false);
         try serve(io, gpa, try jobLimit(env));
         return 0;
@@ -529,6 +552,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         std.debug.print("usage: six init NAME | add NAME@VERSION | build [GROUP] | package [--locked|--frozen] [--target PLATFORM] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
         return 2;
     };
+    if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
     const group = target orelse flag orelse if (kind == .build) "runtime" else "";
     var buffer: [4096]u8 = undefined;
@@ -537,7 +561,9 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     // it until shutdown. Retry both paths instead of blocking on the lock.
     var waiting = false;
     const lock = while (true) {
-        if (try request(io, kind, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
+        if (!windows) {
+            if (try request(io, kind, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
+        }
         if (kind == .status or kind == .stop) {
             std.debug.print("six: no executor serving {s}\n", .{socket_path});
             return 1;

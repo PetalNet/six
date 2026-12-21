@@ -2,6 +2,12 @@
 # Assemble each toolchain once, with its lock digest as the directory name.
 set -euo pipefail
 cd "$(dirname "$0")"
+locks=$PWD
+if [[ ${1:-} == --wsl ]]; then
+  shift
+  mkdir -p "$HOME/.cache/six"
+  cd "$HOME/.cache/six"
+fi
 mkdir -p .out/toolchains
 exec 9>.out/provision.lock
 flock 9
@@ -9,7 +15,7 @@ flock 9
 assemble() (
   staging=$(mktemp -d .out/toolchains/.stage.XXXXXX)
   trap 'rm -rf "$staging"' EXIT
-  cp "$1" "$staging/lock"
+  cp "$locks/$1" "$staging/lock"
   base=".out/toolchains/$(sha256sum "$staging/lock" | cut -d ' ' -f 1)"
   [[ ! -f "$base/.complete" ]] || exit 0
   root=$(realpath "$staging/root")
@@ -36,7 +42,7 @@ assemble() (
     esac
     rm "$archive"
   done < "$staging/lock"
-  cmp "$1" "$staging/lock"
+  cmp "$locks/$1" "$staging/lock"
   touch "$staging/.complete"
   mv -T "$staging" "$base"
 )

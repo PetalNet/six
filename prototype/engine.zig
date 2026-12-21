@@ -2,7 +2,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const windows = builtin.os.tag == .windows;
+// Windows orchestrates Linux actions through WSL2, targeting Windows by default.
 pub const native = "linux-" ++ @tagName(builtin.cpu.arch);
+pub const default_target = std.meta.stringToEnum(Platform, @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.cpu.arch)).?;
 pub const Platform = enum {
     @"linux-x86_64",
     @"linux-aarch64",
@@ -147,6 +150,7 @@ fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
 }
 
 pub fn checkPath(path: []const u8) !void {
+    if (windows and std.mem.findAny(u8, path, "\\:") != null) return error.InvalidPath;
     if (std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
@@ -157,13 +161,14 @@ pub fn checkPath(path: []const u8) !void {
 pub fn requireRegular(io: std.Io, path: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     for (path, 0..) |byte, i| {
-        if (byte == '/' and (try cwd.statFile(io, path[0..i], .{ .follow_symlinks = false })).kind != .directory)
+        if (std.fs.path.isSep(byte) and (try cwd.statFile(io, path[0..i], .{ .follow_symlinks = false })).kind != .directory)
             return error.NonRegularFile;
     }
     if ((try cwd.statFile(io, path, .{ .follow_symlinks = false })).kind != .file) return error.NonRegularFile;
 }
 
 fn syncDir(io: std.Io, path: []const u8) !void {
+    if (windows) return;
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     if (std.os.linux.errno(std.os.linux.fsync(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
@@ -186,7 +191,7 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []
         try requireRegular(io, built);
         const staged = try std.fs.path.join(allocator, &.{ pending, output.name });
         try cwd.copyFile(built, cwd, staged, io, .{ .make_path = true });
-        const file = try cwd.openFile(io, staged, .{});
+        const file = try cwd.openFile(io, staged, .{ .mode = if (windows) .read_write else .read_only });
         defer file.close(io);
         try file.sync(io);
         var parent = std.fs.path.dirname(staged).?;
@@ -208,8 +213,19 @@ fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     hash.update(bytes);
 }
 
+extern "kernel32" fn GetSystemDirectoryW(path: [*]u16, size: u32) callconv(.winapi) u32;
+
+// Do not search an untrusted workspace for executables on Windows.
+pub fn systemTool(allocator: std.mem.Allocator, comptime name: []const u8) ![]const u8 {
+    if (!windows) return name;
+    var buffer: [32768]u16 = undefined;
+    const n = GetSystemDirectoryW(&buffer, buffer.len);
+    if (n == 0 or n >= buffer.len) return error.SystemDirectoryUnavailable;
+    return std.fs.path.join(allocator, &.{ try std.unicode.wtf16LeToWtf8Alloc(allocator, buffer[0..n]), name ++ ".exe" });
+}
+
 fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
-    if (builtin.os.tag != .linux or !std.mem.eql(u8, task.build, native) or
+    if (!std.mem.eql(u8, task.build, native) or
         !std.mem.eql(u8, task.host, native) or std.meta.stringToEnum(Platform, task.target) == null)
         return error.UnsupportedPlatform;
 
@@ -220,7 +236,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     std.crypto.hash.sha2.Sha256.hash(toolchain, &toolchain_digest, .{});
     const base = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}", .{std.fmt.bytesToHex(toolchain_digest, .lower)});
     const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
-    try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
+    if (!windows) try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashBytes(&hash, "six-action-v3"); // inputs are read-only snapshots with normalized modes
     hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, task, .{}));
@@ -279,15 +295,27 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try std.Io.Dir.cwd().deleteTree(io, work);
     try std.Io.Dir.cwd().createDirPath(io, work);
     const root = try std.process.currentPathAlloc(io, allocator);
-    const output_dir = try std.fs.path.join(allocator, &.{ root, work });
-    const toolchain_root = try std.fs.path.join(allocator, &.{ root, rootfs });
+    const output_dir = if (windows) work else try std.fs.path.join(allocator, &.{ root, work });
+    const toolchain_root = if (windows) rootfs else try std.fs.path.join(allocator, &.{ root, rootfs });
     var command: std.ArrayList([]const u8) = .empty;
+    if (windows) {
+        // Keep recipe arguments out of shell code. Only the digest-derived
+        // toolchain path is relative to the WSL user's cache.
+        try command.appendSlice(allocator, &.{
+            try systemTool(allocator, "wsl"), "--cd",         root, "--exec", "/bin/sh", "-c",
+            \\root="$HOME/.cache/six/$1"; shift
+            \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain: run bash provision.sh --wsl in WSL2' >&2; exit 1; }
+            \\exec /usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / "$@"
+            ,
+            "six",                            toolchain_root,
+        });
+    } else {
+        try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", toolchain_root, "/" });
+    }
     try command.appendSlice(allocator, &.{
-        "bwrap",     "--die-with-parent", "--unshare-all",
-        "--ro-bind", toolchain_root,      "/",
-        "--proc",    "/proc",             "--dev",
-        "/dev",      "--tmpfs",           "/tmp",
-        "--dir",     "/tmp/work",
+        "--proc", "/proc",     "--dev",
+        "/dev",   "--tmpfs",   "/tmp",
+        "--dir",  "/tmp/work",
     });
     // Never reopen an editor's live path after hashing it.
     const snapshots = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});
@@ -295,10 +323,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try cwd.createDirPath(io, snapshots);
     defer cwd.deleteTree(io, snapshots) catch {};
     for (action.inputs, contents, 0..) |input, bytes, i| {
-        const source = try std.fmt.allocPrint(allocator, "{s}/{s}/{d}", .{ root, snapshots, i });
+        const source = try std.fmt.allocPrint(allocator, "{s}/{d}", .{ snapshots, i });
         try cwd.writeFile(io, .{ .sub_path = source, .data = bytes });
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
-        try command.appendSlice(allocator, &.{ "--ro-bind", source, destination });
+        try command.appendSlice(allocator, &.{ "--ro-bind", if (windows) source else try std.fs.path.join(allocator, &.{ root, source }), destination });
     }
     try command.appendSlice(allocator, &.{
         "--bind", output_dir, "/tmp/out", "--chdir", "/tmp/work", "--clearenv",
@@ -315,12 +343,15 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const term = blk: {
         const log_file = try std.Io.Dir.cwd().createFile(io, log_path, .{});
         defer log_file.close(io);
-        var child = try std.process.spawn(io, .{
+        var child = std.process.spawn(io, .{
             .argv = command.items,
             .stdin = .ignore,
             .stdout = .{ .file = log_file },
             .stderr = .{ .file = log_file },
-        });
+        }) catch |err| {
+            if (windows and err == error.FileNotFound) return error.WslUnavailable;
+            return err;
+        };
         break :blk try child.wait(io);
     };
     if (std.Io.Dir.cwd().readFileAlloc(io, log_path, allocator, .limited(1024 * 1024))) |bytes| {

@@ -1,4 +1,4 @@
-# Six: a Linux build executor and package manager
+# Six: a build executor and package manager
 
 Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
 It also builds [local packages](six.json) that discover dependencies at build time.
@@ -66,6 +66,39 @@ manifest and refreshing the entire lockfile. `six update` refreshes the same
 graph without editing the manifest, just like `six lock`. Neither command
 changes the registry digest.
 
+## Run the package CLI on Windows with WSL2
+
+`six.exe` manages the workspace, lockfile and cache on Windows. It uses
+Windows system curl for downloads. On a cache miss it runs the scanner or
+compiler inside bubblewrap in the default WSL2 distribution. There is no
+unsandboxed fallback. The default target is Windows, so the root recipe
+needs a `{target}` argument. Roc plans and the server require Linux.
+
+Use a local drive accessible to WSL2. In the default distribution, install
+the Linux prerequisites above and enable unprivileged user namespaces for
+`/usr/bin/bwrap`. From `prototype/` on that drive, run:
+
+```sh
+bash provision.sh --wsl
+tools="$HOME/.cache/six/.out/toolchains/$(sha256sum bootstrap.lock | cut -d ' ' -f 1)/root"
+mkdir -p .out
+"$tools/zig" build-exe executor.zig -target x86_64-windows-gnu -O ReleaseSafe -fstrip -femit-bin=.out/six.exe
+```
+
+For ARM64 Windows with ARM64 WSL2, use `bootstrap-aarch64.lock` and
+`aarch64-windows-gnu`. From PowerShell in `prototype/`, run:
+
+```powershell
+.\check-windows.cmd
+.\.out\six.exe package --locked
+.\.out\six.exe package --frozen
+```
+
+The check creates a temporary workspace, builds from its member directory,
+checks the cache hit and runs the executable. The package commands build
+the dynamic example. Keep the WSL toolchains in place and use one host
+per workspace: the Windows and Linux store locks are independent.
+
 ## Cross-compile packages for Windows and Linux
 
 From the repository root, `bash prototype/run.sh package --locked` installs
@@ -84,8 +117,7 @@ From `prototype/`, select a target for the package graph:
 ```
 
 The Windows targets use Zig's bundled MinGW toolchain. Copy `result.exe`
-from the printed store directory to a matching Windows machine. Six itself
-requires a Linux host for bubblewrap, including when it builds Windows programs.
+from the printed store directory to a matching Windows machine.
 
 Use a separate `"{target}"` argument in a build recipe, as in
 [welcome](packages/welcome/six.json). Six substitutes the Zig target triple,
