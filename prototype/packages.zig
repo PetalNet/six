@@ -7,7 +7,32 @@ const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
 const cwd = std.Io.Dir.cwd();
 
-const Workspace = struct { root: Requirement, members: []const Str };
+const Workspace = struct {
+    root: Requirement,
+    members: []const Str = &.{},
+    registry: ?Registry = null,
+};
+
+const Registry = struct {
+    url: Str,
+    sha256: Str,
+
+    fn load(self: Registry, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool) ![]const Manifest {
+        if (!std.mem.startsWith(u8, self.url, "https://")) return error.InvalidSourceUrl;
+        const uri = std.Uri.parse(self.url) catch return error.InvalidSourceUrl;
+        if (uri.host == null or uri.user != null or uri.password != null) return error.InvalidSourceUrl;
+        const index = Download{ .path = "index.json", .url = self.url, .sha256 = self.sha256 };
+        try index.fetch(io, a, log, offline, true);
+        return readJson([]const Manifest, io, a, log, try index.cachePath(a));
+    }
+
+    fn checkSource(self: Registry, url: Str) !void {
+        const authority = self.url["https://".len..];
+        const end = std.mem.findAny(u8, authority, "/?#") orelse authority.len;
+        const origin = self.url[0 .. "https://".len + end];
+        if (url.len <= origin.len or !std.mem.startsWith(u8, url, origin) or url[origin.len] != '/') return error.ForeignRegistrySource;
+    }
+};
 const Manifest = struct {
     name: Str,
     version: Str,
@@ -35,7 +60,7 @@ const Download = struct {
         if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), self.sha256)) return error.SourceChecksumMismatch;
     }
 
-    fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
+    fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool, registry: bool) !void {
         try engine.checkPath(self.path);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
         if (self.sha256.len != 64) return error.InvalidChecksum;
@@ -45,8 +70,12 @@ const Download = struct {
             return log.print("source hit {s}: {s}\n", .{ self.path, dest });
         } else |err| switch (err) {
             error.FileNotFound => {},
-            error.SourceChecksumMismatch, error.StreamTooLong => try cwd.deleteFile(io, dest),
+            error.SourceChecksumMismatch, error.StreamTooLong => if (offline) return err else try cwd.deleteFile(io, dest),
             else => return err,
+        }
+        if (offline) {
+            try log.print("missing cached source {s}: {s}\n", .{ self.path, dest });
+            return error.OfflineCacheMiss;
         }
         try cwd.createDirPath(io, ".out/sources");
         const tmp = ".out/sources/.partial";
@@ -55,7 +84,7 @@ const Download = struct {
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
         var child = try std.process.spawn(io, .{
-            .argv = &.{ "curl", "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
+            .argv = &.{ "curl", "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", if (registry) "0" else "50", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
             .stdin = .ignore,
         });
         const term = try child.wait(io);
@@ -110,6 +139,7 @@ fn readJson(comptime T: type, io: std.Io, a: Allocator, log: *std.Io.Writer, pat
 
 const Package = struct {
     dir: Str,
+    remote: bool,
     manifest: Manifest,
     id: Str,
     version: Version,
@@ -118,13 +148,21 @@ const Package = struct {
     requests: ?[]Requirement = null,
 
     fn task(self: Package, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str) !engine.Task {
+        if (recipe.argv.len == 0 or recipe.argv[0].len == 0) return error.InvalidAction;
+        for (recipe.argv) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidAction;
+        for (recipe.env) |entry| {
+            if (entry.name.len == 0 or std.mem.findAny(u8, entry.name, "=\x00") != null or
+                std.mem.indexOfScalar(u8, entry.value, 0) != null) return error.InvalidAction;
+        }
+        if (self.remote and !std.mem.eql(u8, recipe.toolchain, "bootstrap.lock") and
+            !std.mem.eql(u8, recipe.toolchain, "toolchain.lock")) return error.UnknownRegistryToolchain;
         const inputs = try a.alloc(engine.Input, recipe.sources.len + deps.len);
         for (recipe.sources, 0..) |source, i| {
             try engine.checkPath(source);
             if (std.mem.startsWith(u8, source, "deps/") or std.mem.eql(u8, source, "deps")) return error.ReservedInputPath;
             const path = for (self.manifest.downloads) |download| {
                 if (std.mem.eql(u8, download.path, source)) break try download.cachePath(a);
-            } else try std.fs.path.join(a, &.{ self.dir, source });
+            } else if (self.remote) return error.UnpinnedRegistrySource else try std.fs.path.join(a, &.{ self.dir, source });
             inputs[i] = .{ .path = source, .source = path };
         }
         for (deps, inputs[recipe.sources.len..]) |id, *input| {
@@ -152,6 +190,7 @@ const Package = struct {
 
 const Lock = struct {
     format: u32,
+    registry: ?Registry = null,
     root: Str,
     packages: []const Entry,
 
@@ -181,6 +220,8 @@ const Resolver = struct {
     log: *std.Io.Writer,
     stats: *engine.Stats,
     members: []Package,
+    registry: ?Registry,
+    offline: bool,
     pins: ?Lock,
     results: []?Str,
     tasks: std.ArrayList(engine.Task) = .empty,
@@ -202,7 +243,8 @@ const Resolver = struct {
         return if (pin != null) error.StaleLock else error.UnresolvedPackage;
     }
 
-    fn resolve(self: *Resolver, requests: []Requirement, pin: ?Lock.Entry, depth: usize) anyerror!?[]const Str {
+    fn resolve(self: *Resolver, pkg: *Package, pin: ?Lock.Entry, depth: usize) anyerror!?[]const Str {
+        const requests = pkg.requests.?;
         // Scanner iteration order must not affect lock bytes or action keys.
         std.mem.sort(Requirement, requests, {}, Requirement.lessThan);
         const deps = try self.a.alloc(Str, requests.len);
@@ -210,6 +252,7 @@ const Resolver = struct {
         for (requests, 0..) |req, i| {
             if (i != 0 and std.mem.eql(u8, requests[i - 1].name, req.name)) return error.DuplicateDependency;
             const child = try self.select(req, if (pin) |p| try p.dependency(req.name) else null);
+            if (pkg.remote and !child.remote) return error.RegistryRequiresLocalPackage;
             try self.visit(child, depth + 1);
             if (child.state != .ready) ready = false;
             deps[i] = child.id;
@@ -257,12 +300,13 @@ const Resolver = struct {
         if (pkg.requests == null) {
             for (downloads, 0..) |d, i| {
                 for (downloads[0..i]) |other| if (std.mem.eql(u8, other.path, d.path)) return error.DuplicateInputPath;
-                try d.fetch(self.io, self.a, self.log);
+                if (pkg.remote) try self.registry.?.checkSource(d.url);
+                try d.fetch(self.io, self.a, self.log, self.offline, pkg.remote);
             }
             pkg.requests = try self.a.dupe(Requirement, pkg.manifest.dependencies);
         }
 
-        const deps = try self.resolve(pkg.requests.?, pin, depth) orelse {
+        const deps = try self.resolve(pkg, pin, depth) orelse {
             pkg.state = .waiting;
             return;
         };
@@ -279,36 +323,50 @@ const Resolver = struct {
     }
 };
 
-pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, mode: enum { build, lock, locked }) !void {
+pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, mode: enum { build, lock, locked, frozen, fetch }) !void {
     const workspace = try readJson(Workspace, io, a, log, "six.json");
-    const members = try a.alloc(Package, workspace.members.len);
-    for (workspace.members, 0..) |dir, i| {
-        try engine.checkPath(dir);
-        const path = try std.fs.path.join(a, &.{ dir, "six.json" });
-        const manifest = try readJson(Manifest, io, a, log, path);
+    const offline = mode == .frozen;
+    const pins = if (mode == .locked or offline or mode == .fetch) try readJson(Lock, io, a, log, "six.lock") else null;
+    if (pins) |lock| {
+        if (lock.format != 1) return error.UnknownLockFormat;
+        if (lock.registry) |old| {
+            const current = workspace.registry orelse return error.StaleLock;
+            if (!std.mem.eql(u8, old.url, current.url) or !std.mem.eql(u8, old.sha256, current.sha256)) return error.StaleLock;
+        } else if (workspace.registry != null) return error.StaleLock;
+    }
+    const releases = if (workspace.registry) |registry| try registry.load(io, a, log, offline) else &.{};
+    const members = try a.alloc(Package, workspace.members.len + releases.len);
+    for (members, 0..) |*member, i| {
+        const remote = i >= workspace.members.len;
+        const dir = if (remote) workspace.registry.?.url else workspace.members[i];
+        const manifest = if (remote) releases[i - workspace.members.len] else blk: {
+            try engine.checkPath(dir);
+            const path = try std.fs.path.join(a, &.{ dir, "six.json" });
+            break :blk try readJson(Manifest, io, a, log, path);
+        };
         try checkName(manifest.name);
         const id = try std.fmt.allocPrint(a, "{s}@{s}", .{ manifest.name, manifest.version });
         for (members[0..i]) |other| {
+            if (remote != other.remote and std.mem.eql(u8, manifest.name, other.manifest.name)) return error.PackageSourceConflict;
             if (std.mem.eql(u8, id, other.id)) {
                 try log.print("{s} in both {s} and {s}\n", .{ id, dir, other.dir });
                 return error.DuplicatePackage;
             }
         }
-        members[i] = .{ .dir = dir, .manifest = manifest, .id = id, .version = try parseVersion(manifest.version) };
+        member.* = .{ .dir = dir, .remote = remote, .manifest = manifest, .id = id, .version = try parseVersion(manifest.version) };
     }
-    const pins = if (mode == .locked) try readJson(Lock, io, a, log, "six.lock") else null;
-    if (pins) |lock| if (lock.format != 1) return error.UnknownLockFormat;
     const results = try a.alloc(?Str, members.len * 2);
     @memset(results, null);
-    var resolver = Resolver{ .io = io, .a = a, .log = log, .stats = stats, .members = members, .pins = pins, .results = results };
+    var resolver = Resolver{ .io = io, .a = a, .log = log, .stats = stats, .members = members, .pins = pins, .results = results, .registry = workspace.registry, .offline = offline };
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
     while (root.state != .ready) {
         const first = resolver.tasks.items.len;
         try resolver.visit(root, 0);
         if (root.state == .waiting) try resolver.discover(first);
     }
-    const closure = Lock{ .format = 1, .root = root.id, .packages = resolver.entries.items };
+    const closure = Lock{ .format = 1, .root = root.id, .packages = resolver.entries.items, .registry = workspace.registry };
     if (pins) |lock| if (lock.packages.len != closure.packages.len) return error.StaleLock;
+    if (mode == .fetch) return log.print("verified sources for {d} packages\n", .{closure.packages.len});
     const plan = try engine.analyze(io, a, log, resolver.tasks.items);
     if (mode == .lock) {
         const data = try std.json.Stringify.valueAlloc(a, closure, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });

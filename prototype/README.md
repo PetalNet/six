@@ -66,8 +66,12 @@ Restore `ARRIVING` to `1` to reuse the original graph.
   release cannot displace a pin. A missing member, moved package or changed edge
   fails the build. Local source edits remain possible: the lock pins resolution,
   while action keys track file contents.
+- `six fetch` fills the source cache from the locked graph, running discovery
+  and its prerequisites to check the pins. It skips the final package build.
+- `six package --frozen` enforces the same pins without network access. It
+  fails on missing or corrupt sources, even if the built result is cached.
 
-All three commands work with `six serve` and share the action store and counters.
+These commands work with `six serve` and share the action store and counters.
 Package requests read manifests directly and leave the server's Roc generation alone.
 
 ### Workspace and package contracts
@@ -76,7 +80,7 @@ The workspace [six.json](six.json) lists member directories and a root requireme
 Each member has a [six.json](packages/welcome/six.json) with a unique `name@version`,
 a `build` recipe and optional `dependencies`, `discover` and `downloads`. Names match
 `[a-z][a-z0-9_-]{0,127}`. Versions are numeric `major.minor.patch` releases.
-Each edge selects the highest local match independently. An exact version pins
+Each edge selects the highest matching release independently. An exact version pins
 all three numbers. A caret allows compatible upgrades: `^1.2.3` stops before
 `2.0.0`, `^0.2.3` before `0.3.0`, and `^0.0.3` matches only `0.0.3`.
 Two consumers may use different releases. Direct dependencies need distinct names.
@@ -118,8 +122,36 @@ and verifies their SHA-256 before publishing to `.out/sources/<sha256>`.
 Six checks cached bytes on reuse and can build offline with a warm source
 cache. `six lock` records the paths, URLs and hashes; `--locked` rejects
 changes to those declarations before fetching them. Keep secrets out of URLs.
-Manifests and recipes stay local. Six treats downloads as files and does not
+Six treats downloads as files and does not
 extract archives or execute downloaded installers on the host.
+
+### Resolve packages from a pinned registry
+
+The workspace can point to one HTTPS index containing a JSON array of package
+manifests. Set `registry.url` and `registry.sha256` in `six.json` alongside
+`root` and the optional `members`. The hash covers the exact index bytes,
+including recipes. A workspace can use a registry package as its root:
+
+```json
+{
+  "root": {"name": "hello", "version": "^1.0.0"},
+  "registry": {
+    "url": "https://packages.example.org/index.json",
+    "sha256": "<64 lowercase hex digits from a trusted copy of the index>"
+  }
+}
+```
+
+Run `six lock` to record the index and selected releases. On another machine
+with the pinned toolchains installed, run `six fetch` before going offline,
+then `six package --frozen`. Only reachable releases need source downloads.
+To update the registry, review the index, update its hash and run `six lock`.
+
+Registry packages must use `bootstrap.lock` or `toolchain.lock` and provide a
+pinned download for every recipe source. Their downloads must use the index's
+HTTPS origin. Six disallows redirects for the index and those files. Local
+packages can depend on registry packages, but registry packages cannot request
+local packages. A name shared by both sources is an error, even across versions.
 
 ## The seed builds a sandboxed copy of six
 
@@ -266,7 +298,7 @@ non-deterministic tools still matter. Six trusts the checkout, local action stor
 and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
 on every run. Host tools run the trusted installer scripts during provisioning;
 build and discovery actions are filesystem- and network-isolated. There is no
-registry, scoped lockfile, cross-compilation, real docs/test execution,
+registry publishing, scoped lockfile, cross-compilation, real docs/test execution,
 remote execution, OS activation, or CI emitter. Everything is Linux x86-64 only.
 
 Keep `.out` private. The advisory lock covers cooperating executors in one

@@ -61,17 +61,20 @@ class Six(unittest.TestCase):
             time.sleep(0.01)
         self.fail('server did not start with owner-only permissions')
 
-    def test_https_sources(self):
+    def https(self, files):
         cert, key = self.out / 'cert.pem', self.out / 'key.pem'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
                         '-keyout', key, '-out', cert], stderr=subprocess.PIPE, check=True)
-        payload = b'"from HTTPS"\n'
         requests = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
+                if self.path not in files:
+                    self.send_error(404)
+                    return
+                payload = files[self.path]
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(payload)))
                 self.end_headers()
@@ -86,7 +89,72 @@ class Six(unittest.TestCase):
         thread.start()
         self.addCleanup(server.shutdown)
         env = dict(os.environ, CURL_CA_BUNDLE=str(cert), NO_PROXY='127.0.0.1')
-        url = f'https://127.0.0.1:{server.server_port}/message.c'
+        return server, env, f'https://127.0.0.1:{server.server_port}', requests
+
+    def test_registry(self):
+        files = {}
+        server, env, base, requests = self.https(files)
+        releases = []
+        for name in ('hello', 'world'):
+            directory = self.work / 'packages' / name
+            manifest = json.loads((directory / 'six.json').read_text())
+            data = (directory / 'message.c').read_bytes()
+            files[f'/{name}.c'] = data
+            manifest['downloads'] = [{'path': 'message.c', 'url': f'{base}/{name}.c',
+                                      'sha256': hashlib.sha256(data).hexdigest()}]
+            releases.append(manifest)
+            shutil.rmtree(directory)
+        releases.append(dict(releases[1], version='0.3.0', downloads=[{
+            'path': 'message.c', 'url': base + '/unused.c', 'sha256': '1' * 64}]))
+        files['/index.json'] = json.dumps(releases).encode()
+        registry = {'url': base + '/index.json', 'sha256': hashlib.sha256(files['/index.json']).hexdigest()}
+        workspace = self.work / 'six.json'
+        spec = {'root': {'name': 'hello', 'version': '^1.0.0'}, 'registry': registry}
+        workspace.write_text(json.dumps(spec))
+        self.cli('lock', env=env)
+        lock = json.loads((self.work / 'six.lock').read_text())
+        self.assertEqual(lock['registry'], registry)
+        self.assertEqual([p['id'] for p in lock['packages']], ['world@0.2.3', 'hello@1.2.0'])
+        self.assertEqual(requests, ['/index.json', '/hello.c', '/world.c'])
+        shutil.rmtree(self.out / 'sources')
+        self.assertIn('OfflineCacheMiss', self.cli('package', '--frozen', env=env, code=1))
+        self.assertEqual(len(requests), 3)
+        self.assertIn('verified sources for 2 packages', self.cli('fetch', env=env))
+        self.assertEqual(requests[3:], requests[:3])
+        server.shutdown()
+        shutil.rmtree(self.out / 'store')
+        self.serve()
+        log = self.cli('package', '--frozen')
+        result = self.work / log.split('artifact hello@1.2.0/result: ')[1].splitlines()[0]
+        self.assertEqual(result.read_text().strip().splitlines(), ['"Hello, "', '"world!"'])
+        self.assertEqual(self.cli('package', '--frozen').count('cache hit '), 3)
+        registry['sha256'] = '0' * 64
+        workspace.write_text(json.dumps(spec))
+        self.assertIn('StaleLock', self.cli('fetch', code=1))
+
+    def test_registry_boundaries(self):
+        files = {}
+        _, env, base, requests = self.https(files)
+        manifest = json.loads((self.work / 'packages/world/six.json').read_text())
+        for fields, reason in [
+                ({}, 'UnpinnedRegistrySource'),
+                ({'name': 'config'}, 'PackageSourceConflict'),
+                ({'dependencies': [{'name': 'config', 'version': '1.0.0'}]}, 'RegistryRequiresLocalPackage'),
+                ({'build': dict(manifest['build'], toolchain='private.txt')}, 'UnknownRegistryToolchain'),
+                ({'downloads': [{'path': 'message.c', 'url': base + '1/data', 'sha256': 'a' * 64}]},
+                 'ForeignRegistrySource')]:
+            files['/index.json'] = json.dumps([dict(manifest, **fields)]).encode()
+            spec = {'members': ['packages/config'], 'root': {'name': 'world', 'version': '0.2.3'},
+                    'registry': {'url': base + '/index.json',
+                                 'sha256': hashlib.sha256(files['/index.json']).hexdigest()}}
+            (self.work / 'six.json').write_text(json.dumps(spec))
+            self.assertIn(reason, self.cli('lock', env=env, code=1))
+        self.assertEqual(requests, ['/index.json'] * 5)
+
+    def test_https_sources(self):
+        payload = b'"from HTTPS"\n'
+        server, env, base, requests = self.https({'/message.c': payload})
+        url = base + '/message.c'
         digest = hashlib.sha256(payload).hexdigest()
         source = {'path': 'message.c', 'url': url, 'sha256': digest}
         manifest = self.work / 'packages/world/six.json'

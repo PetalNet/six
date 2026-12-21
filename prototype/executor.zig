@@ -20,7 +20,7 @@ const max_plan_bytes = 16 * 1024 * 1024;
 
 /// Request: magic, ASCII version, kind, u32 group length, group. Response: frames of tag +
 /// u32 length + bytes: 'L' log text, then one 'E' frame with the i32 status.
-const Kind = enum(u8) { build = 'B', status = 'S', stop = 'Q', package = 'P', lock = 'L', locked = 'K' };
+const Kind = enum(u8) { build = 'B', status = 'S', stop = 'Q', package = 'P', lock = 'L', locked = 'K', frozen = 'F', fetch = 'D' };
 
 /// Sends one request to a server and streams its log to `out`. Returns null
 /// when no server accepts connections (absent or stale socket).
@@ -307,7 +307,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             try replace(io, gpa, scratch, state, log);
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
-        .package, .lock, .locked => {},
+        .package, .lock, .locked, .frozen, .fetch => {},
     }
     var stats: engine.Stats = .{};
     defer {
@@ -320,6 +320,8 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         .package => .build,
         .lock => .lock,
         .locked => .locked,
+        .frozen => .frozen,
+        .fetch => .fetch,
         else => unreachable,
     });
 }
@@ -432,10 +434,14 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8) !u8 {
         .package
     else if (std.mem.eql(u8, name, "lock") and args.len == 2)
         .lock
+    else if (std.mem.eql(u8, name, "fetch") and args.len == 2)
+        .fetch
     else if (std.mem.eql(u8, name, "package") and args.len == 3 and std.mem.eql(u8, args[2], "--locked"))
         .locked
+    else if (std.mem.eql(u8, name, "package") and args.len == 3 and std.mem.eql(u8, args[2], "--frozen"))
+        .frozen
     else {
-        std.debug.print("usage: six build [GROUP] | package [--locked] | lock | serve | status | stop\n", .{});
+        std.debug.print("usage: six build [GROUP] | package [--locked|--frozen] | lock | fetch | serve | status | stop\n", .{});
         return 2;
     };
     const group = if (kind != .build) "" else if (args.len == 3) args[2] else "runtime";
