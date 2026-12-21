@@ -1,6 +1,7 @@
 //! Workspace packages lower to ordinary actions. Only trusted manifests supply
 //! commands and paths; a scanner can request names and versions, nothing else.
 const std = @import("std");
+const builtin = @import("builtin");
 const engine = @import("engine.zig");
 const pnpm = @import("pnpm.zig");
 const Str = []const u8;
@@ -119,7 +120,11 @@ const Download = struct {
     fn extract(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
         const cwd = std.Io.Dir.cwd();
         const tree = try self.sourcePath(a);
-        if (cwd.access(io, tree, .{})) |_| return else |_| {}
+        // `<tree>.exec` lists the entries that had the execute bit, which a
+        // Windows drive cannot record. A tree without one is unpacked again.
+        const modes = try std.fmt.allocPrint(a, "{s}.exec", .{tree});
+        if (cwd.access(io, modes, .{})) |_| return else |_| try cwd.deleteTree(io, tree);
+        var exec_list: std.ArrayList(u8) = .empty;
         const tmp = ".out/sources/.unpacking";
         try cwd.deleteTree(io, tmp);
         defer cwd.deleteTree(io, tmp) catch {};
@@ -158,6 +163,7 @@ const Download = struct {
                     budget -= entry.size;
                     if (std.fs.path.dirname(name)) |parent| try root.createDirPath(io, parent);
                     const permissions: std.Io.File.Permissions = if (entry.mode & 0o100 != 0) .executable_file else .default_file;
+                    if (entry.mode & 0o100 != 0) try exec_list.print(a, "{s}\n", .{name});
                     // As with tar, a repeated entry replaces the earlier file.
                     const file = root.createFile(io, name, .{ .exclusive = true, .permissions = permissions }) catch |err| switch (err) {
                         error.PathAlreadyExists => replace: {
@@ -179,7 +185,21 @@ const Download = struct {
             }
         }
         try cwd.rename(tmp, cwd, tree, io);
+        var staged = try cwd.createFileAtomic(io, modes, .{ .replace = true });
+        defer staged.deinit(io);
+        try staged.file.writeStreamingAll(io, exec_list.items);
+        try staged.replace(io);
         try log.print("unpacked {s}: {s}\n", .{ self.path, tree });
+    }
+
+    /// The unpacked entries that had the execute bit, which only Windows needs.
+    fn executables(self: Download, io: std.Io, a: Allocator) ![]const Str {
+        if (builtin.os.tag != .windows or self.unpack == null) return &.{};
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}.exec", .{try self.sourcePath(a)}), a, .limited(16 * 1024 * 1024));
+        var names: std.ArrayList(Str) = .empty;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| try names.append(a, line);
+        return names.items;
     }
 
     fn verify(self: Download, io: std.Io, path: Str) !void {
@@ -325,11 +345,15 @@ const Package = struct {
     bins: []const pnpm.Bin = &.{},
     /// `node_modules/.bin` scripts computed from `bins`.
     shims: []const Shim = &.{},
-    /// Dependency names whose result also mounts at a path, such as a
-    /// workspace member's `dist`, besides `deps/<name>`.
-    mounts: std.StringHashMapUnmanaged(Str) = .empty,
-    /// Built from another package's pnpm lockfile, which pins the downloads.
+    /// Workspace members among the dependencies, by name. Besides
+    /// `deps/<name>`, each one's `dist` mounts in its directory, and the files
+    /// it generated elsewhere there overlay the copied sources.
+    mounts: std.StringHashMapUnmanaged(Mount) = .empty,
+    /// A workspace member built from another package's pnpm lockfile, which
+    /// pins the downloads. It also publishes the files it generated.
     derived: bool = false,
+
+    const Mount = struct { dir: Str, dist: Str };
 
     const Edge = struct {
         child: *Package,
@@ -366,7 +390,7 @@ const Package = struct {
             for (self.manifest.downloads) |download| {
                 if (!covers(source, download.path)) continue;
                 pinned = pinned or std.mem.eql(u8, download.path, source);
-                try inputs.append(a, .{ .path = download.path, .source = try download.sourcePath(a), .digest = try download.identity(a) });
+                try inputs.append(a, .{ .path = download.path, .source = try download.sourcePath(a), .digest = try download.identity(a), .executables = try download.executables(io, a) });
             }
             for (self.manifest.links) |link| {
                 if (!covers(source, link.path)) continue;
@@ -393,7 +417,10 @@ const Package = struct {
         for (deps) |id| {
             const name = id[0..std.mem.indexOfScalar(u8, id, '@').?];
             try inputs.append(a, .{ .path = try std.fmt.allocPrint(a, "deps/{s}", .{name}), .producer = id, .output = "result" });
-            if (self.mounts.get(name)) |path| try inputs.append(a, .{ .path = path, .producer = id, .output = "result" });
+            if (self.mounts.get(name)) |m| try inputs.appendSlice(a, &.{
+                .{ .path = m.dist, .producer = id, .output = "result" },
+                .{ .path = m.dir, .producer = id, .output = "generated", .overlay = true },
+            });
         }
         const argv = try a.dupe(Str, recipe.argv);
         var output = native;
@@ -414,7 +441,10 @@ const Package = struct {
                 .argv = argv,
                 .env = recipe.env,
                 .inputs = inputs.items,
-                .outputs = if (discovery) &.{.{ .name = "deps.json", .path = "deps.json" }} else try a.dupe(engine.Output, &.{.{ .name = "result", .path = "result", .mount = recipe.output }}),
+                .outputs = if (discovery) &.{.{ .name = "deps.json", .path = "deps.json" }} else if (self.derived)
+                    try a.dupe(engine.Output, &.{ .{ .name = "result", .path = "result", .mount = recipe.output }, .{ .name = "generated", .path = "generated" } })
+                else
+                    try a.dupe(engine.Output, &.{.{ .name = "result", .path = "result", .mount = recipe.output }}),
                 .stdout = if (!(recipe.stdout orelse false)) null else if (discovery) "deps.json" else "result",
             },
         };
@@ -739,11 +769,111 @@ fn sixName(a: Allocator, npm: Str) !?Str {
     return name.items;
 }
 
+/// A member-relative path from a turbo.json `outputs` entry such as
+/// `src/typegen.d.ts` or `generated/**`. Globs and paths leaving the member,
+/// or naming `dist` or `node_modules`, are refused.
+fn memberOutput(a: Allocator, raw: Str) !Str {
+    var entry = raw;
+    for ([_]Str{ "/**", "/" }) |suffix| if (std.mem.endsWith(u8, entry, suffix)) {
+        entry = entry[0 .. entry.len - suffix.len];
+    };
+    if (entry.len == 0 or entry[0] == '/' or std.mem.indexOfAny(u8, entry, "*?[]{}!'\\\"$`\n") != null) return error.UnsupportedTurboOutput;
+    const path = pnpm.normalize(a, entry) catch return error.UnsupportedTurboOutput;
+    try engine.checkPath(path);
+    for ([_]Str{ "dist", "node_modules" }) |reserved| if (covers(reserved, path)) return error.UnsupportedTurboOutput;
+    return path;
+}
+
+/// The patterns of a .gitignore, or none when it is absent or negates any
+/// pattern, since a negation could re-include a checkout file.
+fn ignorePatterns(io: std.Io, a: Allocator, path: Str) ![]const Str {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024 * 1024)) catch return &.{};
+    var patterns: std.ArrayList(Str) = .empty;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t");
+        if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '!') return &.{};
+        try patterns.append(a, line);
+    }
+    return patterns.items;
+}
+
+/// Matches `*` and `?` within one path segment.
+fn globSegment(pattern: Str, name: Str) bool {
+    if (pattern.len == 0) return name.len == 0;
+    if (pattern[0] == '*') {
+        var i: usize = 0;
+        while (i <= name.len) : (i += 1) if (globSegment(pattern[1..], name[i..])) return true;
+        return false;
+    }
+    if (name.len == 0 or (pattern[0] != '?' and pattern[0] != name[0])) return false;
+    return globSegment(pattern[1..], name[1..]);
+}
+
+/// Whether a .gitignore pattern covers `rel`, a file path relative to that
+/// .gitignore. Patterns with `**`, classes or escapes never match.
+fn ignores(a: Allocator, raw: Str, rel: Str) bool {
+    const dir_only = std.mem.endsWith(u8, raw, "/");
+    const pattern = std.mem.trim(u8, raw, "/");
+    if (pattern.len == 0 or std.mem.indexOf(u8, pattern, "**") != null or std.mem.indexOfAny(u8, pattern, "[\\") != null) return false;
+    var parts: std.ArrayList(Str) = .empty;
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    while (it.next()) |part| parts.append(a, part) catch return false;
+    const names = parts.items;
+    if (raw[0] == '/' or std.mem.indexOfScalar(u8, pattern, '/') != null) {
+        var segments = std.mem.tokenizeScalar(u8, pattern, '/');
+        var i: usize = 0;
+        while (segments.next()) |segment| : (i += 1) {
+            if (i >= names.len or !globSegment(segment, names[i])) return false;
+        }
+        return i < names.len or !dir_only;
+    }
+    for (names, 0..) |name, i| {
+        if (dir_only and i + 1 == names.len) continue;
+        if (globSegment(pattern, name)) return true;
+    }
+    return false;
+}
+
+/// Appends checkout copies of `.d.ts` files in member `dir` that the root or
+/// member .gitignore covers, outside `node_modules` and `dist`.
+fn ignoredDeclarations(io: std.Io, a: Allocator, owner: *Package, prefix: Str, dir: Str, root: []const Str, member: []const Str, out: *std.ArrayList(Str)) !void {
+    if (root.len == 0 and member.len == 0) return;
+    var handle = std.Io.Dir.cwd().openDir(io, try owner.local(a, dir), .{ .iterate = true }) catch return;
+    defer handle.close(io);
+    var walker = try handle.walkSelectively(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        const name = try a.dupe(u8, entry.path);
+        if (builtin.os.tag == .windows) std.mem.replaceScalar(u8, name, '\\', '/');
+        switch (entry.kind) {
+            .directory => if (!std.mem.eql(u8, entry.basename, "node_modules") and !std.mem.eql(u8, name, "dist")) try walker.enter(io, entry),
+            .file => if (std.mem.endsWith(u8, name, ".d.ts")) {
+                const from_root = if (prefix.len == 0) try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }) else try std.fmt.allocPrint(a, "{s}/{s}", .{ dir[prefix.len + 1 ..], name });
+                const hit = for (root) |p| {
+                    if (ignores(a, p, from_root)) break true;
+                } else for (member) |p| {
+                    if (ignores(a, p, name)) break true;
+                } else false;
+                if (hit) try out.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }));
+            },
+            else => {},
+        }
+    }
+}
+
 /// One cached package per pnpm workspace member with a `build` script, so a
 /// member rebuilds only when its own files, the workspace's top-level files or
-/// an upstream member's `dist` change. Scripts that turbo.json's `build`
+/// an upstream member's results change. Scripts that turbo.json's `build`
 /// task depends on within the same package, such as `typegen`, run first.
 /// The owner depends on every member, so its tasks see each `dist` in place.
+///
+/// Besides `dist`, a member publishes what those scripts generate elsewhere
+/// in its directory: the paths turbo.json lists as their `outputs`, or, when
+/// a script lists none, the `.d.ts` files the action creates or changes.
+/// Checkout copies of declared outputs, of built members' `dist`, and of
+/// `.d.ts` files that .gitignore covers in any member never become inputs.
 fn memberBuilds(io: std.Io, a: Allocator, owner: *Package, found: pnpm.Layout, prefix: Str) ![]Package {
     const at = struct {
         fn path(al: Allocator, dir: Str, p: Str) !Str {
@@ -753,43 +883,81 @@ fn memberBuilds(io: std.Io, a: Allocator, owner: *Package, found: pnpm.Layout, p
     };
     const Scripts = std.json.ArrayHashMap(std.json.Value);
     const Info = struct { name: Str = "", version: Str = "0.0.0", scripts: ?Scripts = null };
-    const Turbo = struct { tasks: ?std.json.ArrayHashMap(struct { dependsOn: []const Str = &.{} }) = null };
-    var first: []const Str = &.{};
+    const TurboTask = struct { dependsOn: []const Str = &.{}, outputs: ?[]const Str = null };
+    const Turbo = struct { tasks: ?std.json.ArrayHashMap(TurboTask) = null };
+    var tasks: std.json.ArrayHashMap(TurboTask) = .{};
     if (std.Io.Dir.cwd().readFileAlloc(io, try owner.local(a, try at.path(a, prefix, "turbo.json")), a, .limited(1024 * 1024))) |bytes| {
         const turbo = std.json.parseFromSliceLeaky(Turbo, a, bytes, .{ .ignore_unknown_fields = true }) catch Turbo{};
-        if (turbo.tasks) |tasks| if (tasks.map.get("build")) |build| {
-            var same: std.ArrayList(Str) = .empty;
-            for (build.dependsOn) |dep| if (std.mem.indexOfAny(u8, dep, "^#$") == null) try same.append(a, dep);
-            first = same.items;
-        };
+        if (turbo.tasks) |t| tasks = t;
     } else |_| {}
+    var first: std.ArrayList(Str) = .empty;
+    if (tasks.map.get("build")) |build| for (build.dependsOn) |dep| if (std.mem.indexOfAny(u8, dep, "^#$") == null) try first.append(a, dep);
+    const root_ignore = try ignorePatterns(io, a, try owner.local(a, try at.path(a, prefix, ".gitignore")));
+    var excluded: std.ArrayList(Str) = .empty;
     const Member = struct { dir: Str, name: Str, version: Str, script: Str };
     var built: std.ArrayList(Member) = .empty;
     for (found.members) |importer| {
         const dir = try at.path(a, prefix, importer);
         if (std.mem.indexOfAny(u8, dir, "'\\") != null) continue;
+        const member_ignore = try ignorePatterns(io, a, try owner.local(a, try std.fs.path.join(a, &.{ dir, ".gitignore" })));
+        try ignoredDeclarations(io, a, owner, prefix, dir, root_ignore, member_ignore, &excluded);
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, try owner.local(a, try std.fs.path.join(a, &.{ dir, "package.json" })), a, .limited(1024 * 1024)) catch continue;
         const info = std.json.parseFromSliceLeaky(Info, a, bytes, .{ .ignore_unknown_fields = true }) catch continue;
         const scripts = info.scripts orelse continue;
         const build = scripts.map.get("build") orelse continue;
         if (build != .string) continue;
         const name = try sixName(a, info.name) orelse continue;
+        var steps: std.ArrayList(u8) = .empty;
+        var declared: std.ArrayList(Str) = .empty;
+        var scan = false;
+        for (first.items) |pre| if (scripts.map.get(pre)) |text| if (text == .string) {
+            try steps.print(a, "{{ {s}\n}} || exit\n", .{text.string});
+            const outputs = (tasks.map.get(pre) orelse TurboTask{}).outputs orelse {
+                scan = true;
+                continue;
+            };
+            for (outputs) |raw| try declared.append(a, try memberOutput(a, raw));
+        };
+        // `set -e` ignores a failure inside an `&&` list, so check each script.
+        try steps.print(a, "{{ {s}\n}} || exit\n", .{build.string});
         var script: std.ArrayList(u8) = .empty;
-        try script.print(a, "cd '{s}' && export PATH=\"$PWD/node_modules/.bin:$PATH\"", .{dir});
-        for (first) |pre| if (scripts.map.get(pre)) |text| if (text == .string) try script.print(a, " && {{ {s}\n}}", .{text.string});
-        try script.print(a, " && {{ {s}\n}}", .{build.string});
+        try script.print(a,
+            \\set -e
+            \\cd '{s}'
+            \\export PATH="$PWD/node_modules/.bin:$PATH"
+            \\out=/tmp/out/generated
+            \\mkdir -p "$out"
+            \\declarations() {{ find . -name node_modules -prune -o -path ./dist -prune -o -name '*.d.ts' -type f -exec sha256sum {{}} + | sort; }}
+            \\
+        , .{dir});
+        // busybox grep -v -f drops every line when the pattern file is empty.
+        if (scan) try script.appendSlice(a, "{ echo six; declarations; } > /tmp/six-before\n");
+        try script.appendSlice(a, steps.items);
+        for (declared.items) |path| {
+            try script.print(a, "if [ -e '{s}' ]; then mkdir -p \"$out/$(dirname '{s}')\"; cp -R '{s}' \"$out/{s}\"; fi\n", .{ path, path, path, path });
+            try excluded.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, path }));
+        }
+        if (scan) {
+            try script.appendSlice(a,
+                \\declarations > /tmp/six-after
+                \\grep -vxFf /tmp/six-before /tmp/six-after | while read -r sum path; do
+                \\  mkdir -p "$out/$(dirname "$path")"
+                \\  cp "$path" "$out/$path"
+                \\done
+                \\
+            );
+        }
         try built.append(a, .{ .dir = dir, .name = name, .version = if (parseVersion(info.version)) |_| info.version else |_| "0.0.0", .script = script.items });
     }
     if (built.items.len == 0) return &.{};
     // Built members' `dist` comes from their results, never the checkout.
-    var dists: std.ArrayList(Str) = .empty;
-    var mounts: std.StringHashMapUnmanaged(Str) = .empty;
+    var mounts: std.StringHashMapUnmanaged(Package.Mount) = .empty;
     for (built.items) |m| {
         const dist = try std.fmt.allocPrint(a, "{s}/dist", .{m.dir});
-        try dists.append(a, dist);
-        try mounts.put(a, m.name, dist);
+        try excluded.append(a, dist);
+        try mounts.put(a, m.name, .{ .dir = m.dir, .dist = dist });
     }
-    owner.manifest.ignore = try std.mem.concat(a, Str, &.{ owner.manifest.ignore, dists.items });
+    owner.manifest.ignore = try std.mem.concat(a, Str, &.{ owner.manifest.ignore, excluded.items });
     // Top-level files such as tsconfig.json; directories other than the
     // dependency store would tie every member to unrelated changes.
     var shared: std.ArrayList(Str) = .empty;

@@ -3,6 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 for script in ../.agents/setup *.sh; do bash -n "$script"; done
 bash run.sh runtime
+# Package tests run Node and busybox sh from node.lock.
+bash provision.sh node.lock
 .out/zig fmt --check *.zig
 .out/roc fmt --check plan.roc platform/*.roc
 .out/roc check plan.roc

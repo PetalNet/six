@@ -37,11 +37,19 @@ pub const Input = struct {
     /// An executable file with these bytes, such as a `node_modules/.bin`
     /// shim. Six writes it, so it runs even where mounts drop the execute bit.
     script: ?[]const u8 = null,
+    /// Files in a pinned unpacked archive whose entries had the execute bit,
+    /// which a Windows drive loses. On Windows they are marked executable
+    /// inside the sandbox; the digest already covers them.
+    executables: []const []const u8 = &.{},
     /// Subpaths of a directory input left out of its listing and key, such as
     /// a local `node_modules` that downloads and links replace.
     exclude: []const []const u8 = &.{},
     producer: ?[]const u8 = null,
     output: ?[]const u8 = null,
+    /// Bind each file of a dependency's output tree beneath `path` instead of
+    /// the tree itself, so it lands inside a copied source directory, such as
+    /// a member's generated `src/typegen.d.ts`. Its files shadow copied ones.
+    overlay: bool = false,
 };
 pub const Output = struct {
     name: []const u8,
@@ -197,6 +205,17 @@ fn executable(stat: std.Io.File.Stat) bool {
     return std.Io.File.Permissions.has_executable_bit and stat.permissions.toMode() & 0o100 != 0;
 }
 
+/// Windows records no execute bit, so a script that starts with `#!`, such
+/// as `./scripts/typegen.ts`, counts as executable, as git checks it in.
+fn script(io: std.Io, dir: std.Io.Dir, path: []const u8) bool {
+    if (!windows) return false;
+    const file = dir.openFile(io, path, .{}) catch return false;
+    defer file.close(io);
+    var head: [2]u8 = undefined;
+    const n = file.readPositionalAll(io, &head, 0) catch return false;
+    return n == 2 and std.mem.eql(u8, &head, "#!");
+}
+
 /// An artifact or source: one regular file, or a directory of them. Only the
 /// owner's execute bit survives; empty directories do not.
 pub const Tree = struct {
@@ -211,7 +230,7 @@ pub const Tree = struct {
     pub fn list(io: std.Io, allocator: std.mem.Allocator, path: []const u8, exclude: []const []const u8) !Tree {
         const stat = try statEntry(io, path);
         switch (stat.kind) {
-            .file => return .{ .directory = false, .files = try allocator.dupe(File, &.{.{ .path = "", .executable = executable(stat) }}) },
+            .file => return .{ .directory = false, .files = try allocator.dupe(File, &.{.{ .path = "", .executable = executable(stat) or script(io, std.Io.Dir.cwd(), path) }}) },
             .directory => {},
             else => return error.NonRegularFile,
         }
@@ -230,7 +249,7 @@ pub const Tree = struct {
                 .file => {
                     const info = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
                     if (info.kind != .file) return error.NonRegularFile;
-                    try files.append(allocator, .{ .path = name, .executable = executable(info) });
+                    try files.append(allocator, .{ .path = name, .executable = executable(info) or script(io, entry.dir, entry.basename) });
                 },
                 else => return error.NonRegularFile,
             }
@@ -384,7 +403,18 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     if (!windows) try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashBytes(&hash, "six-action-v5"); // file or tree inputs: writable private copies keeping the execute bit
-    hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, task, .{}));
+    // Exclusions only shape the trees hashed below, so leave them out: a
+    // checkout with stale files to exclude keys like a clean one.
+    var keyed = task;
+    var keyed_action = action;
+    const keyed_inputs = try allocator.dupe(Input, action.inputs);
+    for (keyed_inputs) |*input| {
+        input.exclude = &.{};
+        input.executables = &.{};
+    }
+    keyed_action.inputs = keyed_inputs;
+    keyed.action = keyed_action;
+    hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, keyed, .{}));
     hashBytes(&hash, toolchain);
     const cwd = std.Io.Dir.cwd();
     var inputs = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -394,8 +424,9 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     var remaining: usize = 64 * 1024 * 1024;
     for (action.inputs, 0..) |input, i| {
         try checkPath(input.path);
+        if (input.overlay and input.producer == null) return error.InvalidInput;
         for (action.inputs[0..i]) |previous| {
-            if (std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
+            if (!input.overlay and !previous.overlay and std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
         }
         for (input.exclude) |skip| try checkPath(skip);
         if (input.link) |target| {
@@ -455,6 +486,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     // An input may sit inside a directory input that has no files there;
     // bwrap then creates its mount point or link in that directory's copy.
     for (action.inputs) |inner| for (action.inputs, trees) |outer, tree| {
+        if (inner.overlay or outer.overlay) continue;
         if (inner.path.len <= outer.path.len or !std.mem.startsWith(u8, inner.path, outer.path) or inner.path[outer.path.len] != '/') continue;
         const copy = tree orelse return error.OverlappingInputPath;
         if (!copy.directory or copy.holds(inner.path[outer.path.len + 1 ..])) return error.OverlappingInputPath;
@@ -499,16 +531,20 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         // Keep recipe arguments out of shell code. Only the digest-derived
         // toolchain path is relative to the WSL user's cache.
         try command.appendSlice(allocator, &.{
-            try systemTool(allocator, "wsl"), "--cd",         root, "--exec", "/bin/sh", "-c",
-            \\root="${XDG_CACHE_HOME:-$HOME/.cache}/six/$1"; shift
+            try systemTool(allocator, "wsl"), "--cd",         root,                                                   "--exec",                                                 "/bin/sh", "-c",
+            \\root="${XDG_CACHE_HOME:-$HOME/.cache}/six/$1" args=$2 inputs=$3; shift 3
             \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain: run six fetch' >&2; exit 1; }
-            \\exec /usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / "$@"
+            \\/usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / --args 3 "$@" 3<"$args"
+            \\status=$?
+            \\rm -rf -- "$inputs"
+            \\exit "$status"
             ,
-            "six",                            toolchain_root,
+            "six",                            toolchain_root, try std.fmt.allocPrint(allocator, "{s}.args", .{work}), try std.fmt.allocPrint(allocator, "{s}.inputs", .{work}),
         });
     } else {
         try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", toolchain_root, "/" });
     }
+    const options_start = command.items.len;
     try command.appendSlice(allocator, &.{
         "--proc", "/proc",     "--dev",
         "/dev",   "--tmpfs",   "/tmp",
@@ -527,8 +563,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             return std.mem.lessThan(u8, all[l].path, all[r].path);
         }
     }.lessThan);
-    for (order) |i| {
+    // Overlays bind after every input, so their files shadow copied ones.
+    for ([_]bool{ false, true }) |pass| for (order) |i| {
         const input = action.inputs[i];
+        if (input.overlay != pass) continue;
         const entry = trees[i];
         const blobs = contents[i];
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
@@ -538,6 +576,12 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
                 continue;
             }
             const pinned = input.source.?;
+            if (windows and input.executables.len > 0) {
+                try command.appendSlice(allocator, &.{ "--bind", pinned, destination });
+                for (input.executables) |file| try command.appendSlice(allocator, &.{ "--chmod", "0755", try std.fmt.allocPrint(allocator, "{s}/{s}", .{ destination, file }) });
+                try command.appendSlice(allocator, &.{ "--remount-ro", destination });
+                continue;
+            }
             try command.appendSlice(allocator, &.{ "--ro-bind", if (windows) pinned else try std.fs.path.join(allocator, &.{ root, pinned }), destination });
             continue;
         };
@@ -549,14 +593,25 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const permissions: std.Io.File.Permissions = if (file.executable) .executable_file else .default_file;
             try cwd.writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
         }
+        const bound = if (windows) source else try std.fs.path.join(allocator, &.{ root, source });
+        if (input.overlay) {
+            // bwrap in WSL reads these paths, so they use `/` on Windows too.
+            for (tree.files) |file| {
+                const inside = if (tree.directory) try std.fmt.allocPrint(allocator, "{s}/{s}", .{ destination, file.path }) else destination;
+                const from = if (tree.directory) try std.fmt.allocPrint(allocator, "{s}/{s}", .{ bound, file.path }) else bound;
+                try command.appendSlice(allocator, &.{ "--bind", from, inside });
+                if (file.executable) try command.appendSlice(allocator, &.{ "--chmod", "0755", inside });
+            }
+            continue;
+        }
         // A private copy, so tools may write beside their sources.
-        try command.appendSlice(allocator, &.{ "--bind", if (windows) source else try std.fs.path.join(allocator, &.{ root, source }), destination });
+        try command.appendSlice(allocator, &.{ "--bind", bound, destination });
         // A Windows drive can report every file as 0644 inside WSL.
         for (tree.files) |file| if (file.executable) {
             const inside = if (tree.directory) try std.fmt.allocPrint(allocator, "{s}/{s}", .{ destination, file.path }) else destination;
             try command.appendSlice(allocator, &.{ "--chmod", "0755", inside });
         };
-    }
+    };
     // After the inputs, so an output directory shadows a copied source.
     for (action.outputs) |output| if (output.mount) |dir| {
         // bwrap in WSL reads this path, so it uses `/` on Windows too.
@@ -568,6 +623,20 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         "--bind", output_dir, "/tmp/out", "--chdir", "/tmp/work", "--clearenv",
     });
     for (action.env) |entry| try command.appendSlice(allocator, &.{ "--setenv", entry.name, entry.value });
+    if (windows) {
+        // Windows caps a command line at 32767 characters, which a package
+        // manager layout's mounts exceed, so bwrap reads its options from a
+        // NUL-separated file in the workspace.
+        const args_path = command.items[options_start - 2];
+        var options: std.ArrayList(u8) = .empty;
+        for (command.items[options_start..]) |arg| {
+            try options.appendSlice(allocator, arg);
+            try options.append(allocator, 0);
+        }
+        try cwd.writeFile(io, .{ .sub_path = args_path, .data = options.items });
+        command.shrinkRetainingCapacity(options_start);
+    }
+    defer if (windows) cwd.deleteFile(io, command.items[options_start - 2]) catch {};
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
     try log.print("building {s} (pinned toolchain, network off, declared workspace files only)\n", .{task.name});

@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import ssl
@@ -516,27 +517,62 @@ class Six(unittest.TestCase):
                     specifier: workspace:*
                     version: link:../base
             """)
-        members = {'app': {'name': '@x/app', 'version': '1.0.0', 'scripts': {'build': 'tsdown'}},
+        # base generates a declaration in src and a file in generated/ before
+        # its build; app reads both through mid, which has no build script.
+        members = {'app': {'name': '@x/app', 'version': '1.0.0', 'scripts': {
+                       'build': 'mkdir -p dist && for f in ../base/src/gen.d.ts ../base/generated/note.txt ../base/dist/out.txt; do cat $f || echo missing; done > dist/seen.txt'}},
                    'mid': {'name': '@x/mid', 'version': '0.0.0'},
-                   'base': {'name': '@x/base', 'version': '2.0.0', 'scripts': {'build': 'tsdown'}}}
+                   'base': {'name': '@x/base', 'version': '2.0.0', 'scripts': {
+                       'typegen': 'mkdir -p generated && echo fresh-decl > src/gen.d.ts && echo fresh-note > generated/note.txt',
+                       'build': 'mkdir -p dist && echo fresh-dist > dist/out.txt'}}}
         for name, info in members.items():
-            (project / 'packages' / name).mkdir(parents=True)
+            (project / 'packages' / name / 'src').mkdir(parents=True)
             (project / 'packages' / name / 'package.json').write_text(json.dumps(info))
+            (project / 'packages' / name / 'src/index.js').write_text('')
         subprocess.run(['git', 'init', '-q', project], check=True)
+        (project / '.gitignore').write_text('dist/\ngen.d.ts\n')
         (project / 'pnpm-lock.yaml').write_text(lock)
+        turbo = {'tasks': {'build': {'dependsOn': ['typegen', '^build'], 'outputs': ['dist/**']}, 'typegen': {'dependsOn': ['^build']}}}
+        (project / 'turbo.json').write_text(json.dumps(turbo))
         (project / 'package.json').write_text(json.dumps({'name': 'ws', 'version': '0.1.0'}))
         self.cli('import', 'pnpm', cwd=project)
-        # Locking provisions the build toolchain, which members share.
         manifest = json.loads((project / 'six.json').read_text())
-        manifest['build']['toolchain'] = 'bootstrap.lock'
+        manifest['build']['argv'] = ['/bin/sh', '-c', 'cat packages/base/src/gen.d.ts packages/app/dist/seen.txt > /tmp/out/result']
         (project / 'six.json').write_text(json.dumps(manifest))
-        shutil.copy(ROOT / 'bootstrap.lock', project)
         self.assertIn('locked 3 packages', self.cli('lock', cwd=project))
         # Each member with a build script is a package; app reaches base through
         # mid, which has none. The owner depends on every member.
         self.assertEqual({p['id']: p['dependencies'] for p in json.loads((project / 'six.lock').read_text())['packages']}, {
             'x-base@2.0.0': [], 'x-app@1.0.0': ['x-base@2.0.0'], 'ws@0.1.0': ['x-app@1.0.0', 'x-base@2.0.0']})
         self.assertEqual(json.loads((project / 'six.json').read_text()), manifest)
+
+        # A stale checkout: its generated files never reach an action.
+        stale = {'packages/base/src/gen.d.ts': 'stale-decl\n', 'packages/base/dist/out.txt': 'stale-dist\n'}
+        for path, text in stale.items():
+            (project / path).parent.mkdir(parents=True, exist_ok=True)
+            (project / path).write_text(text)
+        def build():
+            log = self.cli('package', '--locked', cwd=project)
+            found = re.search(r'^(?:artifact ws@0.1.0/result|cache hit ws@0.1.0): (\S+?)(?:/result)?$', log, re.M)
+            return log, (project / found[1] / 'result').read_text()
+        # Without declared typegen outputs, base publishes the .d.ts it wrote, not generated/.
+        log, result = build()
+        self.assertEqual(result, 'fresh-decl\nfresh-decl\nmissing\nfresh-dist\n')
+        turbo['tasks']['typegen']['outputs'] = ['generated/**', 'src/gen.d.ts']
+        (project / 'turbo.json').write_text(json.dumps(turbo))
+        log, result = build()
+        self.assertEqual(result, 'fresh-decl\nfresh-decl\nfresh-note\nfresh-dist\n')
+        self.assertEqual({path: (project / path).read_text() for path in stale}, stale)
+        self.assertFalse((project / 'packages/base/generated').exists())
+        # The clean checkout has the same keys.
+        for path in stale:
+            (project / path).unlink()
+        log, again = build()
+        self.assertEqual((again, log.count('cache hit'), log.count('building ')), (result, 3, 0))
+        # Outputs must stay inside the member.
+        turbo['tasks']['typegen']['outputs'] = ['../app/src']
+        (project / 'turbo.json').write_text(json.dumps(turbo))
+        self.assertIn('UnsupportedTurboOutput', self.cli('lock', cwd=project, code=1))
 
     def test_tasks_and_captured_output(self):
         project = self.work / 'tasks'

@@ -135,6 +135,17 @@ depends on every built member, so `six package` and every `six run` task see
 each `dist` in place, never the checkout's. Editing one member rebuilds it and
 the members downstream of it; the rest stay cached.
 
+A member also publishes what those earlier scripts write elsewhere in its
+directory, and every action that sees the member's directory gets those files
+in place. When `turbo.json` lists `outputs` for such a task, as in
+`"typegen": {"outputs": ["src/typegen.d.ts"]}`, those paths are published;
+they must stay inside the member and not name `dist` or `node_modules`.
+Without `outputs`, the member publishes the `.d.ts` files the action creates
+or changes, outside `dist` and `node_modules`. Checkout copies never become
+inputs: not declared outputs, not a built member's `dist`, and not `.d.ts`
+files in any member that `.gitignore` covers. A stale checkout therefore
+shares cache entries with a clean clone.
+
 Two repositories show the result from a fresh clone, with no edits after
 `six import pnpm`:
 
@@ -145,12 +156,12 @@ Two repositories show the result from a fresh clone, with no edits after
 - `lishaduck/deputy`: 20 importers become 561 tarballs and 1,194 links, and
   13 members become cached packages, on Node 25.2.1 from `.nvmrc`.
   `six run typecheck` builds them in dependency order, then runs `tsc -b`
-  against their `dist`. Editing `define-config` rebuilds it and its 11
-  dependents while `typegen` stays cached, and editing `html` rebuilds only
-  `html`. `tsc -b` reports 2 errors, down from 150 without member builds: both
-  name `src/typegen.d.ts`, which `typegen` writes outside `dist`, so the member's
-  result leaves it out. `six run prepare` still runs `turbo run typegen build`
-  in one action, and all 24 turbo tasks succeed.
+  against their `dist` and generated `src/typegen.d.ts` with no errors.
+  Editing `define-config` rebuilds it and its 11 dependents while `typegen`
+  stays cached, and editing `html` rebuilds only `html`. With a stale `dist`
+  and `typegen.d.ts` in every member, every action is a cache hit.
+  `six run prepare` still runs `turbo run typegen build` in one action, and
+  all 24 turbo tasks succeed.
 
 The import refuses `link:` and `file:` dependencies inside packages and
 `patchedDependencies`, and never runs install scripts. Tarballs come from
@@ -172,11 +183,18 @@ compiler inside bubblewrap in the default WSL2 distribution. There is no
 unsandboxed fallback. A root recipe with a `{target}` argument builds for
 Windows by default. A recipe without one, such as a Node build, produces the
 same Linux output as on Linux and shares its cache entries. Roc plans and the
-server require Linux. Six writes `node_modules/.bin` shims and marks them
-executable inside the sandbox, and a shim needs no execute bit on its target,
-so npm tools run even when WSL reports the drive's files as 0644. Native
-binaries inside npm tarballs, and local scripts run directly, such as
-`./scripts/typegen.ts`, still need WSL to report them as executable.
+server require Linux.
+
+A Windows drive records no execute bits, and WSL may report its files as
+0644, so Six marks files executable inside the sandbox itself: its
+`node_modules/.bin` shims; entries an npm tarball packs with the execute bit,
+such as turbo's native binary; and copied files that start with `#!`, such as
+`./scripts/typegen.ts`. A file git marks executable without a `#!` line is
+not executable on Windows, so its actions key differently from Linux. Six
+passes bwrap's options through a file, since a pnpm layout's mounts exceed
+Windows' 32,767-character command line, and removes each action's input
+copies from inside WSL, so Windows never handles the Linux symlinks bwrap
+leaves there.
 
 Use a local drive accessible to WSL2. In the default distribution, install
 the Linux prerequisites above and enable unprivileged user namespaces for
