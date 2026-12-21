@@ -112,9 +112,18 @@ A cached type check for the same project is one more task:
   "sources": ["package.json", "tsconfig.json", "src", "node_modules"]}}
 ```
 
-The import reads the lockfile's root importer, `.`; pnpm workspaces with
-several importers are not supported yet. It refuses
-`link:` and `file:` dependencies and `patchedDependencies`, never runs install
+In a pnpm workspace, the import lays out every importer's `node_modules`, links
+`workspace:` dependencies to the other member's directory, lists those
+`node_modules` directories under `ignore` so a local install never leaks in,
+and adds the members' top-level directory, such as `packages`, to the sources.
+For `lishaduck/deputy`, 20 importers become 561 tarballs and 1,194 links, and
+`tsc -b` in the sandbox reports exactly the errors it reports after
+`pnpm install --ignore-scripts`. Those errors come from members whose `dist`
+only the repository's `prepare` build creates; Six does not run lifecycle
+scripts or chain member builds into one another yet.
+
+The import refuses
+`link:` and `file:` dependencies inside packages and `patchedDependencies`, never runs install
 scripts, and creates no `node_modules/.bin` entries, so recipes name a
 package's script file. `node.lock` provides no shell, so tools that spawn
 `/bin/sh`, such as tsdown's ATTW check, fail. Tarballs come from
@@ -257,7 +266,9 @@ A manifest may also list `links`, symlinks such as
 `{"path": "node_modules/zod", "target": ".pnpm/zod@3.24.1/node_modules/zod"}`.
 A recipe source that names or contains a link's `path` creates it inside the
 sandbox with its relative `target`; keys cover both strings, and the host never
-follows them.
+follows them. `ignore` lists local directories that downloads and links stand
+in for, such as a `node_modules` from a local install; Six leaves them out of
+every source tree.
 
 Recipes give a workspace-relative `toolchain` lock, `argv`, optional `env`
 entries and package-relative `sources`, each a file or a directory. Six mounts
@@ -485,8 +496,9 @@ and serializes publication. After a failure it drains active workers without
 starting more actions. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
-runs the declared command. On a miss the executor mounts snapshots of the bytes
-it hashed and gives the action fresh output space. It copies named outputs to
+runs the declared command. On a miss the executor mounts private, writable
+copies of the bytes it hashed, so tools may write beside their sources, and
+gives the action fresh output space. It copies named outputs to
 `.out/store/.pending`, syncs the files, directories and receipt, then publishes
 the whole directory by rename to `.out/store/<input-key>` and syncs the store.
 A failed collection publishes nothing. The next publication clears abandoned staging.
@@ -514,10 +526,11 @@ letter case can rebuild the uppercase generator while leaving the compiler
 cached. Changing a compiler-only source leaves the generator cached. Inputs
 and outputs are regular files or directories of them, with at most 64 MiB of
 workspace and artifact input per action. Keys cover each file's relative path, bytes and owner
-execute bit; empty directories are dropped. Input paths may not nest inside
-one another. Inputs and outputs must not contain symlinks or special files,
-so neither hashing nor collection follows a sandbox-created link into the host
-filesystem.
+execute bit; empty directories are dropped. An input may nest inside a
+directory input only where that directory has no files, such as downloads in an
+ignored `node_modules`. Workspace inputs and outputs must not contain symlinks or
+special files, so neither hashing nor collection follows a link into the host
+filesystem; manifest links exist only inside the sandbox.
 
 ## Trust and limits
 

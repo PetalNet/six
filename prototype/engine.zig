@@ -34,6 +34,9 @@ pub const Input = struct {
     /// A relative symlink created inside the sandbox, such as a package
     /// manager's layout. Only sandboxed tools resolve it; the host never does.
     link: ?[]const u8 = null,
+    /// Subpaths of a directory input left out of its listing and key, such as
+    /// a local `node_modules` that downloads and links replace.
+    exclude: []const []const u8 = &.{},
     producer: ?[]const u8 = null,
     output: ?[]const u8 = null,
 };
@@ -196,7 +199,7 @@ pub const Tree = struct {
 
     /// Symlinks and special files fail, so neither hashing, snapshots nor
     /// publication follows a link out of the tree.
-    pub fn list(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Tree {
+    pub fn list(io: std.Io, allocator: std.mem.Allocator, path: []const u8, exclude: []const []const u8) !Tree {
         const stat = try statEntry(io, path);
         switch (stat.kind) {
             .file => return .{ .directory = false, .files = try allocator.dupe(File, &.{.{ .path = "", .executable = executable(stat) }}) },
@@ -205,26 +208,42 @@ pub const Tree = struct {
         }
         var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
         defer dir.close(io);
-        var walker = try dir.walk(allocator);
+        var walker = try dir.walkSelectively(allocator);
         defer walker.deinit();
         var files: std.ArrayList(File) = .empty;
-        while (try walker.next(io)) |entry| switch (entry.kind) {
-            .directory => {},
-            .file => {
-                const name = try allocator.dupe(u8, entry.path);
-                if (windows) std.mem.replaceScalar(u8, name, '\\', '/');
-                const info = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
-                if (info.kind != .file) return error.NonRegularFile;
-                try files.append(allocator, .{ .path = name, .executable = executable(info) });
-            },
-            else => return error.NonRegularFile,
-        };
+        while (try walker.next(io)) |entry| {
+            const name = try allocator.dupe(u8, entry.path);
+            if (windows) std.mem.replaceScalar(u8, name, '\\', '/');
+            for (exclude) |skip| {
+                if (std.mem.eql(u8, skip, name)) break;
+            } else switch (entry.kind) {
+                .directory => try walker.enter(io, entry),
+                .file => {
+                    const info = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
+                    if (info.kind != .file) return error.NonRegularFile;
+                    try files.append(allocator, .{ .path = name, .executable = executable(info) });
+                },
+                else => return error.NonRegularFile,
+            }
+        }
         std.mem.sort(File, files.items, {}, struct {
             fn lessThan(_: void, a: File, b: File) bool {
                 return std.mem.lessThan(u8, a.path, b.path);
             }
         }.lessThan);
         return .{ .directory = true, .files = files.items };
+    }
+
+    /// Whether a file lies at or beneath `sub`, a path relative to the root.
+    fn holds(self: Tree, sub: []const u8) bool {
+        const i = std.sort.lowerBound(File, self.files, sub, struct {
+            fn order(key: []const u8, file: File) std.math.Order {
+                return std.mem.order(u8, key, file.path);
+            }
+        }.order);
+        if (i == self.files.len) return false;
+        const path = self.files[i].path;
+        return std.mem.startsWith(u8, path, sub) and (path.len == sub.len or path[sub.len] == '/');
     }
 
     pub fn join(self: Tree, allocator: std.mem.Allocator, root: []const u8, file: File) ![]const u8 {
@@ -254,7 +273,7 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []
     var synced: std.StringHashMapUnmanaged(void) = .empty;
     for (outputs) |output| {
         const built = try std.fs.path.join(allocator, &.{ work, output.path });
-        const tree = try Tree.list(io, allocator, built);
+        const tree = try Tree.list(io, allocator, built, &.{});
         const root = try std.fs.path.join(allocator, &.{ pending, output.name });
         if (tree.directory) try cwd.createDirPath(io, root);
         for (tree.files) |entry| {
@@ -355,7 +374,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
     if (!windows) try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hashBytes(&hash, "six-action-v4"); // file or tree inputs: read-only snapshots keeping the execute bit
+    hashBytes(&hash, "six-action-v5"); // file or tree inputs: writable private copies keeping the execute bit
     hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, task, .{}));
     hashBytes(&hash, toolchain);
     const cwd = std.Io.Dir.cwd();
@@ -368,10 +387,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try checkPath(input.path);
         for (action.inputs[0..i]) |previous| {
             if (std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
-            // A mount inside another read-only mount has nowhere to go.
-            const inner, const outer = if (previous.path.len > input.path.len) .{ previous.path, input.path } else .{ input.path, previous.path };
-            if (std.mem.startsWith(u8, inner, outer) and inner[outer.len] == '/') return error.OverlappingInputPath;
         }
+        for (input.exclude) |skip| try checkPath(skip);
         if (input.link) |target| {
             if (input.source != null or input.producer != null or input.digest != null) return error.InvalidInput;
             if (target.len == 0 or target[0] == '/' or std.mem.indexOfScalar(u8, target, 0) != null) return error.InvalidLink;
@@ -401,7 +418,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const producer = try Plan.producerOf(tasks, task, input);
             break :blk try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, input.output.? });
         };
-        const tree = try Tree.list(io, allocator, path);
+        const tree = try Tree.list(io, allocator, path, input.exclude);
         trees[i] = tree;
         const blobs = try allocator.alloc([]const u8, tree.files.len);
         contents[i] = blobs;
@@ -417,6 +434,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             hashBytes(&hash, blob.*);
         }
     }
+    // An input may sit inside a directory input that has no files there;
+    // bwrap then creates its mount point or link in that directory's copy.
+    for (action.inputs) |inner| for (action.inputs, trees) |outer, tree| {
+        if (inner.path.len <= outer.path.len or !std.mem.startsWith(u8, inner.path, outer.path) or inner.path[outer.path.len] != '/') continue;
+        const copy = tree orelse return error.OverlappingInputPath;
+        if (!copy.directory or copy.holds(inner.path[outer.path.len + 1 ..])) return error.OverlappingInputPath;
+    };
     for (action.outputs, 0..) |output, i| {
         try checkPath(output.name);
         try checkPath(output.path);
@@ -476,7 +500,18 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try cwd.deleteTree(io, snapshots);
     try cwd.createDirPath(io, snapshots);
     defer cwd.deleteTree(io, snapshots) catch {};
-    for (action.inputs, trees, contents, 0..) |input, entry, blobs, i| {
+    // Mount outer directories before the inputs inside them.
+    const order = try allocator.alloc(usize, action.inputs.len);
+    for (order, 0..) |*slot, i| slot.* = i;
+    std.mem.sort(usize, order, action.inputs, struct {
+        fn lessThan(all: []const Input, l: usize, r: usize) bool {
+            return std.mem.lessThan(u8, all[l].path, all[r].path);
+        }
+    }.lessThan);
+    for (order) |i| {
+        const input = action.inputs[i];
+        const entry = trees[i];
+        const blobs = contents[i];
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
         const tree = entry orelse {
             if (input.link) |target| {
@@ -495,7 +530,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const permissions: std.Io.File.Permissions = if (file.executable) .executable_file else .default_file;
             try cwd.writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
         }
-        try command.appendSlice(allocator, &.{ "--ro-bind", if (windows) source else try std.fs.path.join(allocator, &.{ root, source }), destination });
+        // A private copy, so tools may write beside their sources.
+        try command.appendSlice(allocator, &.{ "--bind", if (windows) source else try std.fs.path.join(allocator, &.{ root, source }), destination });
     }
     try command.appendSlice(allocator, &.{
         "--bind", output_dir, "/tmp/out", "--chdir", "/tmp/work", "--clearenv",

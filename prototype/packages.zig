@@ -46,6 +46,9 @@ const Manifest = struct {
     downloads: []const Download = &.{},
     /// Symlinks that recipes see, such as a `node_modules` layout.
     links: []const Link = &.{},
+    /// Local directories that downloads and links stand in for, such as a
+    /// `node_modules` left by a package manager. Six never reads them.
+    ignore: []const Str = &.{},
     dependencies: []const Requirement = &.{},
     discover: ?Recipe = null,
     build: Recipe,
@@ -245,6 +248,11 @@ const Requirement = struct {
     version: Str,
 };
 
+fn exists(io: std.Io, path: Str) bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return false;
+    return true;
+}
+
 fn covers(source: Str, path: Str) bool {
     return std.mem.startsWith(u8, path, source) and (path.len == source.len or path[source.len] == '/');
 }
@@ -318,7 +326,7 @@ const Package = struct {
         return if (std.mem.eql(u8, self.dir, ".")) path else std.fs.path.join(a, &.{ self.dir, path });
     }
 
-    fn task(self: Package, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str, target: engine.Platform) !engine.Task {
+    fn task(self: Package, io: std.Io, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str, target: engine.Platform) !engine.Task {
         if (recipe.argv.len == 0 or recipe.argv[0].len == 0) return error.InvalidAction;
         for (recipe.argv) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidAction;
         for (recipe.env) |entry| {
@@ -329,25 +337,33 @@ const Package = struct {
             !std.mem.eql(u8, recipe.toolchain, "toolchain.lock")) return error.UnknownRegistryToolchain;
         var inputs: std.ArrayList(engine.Input) = .empty;
         for (recipe.sources) |source| {
+            const start = inputs.items.len;
             try engine.checkPath(source);
             if (std.mem.startsWith(u8, source, "deps/") or std.mem.eql(u8, source, "deps")) return error.ReservedInputPath;
-            // A download or link path, or a directory holding them, mounts
-            // those in place of any local files.
+            // Downloads and links at or beneath a source mount in place of
+            // local files, and so do ignored directories' contents.
             var pinned = false;
             for (self.manifest.downloads) |download| {
                 if (!covers(source, download.path)) continue;
-                pinned = true;
+                pinned = pinned or std.mem.eql(u8, download.path, source);
                 try inputs.append(a, .{ .path = download.path, .source = try download.sourcePath(a), .digest = try download.identity(a) });
             }
             for (self.manifest.links) |link| {
                 if (!covers(source, link.path)) continue;
                 try engine.checkPath(link.path);
-                pinned = true;
+                pinned = pinned or std.mem.eql(u8, link.path, source);
                 try inputs.append(a, .{ .path = link.path, .link = link.target });
             }
-            if (pinned) continue;
+            var exclude: std.ArrayList(Str) = .empty;
+            for (self.manifest.ignore) |dir| {
+                try engine.checkPath(dir);
+                if (covers(dir, source)) pinned = true else if (covers(source, dir)) try exclude.append(a, dir[source.len + 1 ..]);
+            }
+            const path = try self.local(a, source);
+            const mounted = inputs.items.len > start;
+            if (pinned or mounted and !exists(io, path)) continue;
             if (self.remote) return error.UnpinnedRegistrySource;
-            try inputs.append(a, .{ .path = source, .source = try self.local(a, source) });
+            try inputs.append(a, .{ .path = source, .source = path, .exclude = exclude.items });
         }
         for (deps) |id| {
             const name = id[0..std.mem.indexOfScalar(u8, id, '@').?];
@@ -532,7 +548,7 @@ const Resolver = struct {
             try self.log.print("{s} has no task {s}\n", .{ pkg.id, self.task_name.? });
             return error.UnknownTask;
         } else pkg.manifest.build;
-        var task = try pkg.task(self.a, recipe, scan, deps, self.target);
+        var task = try pkg.task(self.io, self.a, recipe, scan, deps, self.target);
         if (named) task.name = try std.fmt.allocPrint(self.a, "{s}:{s}", .{ pkg.id, self.task_name.? });
         const toolchain = task.action.?.toolchain;
         if (!self.toolchains.contains(toolchain)) {
@@ -633,7 +649,7 @@ fn ignoreStore(io: std.Io, a: Allocator) !void {
 pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
     const cwd = std.Io.Dir.cwd();
     try engine.requireRegular(io, "pnpm-lock.yaml");
-    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)), ".");
+    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)));
     var manifest = if (cwd.access(io, "six.json", .{})) |_| try readJson(Manifest, io, a, log, "six.json") else |_| blk: {
         const Info = struct { name: Str = "app", version: Str = "0.0.0" };
         const info = std.json.parseFromSliceLeaky(Info, a, try cwd.readFileAlloc(io, "package.json", a, .limited(1024 * 1024)), .{ .ignore_unknown_fields = true }) catch Info{};
@@ -645,7 +661,14 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
         while (name.items.len > 0 and !std.ascii.isLower(name.items[0])) _ = name.orderedRemove(0);
         if (checkName(name.items)) |_| {} else |_| name = .fromOwnedSlice(try a.dupe(u8, "app"));
         var sources: std.ArrayList(Str) = .empty;
-        for ([_]Str{ "package.json", "tsconfig.json", "src" }) |path| if (cwd.access(io, path, .{})) |_| try sources.append(a, path) else |_| {};
+        for ([_]Str{ "package.json", "pnpm-workspace.yaml", "tsconfig.json", "src" }) |path| if (exists(io, path)) try sources.append(a, path);
+        // Workspace members by their top-level directory, such as packages.
+        for (found.members) |member| {
+            const top = member[0 .. std.mem.indexOfScalar(u8, member, '/') orelse member.len];
+            for (sources.items) |known| {
+                if (std.mem.eql(u8, known, top)) break;
+            } else try sources.append(a, top);
+        }
         try sources.append(a, "node_modules");
         const tsc = for (found.direct) |dep| {
             if (std.mem.eql(u8, dep, "typescript")) break true;
@@ -664,14 +687,27 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
             },
         };
     };
+    // Replace whatever the previous import put in the ignored directories.
+    var ignore: std.ArrayList(Str) = .empty;
+    for (manifest.ignore) |dir| try ignore.append(a, dir);
+    for (found.ignore) |dir| for (ignore.items) |known| {
+        if (std.mem.eql(u8, known, dir)) break;
+    } else try ignore.append(a, dir);
+    const Ignored = struct {
+        fn by(dirs: []const Str, path: Str) bool {
+            for (dirs) |dir| if (covers(dir, path)) return true;
+            return false;
+        }
+    };
     var downloads: std.ArrayList(Download) = .empty;
-    for (manifest.downloads) |d| if (!covers("node_modules", d.path)) try downloads.append(a, d);
+    for (manifest.downloads) |d| if (!Ignored.by(ignore.items, d.path)) try downloads.append(a, d);
     for (found.downloads) |d| try downloads.append(a, .{ .path = d.path, .url = d.url, .integrity = d.integrity, .unpack = d.unpack, .strip = d.strip });
     var links: std.ArrayList(Link) = .empty;
-    for (manifest.links) |l| if (!covers("node_modules", l.path)) try links.append(a, l);
+    for (manifest.links) |l| if (!Ignored.by(ignore.items, l.path)) try links.append(a, l);
     for (found.links) |l| try links.append(a, .{ .path = l.path, .target = l.target });
     manifest.downloads = downloads.items;
     manifest.links = links.items;
+    manifest.ignore = ignore.items;
     var staged = try cwd.createFileAtomic(io, "six.json", .{ .replace = true });
     defer staged.deinit(io);
     try staged.file.writeStreamingAll(io, try jsonBytes(a, manifest));

@@ -320,6 +320,15 @@ class Six(unittest.TestCase):
                     specifier: ^1.0.0
                     version: 1.0.0
 
+              packages/web:
+                dependencies:
+                  a:
+                    specifier: ^1.0.0
+                    version: 1.0.0(@s/b@2.0.0)
+                  lib:
+                    specifier: workspace:*
+                    version: link:../lib
+
             packages:
 
             """) + '\n'.join(packages) + textwrap.dedent("""
@@ -343,13 +352,19 @@ class Six(unittest.TestCase):
               win@1.0.0: {}
             """)
         project = self.work / 'pnpm'
-        project.mkdir()
+        (project / 'packages/web/node_modules').mkdir(parents=True)
+        (project / 'packages/lib').mkdir()
+        (project / 'packages/lib/index.txt').write_text('lib')
+        # A local install's symlinks are ignored, not read.
+        (project / 'packages/web/node_modules/stale').symlink_to('/etc')
         subprocess.run(['git', 'init', '-q', project], check=True)
         (project / 'pnpm-lock.yaml').write_text(lock)
         (project / 'package.json').write_text(json.dumps({'name': '@me/App', 'version': '1.2.3'}))
-        self.assertIn('imported 3 npm packages and 4 links', self.cli('import', 'pnpm', cwd=project))
+        self.assertIn('imported 3 npm packages and 6 links', self.cli('import', 'pnpm', cwd=project))
         manifest = json.loads((project / 'six.json').read_text())
         self.assertEqual((manifest['name'], manifest['version'], manifest['build']['toolchain']), ('me-app', '1.2.3', 'node.lock'))
+        self.assertEqual(manifest['build']['sources'], ['package.json', 'packages', 'node_modules'])
+        self.assertEqual(manifest['ignore'], ['node_modules', 'packages/web/node_modules'])
         self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node.lock').read_bytes())
         self.assertEqual((project / '.gitignore').read_text(), '.out/\n')
         pnpm = 'node_modules/.pnpm/'
@@ -360,6 +375,8 @@ class Six(unittest.TestCase):
             'node_modules/bee': '.pnpm/@s+b@2.0.0/node_modules/@s/b',
             pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/@s/b': '../../../@s+b@2.0.0/node_modules/@s/b',
             pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/c-musl': '../../c-musl@1.0.0/node_modules/c-musl',
+            'packages/web/node_modules/a': '../../../node_modules/.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a',
+            'packages/web/node_modules/lib': '../../lib',
         })
 
         # Resolve the way Node does: a package's dependencies sit beside its real path.
@@ -389,11 +406,16 @@ class Six(unittest.TestCase):
               }
               cat(out, "node_modules/win/index.txt", 0);
               cat(out, "node_modules/a/extra/note.txt", 0);
+              cat(out, "packages/web/node_modules/a/index.txt", 0);
+              cat(out, "packages/web/node_modules/lib/index.txt", 0);
+              cat(out, "packages/web/node_modules/stale/hostname", 0);
+              FILE *beside = fopen("packages/web/written.txt", "w");
+              fprintf(out, "writable copy: %s\\n", beside && fputs("x", beside) >= 0 ? "yes" : "no");
               return 0;
             }
             """))
         shutil.copy(ROOT / 'bootstrap.lock', project)
-        manifest['build'] = {'toolchain': 'bootstrap.lock', 'sources': ['check.c', 'node_modules'],
+        manifest['build'] = {'toolchain': 'bootstrap.lock', 'sources': ['check.c', 'packages', 'node_modules'],
                              'env': [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}],
                              'argv': ['/zig', 'run', '-target', 'x86_64-linux-musl', '-lc', 'check.c']}
         (project / 'six.json').write_text(json.dumps(manifest))
@@ -405,7 +427,10 @@ class Six(unittest.TestCase):
             '/a@1.0.0_@s+b@2.0.0/node_modules/a/../@s/b/index.txt: b',
             '/a@1.0.0_@s+b@2.0.0/node_modules/a/../c-musl/index.txt: musl',
             '/a@1.0.0_@s+b@2.0.0/node_modules/a/../c-glibc/index.txt: missing',
-            'node_modules/win/index.txt: missing', 'node_modules/a/extra/note.txt: dot components'])
+            'node_modules/win/index.txt: missing', 'node_modules/a/extra/note.txt: dot components',
+            'packages/web/node_modules/a/index.txt: a', 'packages/web/node_modules/lib/index.txt: lib',
+            'packages/web/node_modules/stale/hostname: missing', 'writable copy: yes'])
+        self.assertFalse((project / 'packages/web/written.txt').exists())
 
         # Re-importing keeps the edited recipe and replaces only node_modules.
         self.cli('import', 'pnpm', cwd=project)

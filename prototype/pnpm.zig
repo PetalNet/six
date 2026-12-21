@@ -2,12 +2,22 @@
 //! that reproduce pnpm's isolated `node_modules` layout, without running
 //! pnpm or any install scripts. Only the YAML subset pnpm writes is parsed.
 const std = @import("std");
+const engine = @import("engine.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
 pub const Download = struct { path: Str, url: Str, integrity: Str, unpack: Str = "tar.gz", strip: u8 = 1 };
 pub const Link = struct { path: Str, target: Str };
-pub const Layout = struct { downloads: []Download, links: []Link, direct: []Str };
+pub const Layout = struct {
+    downloads: []Download,
+    links: []Link,
+    /// Each importer's `node_modules`, which the downloads and links replace.
+    ignore: []Str,
+    /// The root importer's direct dependency names.
+    direct: []Str,
+    /// Importer directories other than the root.
+    members: []Str,
+};
 
 // Actions run on Node's musl build for Linux x86-64.
 const platform = .{ .os = "linux", .cpu = "x64", .libc = "musl" };
@@ -85,20 +95,47 @@ fn flat(a: Allocator, key: Str) !Str {
     return std.fmt.allocPrint(a, "{s}_{s}", .{ out.items[0..80], std.fmt.bytesToHex(digest, .lower)[0..32] });
 }
 
-/// `count` levels of `../` followed by `rest`.
-fn up(a: Allocator, count: usize, rest: Str) !Str {
+/// Resolves `.` and `..` in a workspace-relative path that must stay inside.
+fn normalize(a: Allocator, path: Str) !Str {
+    var parts: std.ArrayList(Str) = .empty;
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (!std.mem.eql(u8, part, "..")) try parts.append(a, part) else if (parts.pop() == null) return error.UnsupportedPnpmDependency;
+    }
+    return std.mem.join(a, "/", parts.items);
+}
+
+/// The relative symlink target from a link at `link` to workspace path `to`.
+fn relative(a: Allocator, link: Str, to: Str) !Str {
+    var from: std.ArrayList(Str) = .empty;
+    var it = std.mem.tokenizeScalar(u8, std.fs.path.dirnamePosix(link) orelse "", '/');
+    while (it.next()) |part| try from.append(a, part);
+    var dest: std.ArrayList(Str) = .empty;
+    it = std.mem.tokenizeScalar(u8, to, '/');
+    while (it.next()) |part| try dest.append(a, part);
+    var common: usize = 0;
+    while (common < from.items.len and common < dest.items.len and std.mem.eql(u8, from.items[common], dest.items[common])) common += 1;
     var out: std.ArrayList(u8) = .empty;
-    for (0..count) |_| try out.appendSlice(a, "../");
-    try out.appendSlice(a, rest);
+    for (from.items[common..]) |_| try out.appendSlice(a, "../");
+    try out.appendSlice(a, try std.mem.join(a, "/", dest.items[common..]));
     return out.items;
 }
 
-pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
+fn store(a: Allocator, key: Str) !Str {
+    return std.fmt.allocPrint(a, "node_modules/.pnpm/{s}/node_modules/{s}", .{ try flat(a, key), try packageName(release(key)) });
+}
+
+fn modules(a: Allocator, importer: Str) !Str {
+    return if (std.mem.eql(u8, importer, ".")) "node_modules" else std.fmt.allocPrint(a, "{s}/node_modules", .{importer});
+}
+
+pub fn layout(a: Allocator, text: Str) !Layout {
     var packages: std.StringHashMapUnmanaged(Info) = .empty;
     var snapshots: std.StringHashMapUnmanaged(Snapshot) = .empty;
-    var direct: std.ArrayList(Dep) = .empty;
+    var importers: std.StringArrayHashMapUnmanaged(std.ArrayList(Dep)) = .empty;
     var section: enum { other, importers, packages, snapshots } = .other;
-    var selected = false;
+    var direct: ?*std.ArrayList(Dep) = null;
     var group: ?bool = null; // optional dependency group, when collecting
     var dep_name: ?Str = null;
     var info: ?*Info = null;
@@ -122,7 +159,9 @@ pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
             },
             2 => switch (section) {
                 .importers => {
-                    selected = std.mem.eql(u8, key, importer);
+                    const path = try normalize(a, key);
+                    if (path.len > 0) try engine.checkPath(path);
+                    direct = (try importers.getOrPutValue(a, if (path.len == 0) "." else path, .empty)).value_ptr;
                     group = null;
                 },
                 .packages => info = (try packages.getOrPutValue(a, key, .{})).value_ptr,
@@ -133,7 +172,7 @@ pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
                 .other => {},
             },
             4 => switch (section) {
-                .importers => if (selected) {
+                .importers => if (direct != null) {
                     group = if (std.mem.eql(u8, key, "optionalDependencies")) true else if (std.mem.eql(u8, key, "dependencies") or std.mem.eql(u8, key, "devDependencies")) false else null;
                 },
                 .packages => if (info) |pkg| {
@@ -153,12 +192,12 @@ pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
                 .other => {},
             },
             6 => switch (section) {
-                .importers => dep_name = if (selected and group != null) key else null,
+                .importers => dep_name = if (direct != null and group != null) key else null,
                 .snapshots => if (group) |optional| try snapshot.?.deps.append(a, .{ .name = key, .ref = unquote(value), .optional = optional }),
                 else => {},
             },
             8 => if (section == .importers and std.mem.eql(u8, key, "version")) {
-                if (dep_name) |name| try direct.append(a, .{ .name = name, .ref = unquote(value), .optional = group.? });
+                if (dep_name) |name| try direct.?.append(a, .{ .name = name, .ref = unquote(value), .optional = group.? });
             },
             else => {},
         }
@@ -168,6 +207,8 @@ pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
     var downloads: std.ArrayList(Download) = .empty;
     var links: std.ArrayList(Link) = .empty;
     var names: std.ArrayList(Str) = .empty;
+    var ignore: std.ArrayList(Str) = .empty;
+    var members: std.ArrayList(Str) = .empty;
     var queue: std.ArrayList(Str) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -180,16 +221,24 @@ pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
             return key;
         }
     };
-    for (direct.items) |dep| {
-        const key = try Resolve.edge(a, &packages, dep) orelse continue;
-        const levels = std.mem.count(u8, dep.name, "/");
-        try links.append(a, .{
-            .path = try std.fmt.allocPrint(a, "node_modules/{s}", .{dep.name}),
-            .target = try up(a, levels, try std.fmt.allocPrint(a, ".pnpm/{s}/node_modules/{s}", .{ try flat(a, key), try packageName(release(key)) })),
-        });
-        try names.append(a, dep.name);
-        if ((try seen.getOrPut(a, key)).found_existing) continue;
-        try queue.append(a, key);
+    for (importers.keys(), importers.values()) |importer, deps| {
+        const base = try modules(a, importer);
+        try ignore.append(a, base);
+        if (!std.mem.eql(u8, importer, ".")) try members.append(a, importer);
+        for (deps.items) |dep| {
+            const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ base, dep.name });
+            // A workspace dependency links to the other member's directory.
+            if (std.mem.startsWith(u8, dep.ref, "link:")) {
+                const dir = if (std.mem.eql(u8, importer, ".")) dep.ref[5..] else try std.fmt.allocPrint(a, "{s}/{s}", .{ importer, dep.ref[5..] });
+                try links.append(a, .{ .path = path, .target = try relative(a, path, try normalize(a, dir)) });
+                continue;
+            }
+            const key = try Resolve.edge(a, &packages, dep) orelse continue;
+            try links.append(a, .{ .path = path, .target = try relative(a, path, try store(a, key)) });
+            if (std.mem.eql(u8, importer, ".")) try names.append(a, dep.name);
+            if ((try seen.getOrPut(a, key)).found_existing) continue;
+            try queue.append(a, key);
+        }
     }
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
@@ -197,12 +246,13 @@ pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
         const id = release(key);
         const name = try packageName(id);
         const pkg = packages.get(id) orelse return error.MissingPnpmPackage;
-        const dir = try std.fmt.allocPrint(a, "node_modules/.pnpm/{s}/node_modules", .{try flat(a, key)});
+        const own = try store(a, key);
+        const dir = own[0 .. own.len - name.len - 1];
         const tarball = pkg.tarball orelse try std.fmt.allocPrint(a, "https://registry.npmjs.org/{s}/-/{s}-{s}.tgz", .{
             name, name[if (std.mem.indexOfScalar(u8, name, '/')) |slash| slash + 1 else 0..], id[name.len + 1 ..],
         });
         try downloads.append(a, .{
-            .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }),
+            .path = own,
             .url = tarball,
             .integrity = pkg.integrity orelse return error.UnpinnedPnpmPackage,
         });
@@ -210,10 +260,8 @@ pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
         for (snap.deps.items) |dep| {
             if (std.mem.eql(u8, dep.name, name)) continue;
             const child = try Resolve.edge(a, &packages, dep) orelse continue;
-            try links.append(a, .{
-                .path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, dep.name }),
-                .target = try up(a, 2 + std.mem.count(u8, dep.name, "/"), try std.fmt.allocPrint(a, "{s}/node_modules/{s}", .{ try flat(a, child), try packageName(release(child)) })),
-            });
+            const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, dep.name });
+            try links.append(a, .{ .path = path, .target = try relative(a, path, try store(a, child)) });
             if ((try seen.getOrPut(a, child)).found_existing) continue;
             try queue.append(a, child);
         }
@@ -228,5 +276,5 @@ pub fn layout(a: Allocator, text: Str, importer: Str) !Layout {
             return std.mem.lessThan(u8, l.path, r.path);
         }
     }.lessThan);
-    return .{ .downloads = downloads.items, .links = links.items, .direct = names.items };
+    return .{ .downloads = downloads.items, .links = links.items, .ignore = ignore.items, .direct = names.items, .members = members.items };
 }
