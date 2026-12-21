@@ -11,6 +11,7 @@ const bootstrap_lock = switch (native) {
     .@"linux-x86_64" => "bootstrap.lock",
     .@"linux-aarch64" => "bootstrap-aarch64.lock",
     .@"linux-riscv64" => "bootstrap-riscv64.lock",
+    .@"windows-x86_64", .@"windows-aarch64" => unreachable,
 };
 
 const Workspace = struct {
@@ -354,7 +355,7 @@ const Resolver = struct {
 
     // A package can publish its build task as soon as its children have IDs.
     // The scheduler separately waits for their artifacts before running it.
-    fn publish(self: *Resolver, pkg: *Package) !void {
+    fn publish(self: *Resolver, pkg: *Package, root: *Package) !void {
         errdefer self.log.print("required by {s}\n", .{pkg.id}) catch {};
         const deps = try self.a.alloc(Str, pkg.children.len);
         const ids = try self.a.alloc(u32, deps.len);
@@ -367,7 +368,12 @@ const Resolver = struct {
         const scan = pkg.manifest.discover != null and pkg.state == .waiting;
         const index = self.tasks.items.len;
         const recipe = if (scan) pkg.manifest.discover.? else pkg.manifest.build;
-        try self.tasks.append(self.a, try pkg.task(self.a, recipe, scan, deps, self.target));
+        var task = try pkg.task(self.a, recipe, scan, deps, self.target);
+        // Dependencies keep their stable `result` name for artifact mounts.
+        if (pkg == root and !scan and (self.target == .@"windows-x86_64" or self.target == .@"windows-aarch64")) {
+            task.action.?.outputs = &.{.{ .name = "result.exe", .path = "result" }};
+        }
+        try self.tasks.append(self.a, task);
         try self.scheduler.append(self.tasks.items, ids, scan or !self.discovery_only);
         self.scanners[index] = if (scan) pkg else null;
         if (scan) {
@@ -510,7 +516,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
     try resolver.visit(root, 0);
     var head: usize = 0;
     while (true) {
-        while (head < resolver.ready.items.len) : (head += 1) try resolver.publish(resolver.ready.items[head]);
+        while (head < resolver.ready.items.len) : (head += 1) try resolver.publish(resolver.ready.items[head], root);
         if (root.state == .ready) break;
         const index = try scheduler.next(resolver.tasks.items) orelse return error.DependencyCycle;
         if (resolver.scanners[index]) |pkg| try resolver.discovered(pkg, scheduler.results[index].?);

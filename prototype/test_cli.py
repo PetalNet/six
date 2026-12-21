@@ -294,6 +294,23 @@ exec {shutil.which('bwrap')} "$@"
         self.cli('init', 'other', cwd=project, code=1)
         self.assertIn('cache hit sample@', self.cli('package', '--locked', cwd=project))
 
+    def test_windows_packages(self):
+        project = self.work / 'windows'
+        project.mkdir()
+        self.cli('init', 'sample', cwd=project)
+        lock = (project / 'six.lock').read_bytes()
+        for target, machine in [('windows-x86_64', 0x8664), ('windows-aarch64', 0xaa64)]:
+            log = self.cli('package', '--locked', '--target', target, cwd=project)
+            binary = project / log.split('artifact sample@0.1.0/result.exe: ')[1].splitlines()[0]
+            data = binary.read_bytes()
+            self.assertEqual(data[:2], b'MZ')
+            pe = int.from_bytes(data[60:64], 'little')
+            self.assertEqual(data[pe:pe+4], b'PE\0\0')
+            self.assertEqual(int.from_bytes(data[pe+4:pe+6], 'little'), machine)
+            warm = self.cli('package', '--frozen', '--target', target, cwd=project)
+            self.assertIn(f'cache hit sample@0.1.0: {binary.parent.relative_to(project)}', warm)
+        self.assertEqual((project / 'six.lock').read_bytes(), lock)
+
     def test_add_and_update(self):
         self.serve()
         root = self.work / 'packages/welcome/six.json'

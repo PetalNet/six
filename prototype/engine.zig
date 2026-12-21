@@ -7,12 +7,16 @@ pub const Platform = enum {
     @"linux-x86_64",
     @"linux-aarch64",
     @"linux-riscv64",
+    @"windows-x86_64",
+    @"windows-aarch64",
 
     pub fn triple(self: Platform) []const u8 {
         return switch (self) {
             .@"linux-x86_64" => "x86_64-linux-musl",
             .@"linux-aarch64" => "aarch64-linux-musl",
             .@"linux-riscv64" => "riscv64-linux-musl",
+            .@"windows-x86_64" => "x86_64-windows-gnu",
+            .@"windows-aarch64" => "aarch64-windows-gnu",
         };
     }
 };

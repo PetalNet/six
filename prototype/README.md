@@ -66,7 +66,7 @@ manifest and refreshing the entire lockfile. `six update` refreshes the same
 graph without editing the manifest, just like `six lock`. Neither command
 changes the registry digest.
 
-## Build Linux packages for another CPU
+## Cross-compile packages for Windows and Linux
 
 From the repository root, `bash prototype/run.sh package --locked` installs
 the executor and builds the example for the host. The package executor has
@@ -76,14 +76,20 @@ demo, self-build and full check suite require Linux x86-64.
 From `prototype/`, select a target for the package graph:
 
 ```sh
+.out/six package --locked --target windows-x86_64
+.out/six package --locked --target windows-aarch64
 .out/six package --locked --target linux-aarch64
 .out/six package --frozen --target linux-riscv64
 .out/six package --target linux-x86_64
 ```
 
+The Windows targets use Zig's bundled MinGW toolchain. Copy `result.exe`
+from the printed store directory to a matching Windows machine. Six itself
+requires a Linux host for bubblewrap, including when it builds Windows programs.
+
 Use a separate `"{target}"` argument in a build recipe, as in
-[welcome](packages/welcome/six.json). Six substitutes the Zig target triple
-(`aarch64-linux-musl`, `riscv64-linux-musl` or `x86_64-linux-musl`). The root
+[welcome](packages/welcome/six.json). Six substitutes the Zig target triple,
+such as `x86_64-windows-gnu` or `aarch64-linux-musl`. The root
 recipe must opt in for a foreign target. Dependencies without the placeholder
 stay native so data and build tools can be reused. Scanners always run on the
 host. Six does not run foreign executables or infer compiler flags.
