@@ -573,6 +573,24 @@ fi
         self.assertIn('building //app:generate', log)
         self.assertIn('cache hit //app:server', log)
 
+    def test_demo_groups(self):
+        self.serve()
+        log = self.cli('build', 'test')
+        report = self.work / log.split('artifact //app:test/test.txt: ')[1].splitlines()[0]
+        self.assertIn('ok: six-demo', report.read_text())
+        self.assertIn('cache hit //app:test', self.cli('build', 'test'))
+        log = self.cli('build', 'docs')
+        self.assertIn('cache hit //app:server', log)
+        docs = self.work / log.split('artifact //app:docs/README.md: ')[1].splitlines()[0]
+        self.assertIn('    HELLO FROM A DECLARED SOURCE INPUT', docs.read_text())
+        self.assertIn('cache hit //app:docs', self.cli('build', 'docs'))
+        (self.work / 'demo/src/main.rs').write_text('fn main() { println!("wrong"); }\n')
+        self.assertIn('unexpected demo output', self.cli('build', 'test', code=1))
+        self.assertEqual(list((self.out / 'store').glob('*/test.txt')), [report])
+        log = self.cli('build', 'docs')
+        changed = self.work / log.split('artifact //app:docs/README.md: ')[1].splitlines()[0]
+        self.assertIn('    wrong', changed.read_text())
+
     def test_plan_replacement_and_recovery(self):
         server = self.serve()
         original = self.plan.read_text()

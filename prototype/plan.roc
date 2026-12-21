@@ -27,7 +27,17 @@ server_action = |features| Cargo.binary({
 
 server = Build.task("//app:server", "runtime", server_action([]))
 
-docgen = Build.group("//tools:docgen", "docs", [])
+example = |group, report, inputs| Build.task(
+	"//app:${group}",
+	group,
+	Cargo.run({
+		root: "generator",
+		sources: [],
+		inputs: [Build.source("demo/example.rs", "src/main.rs"), Build.artifact(server, "six-demo", "six-demo")].concat(inputs),
+		args: [group, Build.output_path(report)],
+		outputs: [Build.output(report, report)],
+	}),
+)
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
@@ -94,7 +104,6 @@ plan = [
 	generate,
 	server,
 	Build.task("//app:probe", "probe", server_action(["probe"])),
-	docgen,
-	Build.group("//app:docs", "docs", [server, docgen]),
-	Build.group("//app:test", "test", [server]),
+	example("docs", "README.md", []),
+	example("test", "test.txt", [Build.source("demo/src/message.txt", "message.txt")]),
 ]

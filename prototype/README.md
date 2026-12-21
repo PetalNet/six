@@ -20,7 +20,8 @@ bash prototype/run.sh          # build or reuse the runtime binary
 bash prototype/run.sh self     # build six with six
 bash prototype/check.sh        # verify bootstrap, CLI contracts and native Cargo
 bash prototype/run.sh internal # run just the generator
-bash prototype/run.sh docs     # build server prerequisite; print docs task graph
+bash prototype/run.sh test     # run the demo and verify its output
+bash prototype/run.sh docs     # generate a Markdown usage example from the demo
 bash prototype/run.sh probe    # expected failure: undeclared private.txt
 cargo install --path prototype/demo --root /tmp/six-demo-install --offline
 # After building, build again without rebuilding the platform or executor:
@@ -308,8 +309,10 @@ The key includes the task/action specification, toolchain lockfile, a versioned
 execution policy, and framed bytes of each source or dependency artifact. A
 consumer hashes the **artifact bytes it uses**, not its producer's action key
 or unrelated graph nodes. Artifact inputs must name outputs of explicit
-prerequisites. No live host `/usr` is mounted. Docs and test tasks remain
-graph-only placeholders, **not** executed; this is not generated CI configuration.
+prerequisites. No live host `/usr` is mounted. Both `test` and `docs` run a
+private copy of the runtime binary in the sandbox. The test compares its output
+with the uppercased source and publishes `test.txt` on success. The docs action
+captures the actual output in a standalone `README.md`.
 
 [`demo`](demo/) remains a normal Cargo package. Its `probe` feature makes
 `build.rs` read `private.txt`. Native Cargo succeeds because the file exists;
@@ -335,7 +338,7 @@ non-deterministic tools still matter. Six trusts the checkout, local action stor
 and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
 on every run. Host tools run the trusted installer scripts during provisioning;
 build and discovery actions are filesystem- and network-isolated. There is no
-registry publishing, scoped lockfile, cross-compilation, real docs/test execution,
+registry publishing, scoped lockfile, cross-compilation,
 remote execution, OS activation, or CI emitter. Everything is Linux x86-64 only.
 
 Keep `.out` private. The advisory lock covers cooperating executors in one
