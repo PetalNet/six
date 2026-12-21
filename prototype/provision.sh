@@ -67,6 +67,24 @@ assemble() (
     case "${url##*/}" in
       zig-*.tar.xz|roc-*.tar.gz)
         tar -xf "$archive" -C "$root" --strip-components=1 ;;
+      *.deb)
+        # A Debian package, such as glibc for ARM64: its data member, read
+        # from the ar archive with coreutils alone.
+        [[ $(head -c 8 "$archive") == '!<arch>' ]] || { echo "not a Debian package: $archive" >&2; exit 1; }
+        offset=8
+        while :; do
+          header=$(dd if="$archive" iflag=skip_bytes,count_bytes skip="$offset" count=60 status=none)
+          (( ${#header} >= 58 )) || { echo "no data member in $archive" >&2; exit 1; }
+          member=${header:0:16} size=${header:48:10}
+          member=${member%% *} size=${size%% *}
+          [[ $size =~ ^[0-9]+$ ]] || exit 1
+          if [[ ${member%/} == data.tar.xz ]]; then
+            dd if="$archive" iflag=skip_bytes,count_bytes skip="$((offset + 60))" count="$size" bs=64K status=none |
+              tar -xJ -C "$root" --exclude=./usr/share
+            break
+          fi
+          offset=$((offset + 60 + size + size % 2))
+        done ;;
       *.pkg.tar.zst)
         # An Arch Linux package, such as glibc: its files without the package
         # metadata, headers or docs. glibc programs load /lib64's loader.

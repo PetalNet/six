@@ -1,0 +1,6 @@
+8cfd5a8b9afae5a2e0bd86b0148ca31d2589c0ea669c2d0b11c132e35d90ed68 https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-arm64.tar.xz
+9b25c7c2aaa9328b2cfd92b47cc48b24631bfdff0c61afe05cba937911fcf239 https://snapshot.debian.org/archive/debian/20250308T025545Z/pool/main/g/glibc/libc6_2.36-9%2Bdeb12u10_arm64.deb
+576926b283613db80168ddf76380a3bd877602778cf0d226caa7bfbfa71eacf3 https://snapshot.debian.org/archive/debian/20250415T025012Z/pool/main/g/gcc-12/libgcc-s1_12.2.0-14%2Bdeb12u1_arm64.deb
+26e138c677a985775331373828a6c286c551ff397cb735d00e2383cb273d1cb2 https://snapshot.debian.org/archive/debian/20250415T025012Z/pool/main/g/gcc-12/libstdc%2B%2B6_12.2.0-14%2Bdeb12u1_arm64.deb
+71d53cd568d014bf71fa3f76819ddcd68d4f2ec5d9e9203e8ad4dd44667b9e9f https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64/musl-1.2.5-r4.apk
+fbf0585c77cc323e3cb9440ebfba4316fad0c4e9f95d960a5441fc5b76f1fc91 https://dl-cdn.alpinelinux.org/alpine/v3.20/main/aarch64/busybox-1.36.1-r31.apk

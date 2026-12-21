@@ -10,6 +10,8 @@ const Str = []const u8;
 const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
 const native = std.meta.stringToEnum(engine.Platform, engine.native).?;
+/// The CPU sandboxes run binaries for: the host's.
+const host_cpu: pnpm.Cpu = if (builtin.cpu.arch == .aarch64) .arm64 else .x64;
 const bootstrap_lock = switch (native) {
     .@"linux-x86_64" => "bootstrap.lock",
     .@"linux-aarch64" => "bootstrap-aarch64.lock",
@@ -390,6 +392,9 @@ const Package = struct {
     height: usize = 1,
     build_id: u32 = undefined,
     entry: ?Lock.Entry = null,
+    /// The downloads on the other CPU, which six.lock records too, when a
+    /// pnpm layout makes them differ.
+    other_downloads: ?[]const Download = null,
     /// Dependencies from a pnpm lockfile that may add `node_modules/.bin` links.
     bins: []const pnpm.Bin = &.{},
     /// `node_modules/.bin` scripts computed from `bins`.
@@ -494,7 +499,7 @@ const Package = struct {
             .target = @tagName(output),
             .deps = deps,
             .action = .{
-                .toolchain = if (std.mem.eql(u8, recipe.toolchain, "bootstrap.lock")) bootstrap_lock else recipe.toolchain,
+                .toolchain = if (std.mem.eql(u8, recipe.toolchain, "bootstrap.lock")) bootstrap_lock else try hostLock(io, a, recipe.toolchain),
                 .argv = argv,
                 .env = recipe.env,
                 .inputs = inputs.items,
@@ -518,7 +523,11 @@ const Lock = struct {
         id: Str,
         path: Str,
         dependencies: []const Str,
+        /// The downloads on x86-64 hosts.
         downloads: ?[]const Download = null,
+        /// The downloads on ARM64 hosts when they differ, such as a pnpm
+        /// layout's native packages.
+        aarch64: ?[]const Download = null,
     };
 };
 
@@ -627,7 +636,7 @@ const Resolver = struct {
                 const at = std.mem.indexOfScalar(u8, id, '@') orelse return error.StaleLock;
                 if (try pkg.pinned_deps.fetchPut(self.a, id[0..at], id) != null) return error.StaleLock;
             }
-            const locked = p.downloads orelse &.{};
+            const locked = (if (host_cpu == .arm64) p.aarch64 orelse p.downloads else p.downloads) orelse &.{};
             if (!pkg.derived) {
                 if (locked.len != downloads.len) return error.StaleLock;
                 for (locked, downloads) |old, d| if (!old.same(d)) return error.StaleLock;
@@ -683,8 +692,13 @@ const Resolver = struct {
             return;
         }
         if (pkg.pin) |p| if (p.dependencies.len != deps.len) return error.StaleLock;
-        const downloads = pkg.manifest.downloads;
-        pkg.entry = .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps, .downloads = if (downloads.len == 0 or pkg.derived) null else downloads };
+        const here = pkg.manifest.downloads;
+        const other = pkg.other_downloads orelse here;
+        const x64, const arm64 = if (host_cpu == .arm64) .{ other, here } else .{ here, other };
+        const same = x64.len == arm64.len and for (x64, arm64) |l, r| {
+            if (!l.same(r)) break false;
+        } else true;
+        pkg.entry = .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps, .downloads = if (x64.len == 0 or pkg.derived) null else x64, .aarch64 = if (same or pkg.derived) null else arm64 };
         pkg.build_id = @intCast(index);
         pkg.state = .ready;
         for (pkg.parents.items) |parent| {
@@ -839,30 +853,52 @@ fn layoutOptions(io: std.Io, a: Allocator, root: Str, libc: pnpm.Libc) !pnpm.Opt
 /// official nodejs.org build, musl for the unofficial musl build or when no
 /// toolchain pins Node. The recipes of a package share one `node_modules`, so
 /// they must agree.
-fn nodeLibc(io: std.Io, a: Allocator, manifest: Manifest) !pnpm.Libc {
+fn nodeLibc(io: std.Io, a: Allocator, manifest: Manifest, cpu: pnpm.Cpu) !pnpm.Libc {
     var found: ?pnpm.Libc = null;
     var recipes: std.ArrayList(Recipe) = .empty;
     try recipes.append(a, manifest.build);
     if (manifest.tasks) |tasks| try recipes.appendSlice(a, tasks.map.values());
     for (recipes.items) |recipe| {
-        const libc = toolchainLibc(io, a, recipe.toolchain) orelse continue;
+        const libc = try toolchainLibc(io, a, try lockFor(io, a, recipe.toolchain, cpu)) orelse continue;
         if (found != null and found.? != libc) return error.MixedNodeLibc;
         found = libc;
     }
     return found orelse .musl;
 }
 
-fn toolchainLibc(io: std.Io, a: Allocator, lock: Str) ?pnpm.Libc {
+fn toolchainLibc(io: std.Io, a: Allocator, lock: Str) !?pnpm.Libc {
     const text = std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024)) catch return null;
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     while (lines.next()) |line| {
         const url = line[(std.mem.lastIndexOfScalar(u8, line, ' ') orelse continue) + 1 ..];
         const file = url[(std.mem.lastIndexOfScalar(u8, url, '/') orelse continue) + 1 ..];
         if (!std.mem.startsWith(u8, file, "node-v")) continue;
-        if (std.mem.endsWith(u8, file, "-linux-x64-musl.tar.xz")) return .musl;
-        if (std.mem.endsWith(u8, file, "-linux-x64.tar.xz")) return .glibc;
+        for ([_]Str{ "x64", "arm64" }) |cpu| {
+            if (std.mem.endsWith(u8, file, try std.fmt.allocPrint(a, "-linux-{s}-musl.tar.xz", .{cpu}))) return .musl;
+            if (std.mem.endsWith(u8, file, try std.fmt.allocPrint(a, "-linux-{s}.tar.xz", .{cpu}))) return .glibc;
+        }
     }
     return null;
+}
+
+/// The toolchain lock that stands for `lock` on `cpu`: on ARM64, its
+/// `-aarch64` sibling, such as node-aarch64.lock, when the workspace has one.
+fn lockFor(io: std.Io, a: Allocator, lock: Str, cpu: pnpm.Cpu) !Str {
+    if (cpu != .arm64 or !std.mem.endsWith(u8, lock, ".lock")) return lock;
+    const sibling = try std.fmt.allocPrint(a, "{s}-aarch64.lock", .{lock[0 .. lock.len - ".lock".len]});
+    std.Io.Dir.cwd().access(io, sibling, .{}) catch return lock;
+    return sibling;
+}
+
+/// The toolchain an action on this host runs. An x86-64 Node lock without an
+/// ARM64 sibling fails on ARM64; `six import pnpm` adds the sibling.
+fn hostLock(io: std.Io, a: Allocator, lock: Str) !Str {
+    const found = try lockFor(io, a, lock, host_cpu);
+    if (host_cpu == .arm64 and found.ptr == lock.ptr and try toolchainLibc(io, a, lock) != null) {
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024));
+        if (std.mem.indexOf(u8, text, "-linux-x64") != null) return error.MissingAarch64NodeLock;
+    }
+    return found;
 }
 
 /// The major version of the pnpm that `root`'s `packageManager` pins.
@@ -896,19 +932,35 @@ const Projects = struct {
     }
 };
 
+/// Points a layout's downloads at their patches and local tarballs.
+fn pnpmDownloads(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, found: pnpm.Layout, prefix: Str, downloads: []Download) !void {
+    try patchPaths(io, a, log, pkg, found, prefix, downloads);
+    for (downloads) |*d| if (std.mem.startsWith(u8, d.url, "file:")) {
+        // six.lock records this path, so it uses `/` on every host.
+        d.url = if (std.mem.eql(u8, pkg.dir, ".")) d.url else try std.fmt.allocPrint(a, "file:{s}/{s}", .{ pkg.dir, d.url[5..] });
+    };
+}
+
 /// Extends a manifest with its pnpm lockfile's layout, relative to the lockfile.
 fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: Str) !pnpm.Layout {
     errdefer log.print("while reading {s}\n", .{lock}) catch {};
     try engine.requireRegular(io, lock);
     const prefix = std.fs.path.dirnamePosix(pkg.manifest.pnpm.?) orelse "";
     const root = try pkg.local(a, if (prefix.len == 0) "." else prefix);
-    const found = try pnpm.layout(a, try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = root }, try layoutOptions(io, a, root, try nodeLibc(io, a, pkg.manifest)));
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, lock, a, .limited(64 * 1024 * 1024));
+    const projects = Projects{ .io = io, .a = a, .root = root };
+    var options = try layoutOptions(io, a, root, try nodeLibc(io, a, pkg.manifest, host_cpu));
+    options.cpu = host_cpu;
+    const found = try pnpm.layout(a, text, projects, options);
     const downloads, const links, const copies, const ignore, pkg.bins = try convert(a, found, prefix);
-    try patchPaths(io, a, log, pkg, found, prefix, downloads);
-    for (downloads) |*d| if (std.mem.startsWith(u8, d.url, "file:")) {
-        // six.lock records this path, so it uses `/` on every host.
-        d.url = if (std.mem.eql(u8, pkg.dir, ".")) d.url else try std.fmt.allocPrint(a, "file:{s}/{s}", .{ pkg.dir, d.url[5..] });
-    };
+    try pnpmDownloads(io, a, log, pkg, found, prefix, downloads);
+    // The other CPU's native packages, so one six.lock serves both hosts.
+    options.cpu = if (host_cpu == .arm64) .x64 else .arm64;
+    options.libc = try nodeLibc(io, a, pkg.manifest, options.cpu);
+    const other = try pnpm.layout(a, text, projects, options);
+    const other_downloads = (try convert(a, other, prefix))[0];
+    try pnpmDownloads(io, a, log, pkg, other, prefix, other_downloads);
+    pkg.other_downloads = try std.mem.concat(a, Download, &.{ pkg.manifest.downloads, other_downloads });
     // pnpm 11 moved to npm-packlist 10's rules and pnpm 12 to its own port;
     // without a pin, Six follows current pnpm.
     const major = pnpmMajor(io, a, root) orelse 12;
@@ -944,13 +996,15 @@ fn withPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, pkg: *Package, lock: 
     var encoded: [std.base64.standard.Encoder.calcSize(64)]u8 = undefined;
     const modules = if (prefix.len == 0) "node_modules" else try std.fs.path.join(a, &.{ prefix, "node_modules" });
     const path = try std.fmt.allocPrint(a, "{s}/.six/pnpm", .{modules});
-    manifest.downloads = try std.mem.concat(a, Download, &.{ manifest.downloads, &.{.{
+    const tool: Download = .{
         .path = path,
         .url = try std.fmt.allocPrint(a, "https://registry.npmjs.org/pnpm/-/pnpm-{s}.tgz", .{version}),
         .integrity = try std.fmt.allocPrint(a, "sha512-{s}", .{std.base64.standard.Encoder.encode(&encoded, &digest)}),
         .unpack = "tar.gz",
         .strip = 1,
-    }} });
+    };
+    manifest.downloads = try std.mem.concat(a, Download, &.{ manifest.downloads, &.{tool} });
+    pkg.other_downloads = try std.mem.concat(a, Download, &.{ pkg.other_downloads.?, &.{tool} });
     pkg.bins = try std.mem.concat(a, pnpm.Bin, &.{ pkg.bins, &.{.{ .modules = modules, .package = path }} });
     return found;
 }
@@ -1353,25 +1407,38 @@ fn shimScript(io: std.Io, a: Allocator, host: Str, relative: Str) !?Str {
     return try std.fmt.allocPrint(a, "#!/bin/sh\nexec {s}{s}\"$(dirname \"$0\")/{s}\" \"$@\"\n", .{ interpreter, sep, relative });
 }
 
-/// The embedded node.lock, or node-glibc.lock for glibc, with Node replaced
-/// by the exact version a `.nvmrc` or `.node-version` names, pinned by its
-/// published SHA-256.
-fn nodeLock(io: std.Io, a: Allocator, log: *std.Io.Writer, libc: pnpm.Libc) !Str {
-    const embedded = switch (libc) {
-        .musl => @embedFile("node.lock"),
-        .glibc => @embedFile("node-glibc.lock"),
+/// The embedded lock for Node with `libc` on `cpu`, such as node.lock or
+/// node-glibc-aarch64.lock, with Node replaced by the exact version a
+/// `.nvmrc` or `.node-version` names, pinned by its published SHA-256. Null
+/// when no ARM64 build of that version exists, which only ARM64 hosts need.
+fn nodeLock(io: std.Io, a: Allocator, log: *std.Io.Writer, libc: pnpm.Libc, cpu: pnpm.Cpu) !?Str {
+    const name = if (cpu == .x64) "node.lock" else "node-aarch64.lock";
+    const embedded = switch (cpu) {
+        .x64 => switch (libc) {
+            .musl => @embedFile("node.lock"),
+            .glibc => @embedFile("node-glibc.lock"),
+        },
+        .arm64 => switch (libc) {
+            .musl => @embedFile("node-aarch64.lock"),
+            .glibc => @embedFile("node-glibc-aarch64.lock"),
+        },
     };
     const cwd = std.Io.Dir.cwd();
     const file, const pinned = for ([_]Str{ ".nvmrc", ".node-version" }) |file| {
         const text = cwd.readFileAlloc(io, file, a, .limited(256)) catch continue;
         break .{ file, std.mem.trim(u8, text, " \t\r\n") };
-    } else return embedded;
+    } else {
+        // unofficial-builds has no ARM64 musl build of Node 22 before 22.21.1.
+        if (cpu == .arm64) try log.print("{s} pins Node {s}\n", .{ name, if (libc == .musl) "22.21.1, the first musl build of Node 22 for ARM64" else "22.12.0" });
+        return embedded;
+    };
     const version = if (std.mem.startsWith(u8, pinned, "v")) pinned[1..] else pinned;
     if (std.mem.count(u8, version, ".") != 2) return embedded;
     _ = parseVersion(version) catch return embedded;
+    const arch = @tagName(cpu);
     const tarball, const url = switch (libc) {
-        .musl => .{ try std.fmt.allocPrint(a, "node-v{s}-linux-x64-musl.tar.xz", .{version}), try std.fmt.allocPrint(a, "https://unofficial-builds.nodejs.org/download/release/v{s}/", .{version}) },
-        .glibc => .{ try std.fmt.allocPrint(a, "node-v{s}-linux-x64.tar.xz", .{version}), try std.fmt.allocPrint(a, "https://nodejs.org/dist/v{s}/", .{version}) },
+        .musl => .{ try std.fmt.allocPrint(a, "node-v{s}-linux-{s}-musl.tar.xz", .{ version, arch }), try std.fmt.allocPrint(a, "https://unofficial-builds.nodejs.org/download/release/v{s}/", .{version}) },
+        .glibc => .{ try std.fmt.allocPrint(a, "node-v{s}-linux-{s}.tar.xz", .{ version, arch }), try std.fmt.allocPrint(a, "https://nodejs.org/dist/v{s}/", .{version}) },
     };
     try cwd.createDirPath(io, ".out");
     const tmp = ".out/SHASUMS256.txt";
@@ -1388,13 +1455,17 @@ fn nodeLock(io: std.Io, a: Allocator, log: *std.Io.Writer, libc: pnpm.Libc) !Str
         const sum = fields.next() orelse continue;
         if (std.mem.eql(u8, fields.next() orelse continue, tarball) and sum.len == 64) break sum;
     } else {
+        if (cpu == .arm64) {
+            try log.print("no checksum for {s} at {s}, so ARM64 hosts have no {s}\n", .{ tarball, url, name });
+            return null;
+        }
         try log.print("no checksum for {s} at {s}; write node.lock by hand\n", .{ tarball, url });
         return error.NodeVersionUnavailable;
     };
     for (checksum) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.NodeVersionUnavailable;
     const rest = embedded[std.mem.indexOfScalar(u8, embedded, '\n').? + 1 ..];
-    try log.print("node.lock pins Node {s} from {s}\n", .{ version, file });
-    return std.fmt.allocPrint(a, "{s} {s}{s}\n{s}", .{ checksum, url, tarball, rest });
+    try log.print("{s} pins Node {s} from {s}\n", .{ name, version, file });
+    return try std.fmt.allocPrint(a, "{s} {s}{s}\n{s}", .{ checksum, url, tarball, rest });
 }
 
 /// Points the `six.json` package here at `pnpm-lock.yaml`, so its npm packages
@@ -1404,13 +1475,21 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, glibc: bool) !v
     const cwd = std.Io.Dir.cwd();
     try engine.requireRegular(io, "pnpm-lock.yaml");
     // An existing node.lock decides; --glibc only writes a new one.
-    const pinned = toolchainLibc(io, a, "node.lock");
+    const pinned = try toolchainLibc(io, a, "node.lock");
     if (glibc and pinned == .musl) {
         try log.print("node.lock pins Node's musl build; remove it to import with --glibc\n", .{});
         return error.NodeLibcPinned;
     }
     const libc: pnpm.Libc = pinned orelse if (glibc) .glibc else .musl;
-    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = "." }, try layoutOptions(io, a, ".", libc));
+    if (try toolchainLibc(io, a, "node-aarch64.lock")) |arm| if (arm != libc) {
+        try log.print("node.lock and node-aarch64.lock pin Node for different C libraries\n", .{});
+        return error.MixedNodeLibc;
+    };
+    const found = try pnpm.layout(a, try cwd.readFileAlloc(io, "pnpm-lock.yaml", a, .limited(64 * 1024 * 1024)), Projects{ .io = io, .a = a, .root = "." }, opts: {
+        var options = try layoutOptions(io, a, ".", libc);
+        options.cpu = host_cpu;
+        break :opts options;
+    });
     var manifest = if (cwd.access(io, "six.json", .{})) |_| try readJson(Manifest, io, a, log, "six.json") else |_| blk: {
         const Info = struct { name: Str = "app", version: Str = "0.0.0", scripts: ?std.json.Value = null };
         const info = std.json.parseFromSliceLeaky(Info, a, try cwd.readFileAlloc(io, "package.json", a, .limited(1024 * 1024)), .{ .ignore_unknown_fields = true }) catch Info{};
@@ -1424,7 +1503,7 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, glibc: bool) !v
         // Every top-level entry that .gitignore does not name, so configs
         // such as tsdown.config.ts reach the build. `dist` is its output.
         var skip: std.ArrayList(Str) = .empty;
-        try skip.appendSlice(a, &.{ ".git", ".out", "node_modules", "dist", "six.json", "six.lock", "node.lock" });
+        try skip.appendSlice(a, &.{ ".git", ".out", "node_modules", "dist", "six.json", "six.lock", "node.lock", "node-aarch64.lock" });
         const gitignore = cwd.readFileAlloc(io, ".gitignore", a, .limited(1024 * 1024)) catch "";
         var patterns = std.mem.tokenizeAny(u8, gitignore, "\r\n");
         while (patterns.next()) |line| {
@@ -1494,7 +1573,8 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer, glibc: bool) !v
     defer staged.deinit(io);
     try staged.file.writeStreamingAll(io, try jsonBytes(a, manifest));
     try staged.replace(io);
-    if (cwd.access(io, "node.lock", .{})) |_| {} else |_| try create(io, "node.lock", try nodeLock(io, a, log, libc));
+    if (cwd.access(io, "node.lock", .{})) |_| {} else |_| try create(io, "node.lock", (try nodeLock(io, a, log, libc, .x64)).?);
+    if (cwd.access(io, "node-aarch64.lock", .{})) |_| {} else |_| if (try nodeLock(io, a, log, libc, .arm64)) |bytes| try create(io, "node-aarch64.lock", bytes);
     try ignoreStore(io, a);
     try log.print("six.json now reads pnpm-lock.yaml: {d} npm packages and {d} links; run six lock\n", .{ found.downloads.len, found.links.len });
 }

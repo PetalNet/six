@@ -113,7 +113,19 @@ ld-linux-x86-64.so.2". `six import pnpm --glibc` writes `node.lock` from
 libstdc++ from pinned Arch Linux packages, and busybox, so no host library
 reaches the sandbox. Optional packages then follow glibc, and every action
 keys apart from its musl counterpart. An existing `node.lock` decides the C
-library; remove it to switch. The lockfile stays the source of truth: after `pnpm add` or
+library; remove it to switch.
+
+On an ARM64 Linux host, or ARM64 WSL2, actions run ARM64 Node from
+`node-aarch64.lock`, which the import writes beside `node.lock` for the same
+C library. It copies Six's `node-aarch64.lock` (Node 22.21.1, the first musl
+build of Node 22 for ARM64) or `node-glibc-aarch64.lock` (Node 22.12.0 with
+glibc 2.36, libgcc and libstdc++ from pinned Debian 12 packages). Any toolchain lock
+`NAME.lock` has an ARM64 sibling `NAME-aarch64.lock`, and an x86-64 Node lock
+without one fails with `MissingAarch64NodeLock` on ARM64. The layout then
+picks ARM64 native packages, and `six lock` records them in `six.lock` beside
+the x86-64 downloads when they differ, so one `six.lock` serves both hosts and
+x86-64 keys stay as they were. A `six.lock` without ARM64 entries needs
+`six lock` once before an ARM64 host can use it. The lockfile stays the source of truth: after `pnpm add` or
 `pnpm update`, run `six lock`, and `--locked` rejects a lockfile that changed
 since.
 

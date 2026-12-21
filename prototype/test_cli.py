@@ -501,12 +501,13 @@ class Six(unittest.TestCase):
         self.assertIn('UnsupportedPnpmLockVersion', self.cli('import', 'pnpm', cwd=project, code=1))
 
     def test_pnpm_glibc(self):
-        # A native package built for each C library, as napi-rs and DuckDB publish them.
+        # A native package built for each CPU and C library, as napi-rs and DuckDB publish them.
         files = {}
         _, env, base, _ = self.https(files)
         packages, lines = {'n@1.0.0': ''}, []
         for libc in ['musl', 'glibc']:
             packages[f'n-{libc}@1.0.0'] = f"\n    os: [linux]\n    cpu: [x64]\n    libc: [{libc}]"
+            packages[f'n-arm64-{libc}@1.0.0'] = f"\n    os: [linux]\n    cpu: [arm64]\n    libc: [{libc}]"
         for release, meta in packages.items():
             data = io.BytesIO()
             with tarfile.open(fileobj=data, mode='w:gz') as tar:
@@ -535,8 +536,16 @@ class Six(unittest.TestCase):
 
               n@1.0.0:
                 optionalDependencies:
+                  n-arm64-glibc: 1.0.0
+                  n-arm64-musl: 1.0.0
                   n-glibc: 1.0.0
                   n-musl: 1.0.0
+
+              n-arm64-glibc@1.0.0:
+                optional: true
+
+              n-arm64-musl@1.0.0:
+                optional: true
 
               n-glibc@1.0.0:
                 optional: true
@@ -551,22 +560,46 @@ class Six(unittest.TestCase):
             'mkdir -p dist && { ls node_modules/.pnpm; node -p "process.report.getReport().header.glibcVersionRuntime"; } > dist/out.txt'}}))
         subprocess.run(['git', 'init', '-q', project], check=True)
 
-        def build(*flags):
-            (project / 'node.lock').unlink(missing_ok=True)
-            self.cli('import', 'pnpm', *flags, cwd=project)
-            self.cli('lock', cwd=project, env=env)
-            log = self.cli('package', '--locked', cwd=project, env=env)
+        def result(log):
             found = re.search(r'^(?:artifact|cache hit) glibc@1.0.0(?:/result)?: (\S+?)(?:/result)?$', log, re.M)
             return found[1], (project / found[1] / 'result/out.txt').read_text()
+
+        # ARM64 hosts run the same six.lock under qemu-user when it is registered.
+        emulated = Path('/proc/sys/fs/binfmt_misc/qemu-aarch64').exists()
+        arm = self.out / 'six-aarch64'
+        if emulated:
+            subprocess.run([ROOT / '.out/zig', 'build-exe', 'executor.zig', '-target', 'aarch64-linux-musl', '-O', 'ReleaseSafe',
+                            f'-femit-bin={arm}'], cwd=ROOT, check=True)
+
+        def build(*flags):
+            for name in ['node.lock', 'node-aarch64.lock']:
+                (project / name).unlink(missing_ok=True)
+            self.cli('import', 'pnpm', *flags, cwd=project)
+            self.cli('lock', cwd=project, env=env)
+            entry = json.loads((project / 'six.lock').read_text())['packages'][0]
+            self.assertEqual([[d['path'].split('/')[2] for d in entry[key]] for key in ['downloads', 'aarch64']],
+                             [[f'n-{flags and "glibc" or "musl"}@1.0.0', 'n@1.0.0'], [f'n-arm64-{flags and "glibc" or "musl"}@1.0.0', 'n@1.0.0']])
+            x64 = result(self.cli('package', '--locked', cwd=project, env=env))
+            if not emulated:
+                return x64, None
+            run = subprocess.run([arm, 'package', '--locked'], cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+            self.assertEqual(run.returncode, 0, run.stdout)
+            return x64, result(run.stdout)
         # The glibc toolchain runs the official Node build on its own pinned
         # glibc and lays out the glibc package instead of the musl one.
-        glibc = build('--glibc')
-        self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node-glibc.lock').read_bytes())
+        glibc, arm_glibc = build('--glibc')
+        for name, embedded in [('node.lock', 'node-glibc.lock'), ('node-aarch64.lock', 'node-glibc-aarch64.lock')]:
+            self.assertEqual((project / name).read_bytes(), (ROOT / embedded).read_bytes())
         self.assertEqual(glibc[1], 'n-glibc@1.0.0\nn@1.0.0\nnode_modules\n2.44\n')
-        musl = build()
-        self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node.lock').read_bytes())
+        musl, arm_musl = build()
+        for name in ['node.lock', 'node-aarch64.lock']:
+            self.assertEqual((project / name).read_bytes(), (ROOT / name).read_bytes())
         self.assertEqual(musl[1], 'n-musl@1.0.0\nn@1.0.0\nnode_modules\nundefined\n')
         self.assertNotEqual(glibc[0], musl[0])
+        if emulated:
+            self.assertEqual(arm_glibc[1], 'n-arm64-glibc@1.0.0\nn@1.0.0\nnode_modules\n2.36\n')
+            self.assertEqual(arm_musl[1], 'n-arm64-musl@1.0.0\nn@1.0.0\nnode_modules\nundefined\n')
+            self.assertEqual(len({glibc[0], musl[0], arm_glibc[0], arm_musl[0]}), 4)
         # An existing node.lock decides the C library.
         self.assertIn('node.lock pins Node\'s musl build; remove it to import with --glibc', self.cli('import', 'pnpm', '--glibc', cwd=project, code=1))
 

@@ -36,6 +36,8 @@ pub const Layout = struct {
 pub const Edge = struct { from: Str, to: Str };
 
 pub const Libc = enum { musl, glibc };
+/// npm's names for the CPUs actions run on.
+pub const Cpu = enum { x64, arm64 };
 
 const Dep = struct { name: Str, ref: Str, optional: bool, dev: bool = false };
 const Info = struct { integrity: ?Str = null, tarball: ?Str = null, directory: ?Str = null, supported: bool = true, bin: bool = false };
@@ -153,9 +155,10 @@ pub const Options = struct {
     /// Since pnpm 12, a store entry's `node_modules/.bin` also holds the
     /// package's own executables.
     own_bins: bool = true,
-    /// The C library of the Node build actions run on Linux x86-64, which
-    /// decides the optional native packages.
+    /// The C library and CPU of the Node build actions run on, which decide
+    /// the optional native packages.
     libc: Libc = .musl,
+    cpu: Cpu = .x64,
     /// `hoist-pattern`: names linked in `node_modules/.pnpm/node_modules`,
     /// or null when `hoist` is false.
     private: ?[]const Str = &.{"*"},
@@ -295,7 +298,7 @@ fn wildcard(pattern: Str, name: Str) bool {
 /// pnpm hoists like a dependency.
 pub fn layout(a: Allocator, text: Str, projects: anytype, settings: Options) !Layout {
     const own_bins = settings.own_bins;
-    const platform = .{ .os = "linux", .cpu = "x64", .libc = @tagName(settings.libc) };
+    const platform = .{ .os = "linux", .cpu = @tagName(settings.cpu), .libc = @tagName(settings.libc) };
     var packages: std.StringHashMapUnmanaged(Info) = .empty;
     var snapshots: std.StringHashMapUnmanaged(Snapshot) = .empty;
     var importers: std.StringArrayHashMapUnmanaged(std.ArrayList(Dep)) = .empty;
