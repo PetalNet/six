@@ -1,5 +1,6 @@
 """Exercise the installed executor against isolated workspaces and empty stores."""
 
+import base64
 import hashlib
 import http.server
 import io
@@ -245,6 +246,38 @@ class Six(unittest.TestCase):
             (project / 'tool/six.json').write_text(json.dumps(manifest))
             self.assertIn(error, self.cli('package', cwd=project, env=env, code=1))
             self.assertFalse((project / f'.out/sources/{download["sha256"]}-1').exists())
+
+    def test_root_package_with_integrity(self):
+        data = b'const char *message = "pinned by integrity";\n'
+        files = {'/message.h': data}
+        _, env, base, requests = self.https(files)
+        project = self.work / 'single'
+        (project / 'src/deep').mkdir(parents=True)
+        subprocess.run(['git', 'init', '-q', project], check=True)
+        shutil.copy(ROOT / 'bootstrap.lock', project)
+        (project / 'src/main.c').write_text('#include <stdio.h>\n#include "message.h"\nint main(void) { puts(message); }\n')
+        sri = 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode()
+        manifest = {'name': 'single', 'version': '1.0.0',
+                    'downloads': [{'path': 'include/message.h', 'url': base + '/message.h', 'integrity': sri}],
+                    'build': {'toolchain': 'bootstrap.lock', 'sources': ['src', 'include'],
+                              'env': [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}],
+                              'argv': ['/zig', 'cc', '-target', 'x86_64-linux-musl', '-Iinclude', 'src/main.c', '-o', '/tmp/out/result']}}
+        (project / 'six.json').write_text(json.dumps(manifest))
+        self.cli('lock', cwd=project / 'src/deep', env=env)
+        lock = json.loads((project / 'six.lock').read_text())
+        self.assertEqual([(p['id'], p['path'], p['downloads'][0]['integrity']) for p in lock['packages']], [('single@1.0.0', '.', sri)])
+        log = self.cli('package', '--frozen', cwd=project / 'src')
+        binary = project / log.split('artifact single@1.0.0/result: ')[1].splitlines()[0]
+        self.assertEqual(subprocess.check_output([binary]), b'pinned by integrity\n')
+        self.assertEqual(requests, ['/message.h'])
+
+        files['/message.h'] = data.replace(b'pinned', b'swapped')
+        shutil.rmtree(project / '.out/sources')
+        self.assertIn('SourceChecksumMismatch', self.cli('package', cwd=project, env=env, code=1))
+        for bad in [sri[:-4] + '====', 'sha384-' + sri[7:], sri.replace('sha512-', 'sha512-!')]:
+            manifest['downloads'][0]['integrity'] = bad
+            (project / 'six.json').write_text(json.dumps(manifest))
+            self.assertIn('InvalidChecksum', self.cli('package', cwd=project, env=env, code=1))
 
     def test_https_sources(self):
         payload = b'"from HTTPS"\n'

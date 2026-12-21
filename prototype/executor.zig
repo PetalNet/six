@@ -474,7 +474,8 @@ fn exists(io: std.Io, path: []const u8) !bool {
 extern "kernel32" fn SetCurrentDirectoryW(path: [*:0]const u16) callconv(.winapi) i32;
 
 // Resolve once before connecting or taking the store lock, while single-threaded.
-// A member's six.json describes a package, not an independent workspace.
+// A member's six.json describes a package, not an independent workspace,
+// unless it sits at the repository root: then it is a one-package workspace.
 fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
     const start = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(start);
@@ -482,7 +483,8 @@ fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
     while (true) {
         if (control and try exists(io, socket_path)) return;
         if (try exists(io, "plan.roc")) return;
-        if (try exists(io, "six.json")) {
+        const package = try exists(io, "six.json");
+        if (package) {
             try engine.requireRegular(io, "six.json");
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "six.json", gpa, .limited(1024 * 1024));
             defer gpa.free(bytes);
@@ -492,7 +494,11 @@ fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
             if (json.value.object.contains("root")) return;
             if (!json.value.object.contains("name")) return error.InvalidManifest;
         }
-        if (try exists(io, ".git") or std.mem.eql(u8, std.fs.path.basename(path), ".out")) break;
+        if (try exists(io, ".git")) {
+            if (package) return;
+            break;
+        }
+        if (std.mem.eql(u8, std.fs.path.basename(path), ".out")) break;
         path = std.fs.path.dirname(path) orelse break;
         if (windows) {
             const parent = try std.unicode.wtf8ToWtf16LeAllocZ(gpa, path);

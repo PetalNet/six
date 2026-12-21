@@ -50,31 +50,55 @@ const Manifest = struct {
 const Download = struct {
     path: Str,
     url: Str,
-    sha256: Str,
+    /// Exactly one pin: lowercase hex SHA-256, or npm's `sha512-<base64>` integrity.
+    sha256: ?Str = null,
+    integrity: ?Str = null,
     /// "tar.gz": after verifying the archive, mount its files as a tree.
     unpack: ?Str = null,
     /// Leading path components to drop from each archive entry.
     strip: ?u8 = null,
 
+    /// Names the pinned bytes: the SHA-256 hex digest, or `sha512-` and hex.
+    fn key(self: Download, a: Allocator) !Str {
+        if (self.sha256) |hex| {
+            if (self.integrity != null or hex.len != 64) return error.InvalidChecksum;
+            for (hex) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidChecksum;
+            return hex;
+        }
+        return std.fmt.allocPrint(a, "sha512-{s}", .{std.fmt.bytesToHex(try self.sha512(), .lower)});
+    }
+
+    fn sha512(self: Download) ![64]u8 {
+        const sri = self.integrity orelse return error.InvalidChecksum;
+        if (self.sha256 != null or !std.mem.startsWith(u8, sri, "sha512-")) return error.InvalidChecksum;
+        const decoder = std.base64.standard.Decoder;
+        var digest: [64]u8 = undefined;
+        if ((decoder.calcSizeForSlice(sri[7..]) catch return error.InvalidChecksum) != digest.len) return error.InvalidChecksum;
+        decoder.decode(&digest, sri[7..]) catch return error.InvalidChecksum;
+        return digest;
+    }
+
     fn cachePath(self: Download, a: Allocator) !Str {
-        return std.fmt.allocPrint(a, ".out/sources/{s}", .{self.sha256});
+        return std.fmt.allocPrint(a, ".out/sources/{s}", .{try self.key(a)});
     }
 
     /// What recipes mount at `path`: the file, or the tree unpacked from it.
     fn sourcePath(self: Download, a: Allocator) !Str {
         if (self.unpack == null) return self.cachePath(a);
-        return std.fmt.allocPrint(a, ".out/sources/{s}-{d}", .{ self.sha256, self.strip orelse 0 });
+        return std.fmt.allocPrint(a, ".out/sources/{s}-{d}", .{ try self.key(a), self.strip orelse 0 });
     }
 
     /// Names the verified bytes, and the unpacked tree derived from them.
     fn identity(self: Download, a: Allocator) !Str {
-        if (self.unpack) |format| return std.fmt.allocPrint(a, "sha256:{s} {s} strip={d} unpack-v1", .{ self.sha256, format, self.strip orelse 0 });
-        return std.fmt.allocPrint(a, "sha256:{s}", .{self.sha256});
+        const pin = if (self.sha256 != null) try std.fmt.allocPrint(a, "sha256:{s}", .{try self.key(a)}) else try self.key(a);
+        if (self.unpack) |format| return std.fmt.allocPrint(a, "{s} {s} strip={d} unpack-v1", .{ pin, format, self.strip orelse 0 });
+        return pin;
     }
 
     fn same(self: Download, other: Download) bool {
         return std.mem.eql(u8, self.path, other.path) and std.mem.eql(u8, self.url, other.url) and
-            std.mem.eql(u8, self.sha256, other.sha256) and (self.strip orelse 0) == (other.strip orelse 0) and
+            std.mem.eql(u8, self.sha256 orelse "", other.sha256 orelse "") and
+            std.mem.eql(u8, self.integrity orelse "", other.integrity orelse "") and (self.strip orelse 0) == (other.strip orelse 0) and
             std.mem.eql(u8, self.unpack orelse "", other.unpack orelse "");
     }
 
@@ -146,22 +170,26 @@ const Download = struct {
         const a = std.heap.page_allocator;
         const bytes = try cwd.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
         defer a.free(bytes);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), self.sha256)) return error.SourceChecksumMismatch;
+        if (self.sha256) |hex| {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), hex)) return error.SourceChecksumMismatch;
+        } else {
+            var digest: [64]u8 = undefined;
+            std.crypto.hash.sha2.Sha512.hash(bytes, &digest, .{});
+            if (!std.mem.eql(u8, &digest, &try self.sha512())) return error.SourceChecksumMismatch;
+        }
     }
 
     fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool, registry: bool) !void {
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(self.path);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
-        if (self.sha256.len != 64) return error.InvalidChecksum;
-        for (self.sha256) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidChecksum;
+        _ = try self.key(a);
         if (self.unpack) |format| if (!std.mem.eql(u8, format, "tar.gz")) return error.UnsupportedArchive;
         if (self.unpack == null and self.strip != null) return error.StripWithoutUnpack;
         const dest = try self.cachePath(a);
         if (self.verify(io, dest)) |_| {
-            try log.print("source hit {s}: {s}\n", .{ self.path, dest });
             if (self.unpack != null) try self.extract(io, a, log);
             return;
         } else |err| switch (err) {
@@ -265,6 +293,11 @@ const Package = struct {
         }
     };
 
+    /// A workspace-relative path inside a local package; "." is the root.
+    fn local(self: Package, a: Allocator, path: Str) !Str {
+        return if (std.mem.eql(u8, self.dir, ".")) path else std.fs.path.join(a, &.{ self.dir, path });
+    }
+
     fn task(self: Package, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str, target: engine.Platform) !engine.Task {
         if (recipe.argv.len == 0 or recipe.argv[0].len == 0) return error.InvalidAction;
         for (recipe.argv) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidAction;
@@ -290,7 +323,7 @@ const Package = struct {
             }
             if (pinned) continue;
             if (self.remote) return error.UnpinnedRegistrySource;
-            try inputs.append(a, .{ .path = source, .source = try std.fmt.allocPrint(a, "{s}/{s}", .{ self.dir, source }) });
+            try inputs.append(a, .{ .path = source, .source = try self.local(a, source) });
         }
         for (deps) |id| {
             const name = id[0..std.mem.indexOfScalar(u8, id, '@').?];
@@ -352,6 +385,7 @@ const Resolver = struct {
     ready: std.ArrayList(*Package) = .empty,
     entries: std.ArrayList(Lock.Entry) = .empty,
     toolchains: std.StringHashMapUnmanaged(void) = .empty,
+    fetched: std.StringHashMapUnmanaged(void) = .empty,
 
     fn select(self: *Resolver, req: Requirement, pin: ?Str) !*Package {
         try checkName(req.name);
@@ -446,6 +480,8 @@ const Resolver = struct {
         for (downloads, 0..) |d, i| {
             for (downloads[0..i]) |other| if (std.mem.eql(u8, other.path, d.path)) return error.DuplicateInputPath;
             if (pkg.remote) try self.registry.?.checkSource(d.url);
+            // Lockfile imports mount one archive at many paths; check it once.
+            if ((try self.fetched.getOrPut(self.a, try d.sourcePath(self.a))).found_existing) continue;
             try d.fetch(self.io, self.a, self.log, self.offline, pkg.remote);
         }
         try self.resolve(pkg, pkg.manifest.dependencies, depth);
@@ -557,7 +593,15 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
 
 pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform) !void {
     const cwd = std.Io.Dir.cwd();
-    const workspace = try readJson(Workspace, io, a, log, "six.json");
+    // A root six.json without `root` is the workspace's only package.
+    const top = try readJson(std.json.Value, io, a, log, "six.json");
+    if (top != .object) return error.InvalidManifest;
+    const workspace = if (top.object.contains("root"))
+        try readJson(Workspace, io, a, log, "six.json")
+    else blk: {
+        const manifest = try readJson(Manifest, io, a, log, "six.json");
+        break :blk Workspace{ .root = .{ .name = manifest.name, .version = manifest.version }, .members = &.{"."} };
+    };
     const offline = mode == .frozen;
     const pins = if (mode == .locked or offline or mode == .fetch) try readJson(Lock, io, a, log, "six.lock") else null;
     if (pins) |lock| {
@@ -573,8 +617,8 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         const remote = i >= workspace.members.len;
         const dir = if (remote) workspace.registry.?.url else workspace.members[i];
         const manifest = if (remote) releases[i - workspace.members.len] else blk: {
-            try engine.checkPath(dir);
-            const path = try std.fs.path.join(a, &.{ dir, "six.json" });
+            if (!std.mem.eql(u8, dir, ".")) try engine.checkPath(dir);
+            const path = if (std.mem.eql(u8, dir, ".")) "six.json" else try std.fs.path.join(a, &.{ dir, "six.json" });
             break :blk try readJson(Manifest, io, a, log, path);
         };
         try checkName(manifest.name);
@@ -647,7 +691,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
     defer staged.deinit(io);
     try staged.file.writeStreamingAll(io, try jsonBytes(a, closure));
     if (add != null) {
-        const path = try std.fs.path.join(a, &.{ root.dir, "six.json" });
+        const path = try root.local(a, "six.json");
         try engine.requireRegular(io, path);
         const bytes = try cwd.readFileAlloc(io, path, a, .limited(1024 * 1024));
         const current = try std.json.parseFromSliceLeaky(Manifest, a, bytes, .{});

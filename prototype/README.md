@@ -191,7 +191,9 @@ Package requests read manifests directly and leave the server's Roc generation a
 
 Run Six from the workspace root or any subdirectory. Six walks up to the
 nearest `plan.roc` or `six.json` with a `root` requirement, stopping at a Git
-or `.out` boundary. A member's `six.json` alone does not start a workspace.
+or `.out` boundary. A member's `six.json` alone does not start a workspace, except at the
+repository root: a package `six.json` beside `.git` is a workspace whose only
+member is that package, recorded at path `.` in `six.lock`.
 The server, store, lockfile and printed artifact paths all use the workspace
 root, even when the command starts inside a member.
 
@@ -245,7 +247,9 @@ do not count toward the 64 MiB input limit. For example, this pins the Roc glue 
 }
 ```
 
-For reachable packages, the host fetches missing files with curl over HTTPS
+Pin each download with `sha256`, its lowercase hex digest, or with `integrity`,
+npm's `sha512-<base64>` form as found in `package-lock.json` and
+`pnpm-lock.yaml`. For reachable packages, the host fetches missing files with curl over HTTPS
 and verifies their SHA-256 before publishing to `.out/sources/<sha256>`.
 Six checks cached bytes on reuse and can build offline with a warm source
 cache. `six lock` records the paths, URLs and hashes; `--locked` rejects
