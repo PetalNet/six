@@ -37,6 +37,10 @@ const Kind = enum(u8) {
     cross_frozen = 'f',
     cross_lock = 'l',
     cross_fetch = 'd',
+    // The group names the root package's task.
+    task = 'R',
+    task_locked = 'U',
+    task_frozen = 'Z',
 };
 
 /// Sends one request to a server and streams its log to `out`. Returns null
@@ -326,7 +330,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             try replace(io, gpa, scratch, state, log);
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
-        .package, .lock, .locked, .frozen, .fetch, .add, .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch => {},
+        .package, .lock, .locked, .frozen, .fetch, .add, .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch, .task, .task_locked, .task_frozen => {},
     }
     var stats: engine.Stats = .{};
     defer {
@@ -339,14 +343,15 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch => std.meta.stringToEnum(engine.Platform, group) orelse return error.UnsupportedTarget,
         else => engine.default_target,
     };
+    const task = kind == .task or kind == .task_locked or kind == .task_frozen;
     return packages.run(io, scratch, log, &stats, state.jobs, switch (kind) {
-        .package, .cross => .build,
+        .package, .cross, .task => .build,
         .lock, .cross_lock, .add => .lock,
-        .locked, .cross_locked => .locked,
-        .frozen, .cross_frozen => .frozen,
+        .locked, .cross_locked, .task_locked => .locked,
+        .frozen, .cross_frozen, .task_frozen => .frozen,
         .fetch, .cross_fetch => .fetch,
         else => unreachable,
-    }, if (kind == .add) group else null, target);
+    }, if (kind == .add) group else null, target, if (task) group else null);
 }
 
 /// Runs one request against `state`, logging errors; returns the exit status.
@@ -535,7 +540,8 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     }
     var target: ?[]const u8 = null;
     var flag: ?[]const u8 = null;
-    var i: usize = 2;
+    const task = std.mem.eql(u8, name, "run") and args.len >= 3;
+    var i: usize = if (task) 3 else 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--target") and i + 1 < args.len and target == null) {
             i += 1;
@@ -545,7 +551,13 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         } else return error.InvalidArguments;
     }
     const option = flag orelse "";
-    const kind: Kind = if (std.mem.eql(u8, name, "status") and args.len == 2)
+    const kind: Kind = if (task and target == null and flag == null)
+        .task
+    else if (task and target == null and std.mem.eql(u8, option, "--locked"))
+        .task_locked
+    else if (task and target == null and std.mem.eql(u8, option, "--frozen"))
+        .task_frozen
+    else if (std.mem.eql(u8, name, "status") and args.len == 2)
         .status
     else if (std.mem.eql(u8, name, "stop") and args.len == 2)
         .stop
@@ -564,12 +576,12 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     else if (std.mem.eql(u8, name, "package") and std.mem.eql(u8, option, "--frozen"))
         (if (target != null) .cross_frozen else .frozen)
     else {
-        std.debug.print("usage: six init NAME | import pnpm | add NAME@VERSION | build [GROUP] | package [--locked|--frozen] [--target PLATFORM] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
+        std.debug.print("usage: six init NAME | import pnpm | add NAME@VERSION | build [GROUP] | package [--locked|--frozen] [--target PLATFORM] | run TASK [--locked|--frozen] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
         return 2;
     };
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
-    const group = target orelse flag orelse if (kind == .build) "runtime" else "";
+    const group = if (task) args[2] else target orelse flag orelse if (kind == .build) "runtime" else "";
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     // A starting server holds the lock before it listens, and won't release

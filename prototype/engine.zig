@@ -45,6 +45,8 @@ pub const Action = struct {
     env: []const Env,
     inputs: []const Input,
     outputs: []const Output,
+    /// An output path that receives the tool's standard output instead of the log.
+    stdout: ?[]const u8 = null,
 };
 pub const Task = struct {
     name: []const u8,
@@ -510,10 +512,17 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const term = blk: {
         const log_file = try std.Io.Dir.cwd().createFile(io, log_path, .{});
         defer log_file.close(io);
+        const stdout_file = if (action.stdout) |path| out: {
+            try checkPath(path);
+            const captured = try std.fs.path.join(allocator, &.{ work, path });
+            if (std.fs.path.dirname(captured)) |parent| try cwd.createDirPath(io, parent);
+            break :out try cwd.createFile(io, captured, .{});
+        } else null;
+        defer if (stdout_file) |file| file.close(io);
         var child = std.process.spawn(io, .{
             .argv = command.items,
             .stdin = .ignore,
-            .stdout = .{ .file = log_file },
+            .stdout = .{ .file = stdout_file orelse log_file },
             .stderr = .{ .file = log_file },
         }) catch |err| {
             if (windows and err == error.FileNotFound) return error.WslUnavailable;
@@ -524,7 +533,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     if (std.Io.Dir.cwd().readFileAlloc(io, log_path, allocator, .limited(1024 * 1024))) |bytes| {
         try log.writeAll(bytes);
     } else |err| try log.print("(tool log {s} unavailable: {s})\n", .{ log_path, @errorName(err) });
-    if (term != .exited or term.exited != 0) return error.BuildFailed;
+    if (term != .exited or term.exited != 0) {
+        // A failing check reports on its captured output.
+        if (action.stdout) |path| if (cwd.readFileAlloc(io, try std.fs.path.join(allocator, &.{ work, path }), allocator, .limited(1024 * 1024))) |bytes| {
+            try log.writeAll(bytes);
+        } else |_| {};
+        return error.BuildFailed;
+    }
     try publish(io, allocator, work, store, action.outputs);
     for (action.outputs) |output| {
         const artifact = try std.fs.path.join(allocator, &.{ store, output.name });

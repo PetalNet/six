@@ -49,6 +49,8 @@ const Manifest = struct {
     dependencies: []const Requirement = &.{},
     discover: ?Recipe = null,
     build: Recipe,
+    /// Named alternatives to the root package's `build`, run by `six run NAME`.
+    tasks: ?std.json.ArrayHashMap(Recipe) = null,
 };
 const Download = struct {
     path: Str,
@@ -235,6 +237,8 @@ const Recipe = struct {
     argv: []const Str,
     sources: []const Str = &.{},
     env: []const engine.Env = &.{},
+    /// Save the tool's standard output as the result (or deps.json).
+    stdout: ?bool = null,
 };
 const Requirement = struct {
     name: Str,
@@ -369,6 +373,7 @@ const Package = struct {
                 .env = recipe.env,
                 .inputs = inputs.items,
                 .outputs = if (discovery) &.{.{ .name = "deps.json", .path = "deps.json" }} else &.{.{ .name = "result", .path = "result" }},
+                .stdout = if (!(recipe.stdout orelse false)) null else if (discovery) "deps.json" else "result",
             },
         };
     }
@@ -404,6 +409,7 @@ const Resolver = struct {
     discovery_only: bool,
     ready: std.ArrayList(*Package) = .empty,
     entries: std.ArrayList(Lock.Entry) = .empty,
+    task_name: ?Str,
     toolchains: std.StringHashMapUnmanaged(void) = .empty,
     fetched: std.StringHashMapUnmanaged(void) = .empty,
 
@@ -521,15 +527,20 @@ const Resolver = struct {
         if (pkg.height > 256) return error.PackageGraphTooDeep;
         const scan = pkg.manifest.discover != null and pkg.state == .waiting;
         const index = self.tasks.items.len;
-        const recipe = if (scan) pkg.manifest.discover.? else pkg.manifest.build;
+        const named = pkg == root and !scan and self.task_name != null;
+        const recipe = if (scan) pkg.manifest.discover.? else if (named) (if (pkg.manifest.tasks) |tasks| tasks.map.get(self.task_name.?) else null) orelse {
+            try self.log.print("{s} has no task {s}\n", .{ pkg.id, self.task_name.? });
+            return error.UnknownTask;
+        } else pkg.manifest.build;
         var task = try pkg.task(self.a, recipe, scan, deps, self.target);
+        if (named) task.name = try std.fmt.allocPrint(self.a, "{s}:{s}", .{ pkg.id, self.task_name.? });
         const toolchain = task.action.?.toolchain;
         if (!self.toolchains.contains(toolchain)) {
             try engine.provision(self.io, self.a, self.log, toolchain, self.offline);
             try self.toolchains.put(self.a, toolchain, {});
         }
         // Dependencies keep their stable `result` name for artifact mounts.
-        if (pkg == root and !scan and (self.target == .@"windows-x86_64" or self.target == .@"windows-aarch64")) {
+        if (pkg == root and !scan and !named and (self.target == .@"windows-x86_64" or self.target == .@"windows-aarch64")) {
             task.action.?.outputs = &.{.{ .name = "result.exe", .path = "result" }};
         }
         try self.tasks.append(self.a, task);
@@ -670,7 +681,7 @@ pub fn importPnpm(io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
     try log.print("imported {d} npm packages and {d} links from pnpm-lock.yaml into six.json; run six lock\n", .{ found.downloads.len, found.links.len });
 }
 
-pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform) !void {
+pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, jobs: usize, mode: enum { build, lock, locked, frozen, fetch }, add: ?Str, target: engine.Platform, task_name: ?Str) !void {
     const cwd = std.Io.Dir.cwd();
     // A root six.json without `root` is the workspace's only package.
     const top = try readJson(std.json.Value, io, a, log, "six.json");
@@ -733,6 +744,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         .scheduler = &scheduler,
         .scanners = try a.alloc(?*Package, capacity),
         .discovery_only = discovery_only,
+        .task_name = task_name,
     };
     if (pins) |lock| for (lock.packages) |entry| {
         if (try resolver.pins.fetchPut(a, entry.id, entry) != null) return error.StaleLock;

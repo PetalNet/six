@@ -103,6 +103,15 @@ native musl binding from its tarball:
 "sources": ["package.json", "tsconfig.json", "tsdown.config.ts", "src", "node_modules"]
 ```
 
+A cached type check for the same project is one more task:
+
+```json
+"tasks": {"typecheck": {"toolchain": "node.lock", "stdout": true,
+  "argv": ["/usr/local/bin/node", "node_modules/typescript/lib/tsc.js", "--noEmit"],
+  "env": [{"name": "HOME", "value": "/tmp"}],
+  "sources": ["package.json", "tsconfig.json", "src", "node_modules"]}}
+```
+
 The import reads the lockfile's root importer, `.`; pnpm workspaces with
 several importers are not supported yet. It refuses
 `link:` and `file:` dependencies and `patchedDependencies`, never runs install
@@ -257,7 +266,12 @@ dependencies and writes `/tmp/out/deps.json`, an array such as
 `[{"name":"world","version":"^0.2.0"}]`. Six sorts the requests by name,
 resolves them recursively and rejects cycles. `build` sees both declared and
 discovered dependencies and writes `/tmp/out/result`, a file or a directory
-such as an install prefix. JSON documents
+such as an install prefix. A recipe with `"stdout": true` saves the tool's
+standard output as that result, or as a scanner's `deps.json`, which suits
+checks such as `tsc --noEmit` that write nothing else; a failing check prints
+it. The root package can name more recipes under `tasks`, and
+`six run NAME [--locked|--frozen]` runs one in place of `build`, after the
+same dependencies. A passing check with unchanged inputs is a cache hit. JSON documents
 are limited to 1 MiB and package paths through the graph to 256 levels.
 
 Unlike the [evaluation-time Nix example](https://fzakaria.com/2026/12/12/poor-mans-dynamic-derivations),

@@ -68,7 +68,7 @@ class Six(unittest.TestCase):
         self.addCleanup(cleanup)
         for _ in range(200):
             if self.sock.exists() and self.sock.stat().st_mode & 0o777 == 0o600:
-                if subprocess.run([SIX, 'status'], cwd=self.work, capture_output=True,
+                if subprocess.run([SIX, 'status'], cwd=cwd or self.work, capture_output=True,
                                   timeout=5).returncode == 0:
                     return server
             time.sleep(0.01)
@@ -414,6 +414,48 @@ class Six(unittest.TestCase):
         self.assertIn('UnsupportedPnpmDependency', self.cli('import', 'pnpm', cwd=project, code=1))
         (project / 'pnpm-lock.yaml').write_text(lock.replace("lockfileVersion: '9.0'", "lockfileVersion: '6.0'"))
         self.assertIn('UnsupportedPnpmLockVersion', self.cli('import', 'pnpm', cwd=project, code=1))
+
+    def test_tasks_and_captured_output(self):
+        project = self.work / 'tasks'
+        for name in ('app', 'dep'):
+            (project / name).mkdir(parents=True)
+        shutil.copy(ROOT / 'bootstrap.lock', project)
+        (project / 'six.json').write_text(json.dumps({'root': {'name': 'app', 'version': '1.0.0'}, 'members': ['app', 'dep']}))
+        zig = {'toolchain': 'bootstrap.lock', 'env': [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}]}
+        run = lambda source: dict(zig, argv=['/zig', 'run', '-target', 'x86_64-linux-musl', '-lc', source], sources=[source], stdout=True)
+        (project / 'dep/data.c').write_text('dep-data\n')
+        (project / 'dep/six.json').write_text(json.dumps({'name': 'dep', 'version': '1.0.0', 'build': dict(
+            zig, argv=['/zig', 'cc', '-E', '-P', 'data.c', '-o', '/tmp/out/result'], sources=['data.c'])}))
+        (project / 'app/scan.c').write_text('#include <stdio.h>\nint main(void) { puts("[{\\"name\\": \\"dep\\", \\"version\\": \\"1.0.0\\"}]"); }\n')
+        (project / 'app/check.c').write_text(textwrap.dedent("""\
+            #include <stdio.h>
+            int main(void) {
+              char line[64] = "";
+              FILE *f = fopen("deps/dep", "r");
+              if (!f || !fgets(line, sizeof line, f)) return 1;
+              printf("checked %s", line);
+            }
+            """))
+        (project / 'app/fail.c').write_text('#include <stdio.h>\nint main(void) { puts("bad thing"); return 1; }\n')
+        (project / 'app/six.json').write_text(json.dumps({
+            'name': 'app', 'version': '1.0.0', 'discover': run('scan.c'),
+            'build': dict(zig, argv=['/zig', 'cc', '-E', '-P', 'check.c', '-o', '/tmp/out/result'], sources=['check.c']),
+            'tasks': {'check': run('check.c'), 'fail': run('fail.c')}}))
+
+        log = self.cli('run', 'check', cwd=project / 'app')
+        result = project / log.split('artifact app@1.0.0:check/result: ')[1].splitlines()[0]
+        self.assertEqual(result.read_text(), 'checked dep-data\n')
+        self.assertNotIn('checked dep-data', log)
+        self.assertIn('bad thing', self.cli('run', 'fail', cwd=project, code=1))
+        self.assertIn('app@1.0.0 has no task lint', self.cli('run', 'lint', cwd=project, code=1))
+        self.assertIn('UnknownTask', self.cli('run', 'lint', cwd=project, code=1))
+        self.cli('lock', cwd=project)
+        self.sock = project / '.out/executor.sock'
+        self.serve(cwd=project)
+        warm = self.cli('run', 'check', '--frozen', cwd=project)
+        self.assertEqual(warm.count('cache hit '), 3)  # scanner, dep and task; not the root build
+        self.assertIn('cache hit app@1.0.0:check', warm)
+        self.assertIn('artifact app@1.0.0/result', self.cli('package', '--frozen', cwd=project))
 
     def test_https_sources(self):
         payload = b'"from HTTPS"\n'
