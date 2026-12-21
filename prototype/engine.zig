@@ -36,8 +36,8 @@ pub const Plan = struct {
     edges: []u32,
     digest: [32]u8,
 
-    fn find(self: *const Plan, name: []const u8) ?usize {
-        for (self.tasks, 0..) |task, i| {
+    fn find(tasks: []const Task, name: []const u8) ?usize {
+        for (tasks, 0..) |task, i| {
             if (std.mem.eql(u8, task.name, name)) return i;
         }
         return null;
@@ -55,13 +55,13 @@ pub const Plan = struct {
     }
 
     /// Resolves an artifact input to its producer's task ID.
-    fn producerOf(self: *const Plan, task: Task, input: Input) !usize {
-        const producer = self.find(input.producer orelse return error.InvalidInput) orelse return error.UnknownDependency;
+    fn producerOf(tasks: []const Task, task: Task, input: Input) !usize {
+        const producer = find(tasks, input.producer orelse return error.InvalidInput) orelse return error.UnknownDependency;
         var declared = false;
-        for (task.deps) |dep| declared = declared or std.mem.eql(u8, dep, self.tasks[producer].name);
+        for (task.deps) |dep| declared = declared or std.mem.eql(u8, dep, tasks[producer].name);
         if (!declared) return error.UndeclaredDependency;
         const output_name = input.output orelse return error.InvalidInput;
-        const producer_action = self.tasks[producer].action orelse return error.NoDependencyOutput;
+        const producer_action = tasks[producer].action orelse return error.NoDependencyOutput;
         var found = false;
         for (producer_action.outputs) |output| found = found or std.mem.eql(u8, output.name, output_name);
         if (!found) return error.UnknownOutput;
@@ -189,7 +189,7 @@ fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     hash.update(bytes);
 }
 
-fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
+fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
     if (builtin.target.os.tag != .linux or builtin.target.cpu.arch != .x86_64 or
         !std.mem.eql(u8, task.build, "linux-x86_64") or
         !std.mem.eql(u8, task.host, "linux-x86_64") or
@@ -222,7 +222,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             try checkPath(source);
             break :blk source;
         } else blk: {
-            const producer = try plan.producerOf(task, input);
+            const producer = try Plan.producerOf(tasks, task, input);
             break :blk try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, input.output.? });
         };
         try requireRegular(io, path);
@@ -337,7 +337,7 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
         try plan.visit(states, &order, allocator, i);
         const action = task.action orelse continue;
         for (action.inputs) |input| {
-            if (input.source == null) _ = try plan.producerOf(task, input);
+            if (input.source == null) _ = try Plan.producerOf(tasks, task, input);
         }
     }
     return plan;
@@ -345,106 +345,134 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
 
 /// Builds the selected group from an analyzed plan.
 pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8) !void {
-    const results = try allocator.alloc(?[]const u8, plan.tasks.len);
-    @memset(results, null);
-    try buildInto(io, allocator, log, stats, plan, group, results);
+    var scheduler = try Scheduler.init(io, allocator, log, stats, plan.tasks.len);
+    defer scheduler.deinit();
+    try scheduler.select(allocator, plan, group);
+    while (try scheduler.next(plan)) |_| {}
 }
 
-/// Within one request, discovery appends tasks without changing prior IDs.
-/// Retain their exact store paths even if a source changes between stages.
-pub fn buildInto(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8, results: []?[]const u8) !void {
-    const tasks = plan.tasks;
-    const states = try allocator.alloc(u8, tasks.len);
-    @memset(states, 0);
-    for (results, states) |result, *state| if (result != null) {
-        state.* = 2;
-    };
-    var order: std.ArrayList(usize) = .empty;
-    // Only roots in the selected group enter this build. Their transitive
-    // prerequisites enter regardless of group (e.g. docs needs the server).
-    for (tasks, 0..) |task, i| {
-        if (std.mem.eql(u8, task.group, group)) try plan.visit(states, &order, allocator, i);
-    }
-    if (order.items.len == 0) return error.UnknownGroup;
-
-    const w = log;
-    try w.print("Selected group: {s}\nBuild order:\n", .{group});
-    for (order.items) |i| {
-        const task = tasks[i];
-        try w.print("  {s} [{s}:{s}] build={s} host={s} target={s}", .{
-            task.name, task.group, if (task.action != null) "action" else "aggregate", task.build, task.host, task.target,
-        });
-        if (task.deps.len > 0) {
-            try w.writeAll(" after ");
-            for (task.deps, 0..) |dep, j| {
-                if (j > 0) try w.writeAll(", ");
-                try w.writeAll(dep);
-            }
-        }
-        try w.writeAll("\n");
-    }
-    try w.flush();
-    // Only the coordinator writes results. Workers read completed dependencies
-    // and keep their own allocators, logs and counters until they finish.
+/// A request may extend its plan between completions. Workers retain only
+/// immutable task prefixes and completed inputs; graph rows stay on the coordinator.
+pub const Scheduler = struct {
     const Event = union(enum) { finished: *Job };
-    var buffer: [2]Event = undefined;
-    var workers = std.Io.Select(Event).init(io, &buffer);
-    const jobs = try std.heap.page_allocator.alloc(Job, tasks.len);
-    defer std.heap.page_allocator.free(jobs);
-    for (jobs) |*job| job.* = .{};
-    defer for (jobs) |*job| job.arena.deinit();
-    defer workers.group.await(io) catch unreachable;
-    for (order.items) |i| states[i] = 0;
-    var running: usize = 0;
-    var failure: ?anyerror = null;
-    while (true) {
-        if (failure == null) for (order.items) |i| {
-            if (running == buffer.len) break;
-            if (states[i] != 0) continue;
+    const State = enum { pending, running, done };
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    log: *std.Io.Writer,
+    stats: *Stats,
+    workers: std.Io.Select(Event),
+    results: []?[]const u8,
+    states: []State,
+    order: []const usize = &.{},
+    jobs: [2]Job = .{ .{}, .{} },
+    running: usize = 0,
+
+    pub fn init(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, capacity: usize) !Scheduler {
+        const results = try a.alloc(?[]const u8, capacity);
+        @memset(results, null);
+        const states = try a.alloc(State, capacity);
+        @memset(states, .pending);
+        return .{ .io = io, .allocator = a, .log = log, .stats = stats, .results = results, .states = states, .workers = .init(io, try a.alloc(Event, 2)) };
+    }
+
+    pub fn deinit(self: *Scheduler) void {
+        while (self.running != 0) _ = self.finish() catch continue;
+        self.workers.group.await(self.io) catch unreachable;
+        for (&self.jobs) |*job| job.arena.deinit();
+    }
+
+    pub fn select(self: *Scheduler, allocator: std.mem.Allocator, plan: *const Plan, group: ?[]const u8) !void {
+        const tasks = plan.tasks;
+        const states = try allocator.alloc(u8, tasks.len);
+        @memset(states, 0);
+        for (self.states[0..tasks.len], states) |result, *state| if (result != .pending) {
+            state.* = 2;
+        };
+        var order: std.ArrayList(usize) = .empty;
+        // Only roots in the selected group enter this build. Their transitive
+        // prerequisites enter regardless of group (e.g. docs needs the server).
+        for (tasks, 0..) |task, i| {
+            if (group == null or std.mem.eql(u8, task.group, group.?)) try plan.visit(states, &order, allocator, i);
+        }
+        self.order = order.items;
+        if (order.items.len == 0) {
+            if (self.running == 0 and group != null) return error.UnknownGroup;
+            return;
+        }
+
+        const w = self.log;
+        try w.print("Selected group: {s}\nBuild order:\n", .{group orelse "package"});
+        for (order.items) |i| {
+            const task = tasks[i];
+            try w.print("  {s} [{s}:{s}] build={s} host={s} target={s}", .{
+                task.name, task.group, if (task.action != null) "action" else "aggregate", task.build, task.host, task.target,
+            });
+            if (task.deps.len > 0) {
+                try w.writeAll(" after ");
+                for (task.deps, 0..) |dep, j| {
+                    if (j > 0) try w.writeAll(", ");
+                    try w.writeAll(dep);
+                }
+            }
+            try w.writeAll("\n");
+        }
+        try w.flush();
+    }
+
+    pub fn next(self: *Scheduler, plan: *const Plan) !?usize {
+        for (self.order) |i| {
+            if (self.running == self.jobs.len) break;
+            if (self.states[i] != .pending) continue;
             for (plan.edges[plan.offsets[i]..plan.offsets[i + 1]]) |dep| {
-                if (states[dep] != 2) break;
+                if (self.states[dep] != .done) break;
             } else {
-                if (tasks[i].action == null) {
-                    states[i] = 2;
+                if (plan.tasks[i].action == null) {
+                    self.states[i] = .done;
                     continue;
                 }
-                states[i] = 1;
-                jobs[i].index = i;
-                workers.concurrent(.finished, Job.run, .{ &jobs[i], io, plan, results }) catch |err| {
-                    failure = err;
-                    break;
-                };
-                running += 1;
+                const job = for (&self.jobs) |*slot| {
+                    if (!slot.busy) break slot;
+                } else unreachable;
+                job.index = i;
+                try self.workers.concurrent(.finished, Job.run, .{ job, self.io, plan.tasks, self.results });
+                job.busy = true;
+                self.states[i] = .running;
+                self.running += 1;
             }
-        };
-        if (running == 0) break;
-        const job = (try workers.await()).finished;
-        running -= 1;
-        stats.hits += job.stats.hits;
-        stats.misses += job.stats.misses;
-        try log.writeAll(job.output.written());
-        try log.flush();
-        if (job.result) |path| {
-            results[job.index] = try allocator.dupe(u8, path);
-            states[job.index] = 2;
-        } else |err| failure = failure orelse err;
-        _ = job.arena.reset(.free_all);
+        }
+        if (self.running == 0) return null;
+        return try self.finish();
     }
-    if (failure) |err| return err;
-}
+
+    fn finish(self: *Scheduler) !usize {
+        const job = (try self.workers.await()).finished;
+        self.running -= 1;
+        job.busy = false;
+        defer _ = job.arena.reset(.free_all);
+        self.stats.hits += job.stats.hits;
+        self.stats.misses += job.stats.misses;
+        try self.log.writeAll(job.output.written());
+        try self.log.flush();
+        self.results[job.index] = try self.allocator.dupe(u8, try job.result);
+        self.states[job.index] = .done;
+        return job.index;
+    }
+};
 
 const Job = struct {
+    busy: bool = false,
     index: usize = undefined,
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     stats: Stats = .{},
     output: std.Io.Writer.Allocating = undefined,
     result: anyerror![]const u8 = undefined,
 
-    fn run(job: *Job, io: std.Io, plan: *const Plan, results: []const ?[]const u8) *Job {
-        const task = plan.tasks[job.index];
+    fn run(job: *Job, io: std.Io, tasks: []const Task, results: []const ?[]const u8) *Job {
+        const task = tasks[job.index];
         const a = job.arena.allocator();
+        job.stats = .{};
         job.output = .init(a);
-        job.result = runAction(io, a, &job.output.writer, &job.stats, plan, results, task, task.action.?);
+        job.result = runAction(io, a, &job.output.writer, &job.stats, tasks, results, task, task.action.?);
         return job;
     }
 };

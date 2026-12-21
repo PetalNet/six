@@ -97,9 +97,11 @@ are limited to 1 MiB and package paths through the graph to 256 levels.
 Unlike the [evaluation-time Nix example](https://fzakaria.com/2026/12/12/poor-mans-dynamic-derivations),
 discovery runs as a cached, network-isolated action. Its inputs can come from
 the same build, even with an empty store. A scanner can select workspace packages;
-it cannot supply commands, URLs or host paths. Six runs independent scanners
-and their prerequisites in parallel, then incorporates each round of results
-before scheduling the next round. It does not emulate a deterministic VM.
+it cannot supply commands, URLs or host paths. As each scanner finishes, Six
+resolves its requests and schedules ready work without waiting for unrelated
+scanners. A package waits for its own discovery and dependency outputs. The
+lockfile lists dependencies in a stable order regardless of completion order.
+Six does not emulate a deterministic VM.
 
 ### Pin remote source files in the package manifest
 

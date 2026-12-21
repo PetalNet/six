@@ -190,7 +190,8 @@ class Six(unittest.TestCase):
         self.assertIn('cache hit world@', self.cli('package', '--locked'))
 
     def test_parallel_discovery(self):
-        # Both scanners must reach the sandbox launcher before either may run.
+        # Hold one scanner until the other scanner's discovered package builds.
+        # A scheduler that waits for a whole round of scans will time out here.
         wrapper = self.work / 'bwrap'
         wrapper.write_text(f'''#!/bin/bash
 set -eu
@@ -202,7 +203,18 @@ case "$*" in
       if (( ${{#arrivals[@]}} == 2 )); then break; fi
       sleep .025
     done
-    (( ${{#arrivals[@]}} == 2 )) || exit 1;;
+    (( ${{#arrivals[@]}} == 2 )) || exit 1
+    if [[ "$*" == *-DHOLD* ]]; then
+      for i in {{1..200}}; do
+        [[ -f .out/world-built ]] && break
+        sleep .025
+      done
+      [[ -f .out/world-built ]] || exit 1
+    fi;;
+  *-DWORLD*)
+    {shutil.which('bwrap')} "$@"
+    touch .out/world-built
+    exit 0;;
 esac
 exec {shutil.which('bwrap')} "$@"
 ''')
@@ -218,14 +230,45 @@ exec {shutil.which('bwrap')} "$@"
         other = self.work / 'packages/goodbye/six.json'
         spec = json.loads(other.read_text())
         spec['discover'] = json.loads((self.work / 'packages/hello/six.json').read_text())['discover']
+        spec['discover']['argv'].insert(2, '-DHOLD')
         other.write_text(json.dumps(spec))
         (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n"Goodbye!"\n#endif\n')
+        world = self.work / 'packages/world/six.json'
+        spec = json.loads(world.read_text())
+        spec['build']['argv'].insert(2, '-DWORLD')
+        world.write_text(json.dumps(spec))
         cold = self.cli('package', env=env)
         self.assertEqual(len(list(self.out.glob('arrived-*'))), 2)
         self.assertEqual(cold.count('building world@'), 1)
         result = self.work / cold.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
         self.assertEqual(result.read_text().strip().splitlines(), ['"Hello, "', '"world!"', '"Goodbye!"'])
         self.assertEqual(self.cli('package').count('cache hit '), 6)
+        # Locking must skip package builds and produce identical bytes under
+        # both scanner completion orders, even from an empty store.
+        locks = []
+        for held, first in [('goodbye', 'hello'), ('hello', 'goodbye')]:
+            shutil.rmtree(self.out / 'store')
+            wrapper.write_text(f'''#!/bin/bash
+set -eu
+[[ "$*" == *-DSCAN* ]] || exit 1
+if [[ "$*" == *-DHOLD* ]]; then name=goodbye; else name=hello; fi
+if [[ $name == {held} ]]; then
+  for i in {{1..200}}; do
+    grep -q 'building discover:{first}@' .out/lock.log && break
+    sleep .025
+  done
+  grep -q 'building discover:{first}@' .out/lock.log || exit 1
+fi
+exec {shutil.which('bwrap')} "$@"
+''')
+            with (self.out / 'lock.log').open('w+') as output:
+                subprocess.run([SIX, 'lock'], cwd=self.work, env=env, stdout=output, check=True, timeout=30)
+                output.seek(0)
+                log = output.read()
+            self.assertLess(log.index(f'building discover:{first}@'), log.index(f'building discover:{held}@'))
+            locks.append((self.work / 'six.lock').read_bytes())
+        self.assertEqual(*locks)
+        self.assertEqual(self.cli('package', '--locked').count('cache hit '), 2)
         self.serve()
         (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n#error broken\n#endif\n')
         failed = self.cli('package', code=1)

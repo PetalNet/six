@@ -143,9 +143,10 @@ const Package = struct {
     manifest: Manifest,
     id: Str,
     version: Version,
-    state: enum { pending, visiting, waiting, ready } = .pending,
+    state: enum { pending, visiting, waiting, scanning, ready } = .pending,
     scan: ?usize = null,
     requests: ?[]Requirement = null,
+    entry: ?Lock.Entry = null,
 
     fn task(self: Package, a: Allocator, recipe: Recipe, discovery: bool, deps: []const Str) !engine.Task {
         if (recipe.argv.len == 0 or recipe.argv[0].len == 0) return error.InvalidAction;
@@ -218,13 +219,11 @@ const Resolver = struct {
     io: std.Io,
     a: Allocator,
     log: *std.Io.Writer,
-    stats: *engine.Stats,
     members: []Package,
     registry: ?Registry,
     offline: bool,
     pins: ?Lock,
-    results: []?Str,
-    tasks: std.ArrayList(engine.Task) = .empty,
+    tasks: std.ArrayList(engine.Task),
     entries: std.ArrayList(Lock.Entry) = .empty,
 
     fn select(self: *Resolver, req: Requirement, pin: ?Str) !*Package {
@@ -260,28 +259,37 @@ const Resolver = struct {
         return if (ready) deps else null;
     }
 
-    // Finish a wave of independent scanners before adding their edges. No
-    // worker holds a slice of the task list while the resolver grows it.
-    fn discover(self: *Resolver, first: usize) !void {
-        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer scratch.deinit();
-        const plan = try engine.analyze(self.io, scratch.allocator(), self.log, self.tasks.items);
-        try engine.buildInto(self.io, self.a, self.log, self.stats, &plan, "discovery", self.results[0..plan.tasks.len]);
+    fn discovered(self: *Resolver, index: usize, store: Str) !void {
+        const path = try std.fs.path.join(self.a, &.{ store, "deps.json" });
+        const found = try readJson([]const Requirement, self.io, self.a, self.log, path);
         for (self.members) |*pkg| {
-            if (pkg.state != .waiting) continue;
+            if (pkg.state == .waiting) pkg.state = .pending;
+            if (pkg.scan != index) continue;
             pkg.state = .pending;
-            const index = pkg.scan orelse continue;
-            if (index < first) continue;
-            const path = try std.fs.path.join(self.a, &.{ self.results[index].?, "deps.json" });
-            const found = try readJson([]const Requirement, self.io, self.a, self.log, path);
             pkg.requests = try std.mem.concat(self.a, Requirement, &.{ pkg.manifest.dependencies, found });
         }
+    }
+
+    // Emit declared dependencies before discovered ones, independent of which
+    // scanner won the race. Consume each entry once for shared dependencies.
+    fn collect(self: *Resolver, pkg: *Package) !void {
+        const entry = pkg.entry orelse return;
+        pkg.entry = null;
+        for ([_]bool{ true, false }) |declared| {
+            for (pkg.requests.?, entry.dependencies) |req, id| {
+                const explicit = for (pkg.manifest.dependencies) |dep| {
+                    if (std.mem.eql(u8, dep.name, req.name)) break true;
+                } else false;
+                if (explicit == declared) try self.collect(try self.select(req, id));
+            }
+        }
+        try self.entries.append(self.a, entry);
     }
 
     fn visit(self: *Resolver, pkg: *Package, depth: usize) !void {
         errdefer self.log.print("required by {s}\n", .{pkg.id}) catch {};
         switch (pkg.state) {
-            .ready, .waiting => return,
+            .ready, .waiting, .scanning => return,
             .visiting => return error.DependencyCycle,
             .pending => pkg.state = .visiting,
         }
@@ -313,11 +321,11 @@ const Resolver = struct {
         if (pkg.manifest.discover != null and pkg.scan == null) {
             pkg.scan = self.tasks.items.len;
             try self.tasks.append(self.a, try pkg.task(self.a, pkg.manifest.discover.?, true, deps));
-            pkg.state = .waiting;
+            pkg.state = .scanning;
             return;
         }
         if (pin) |p| if (p.dependencies.len != deps.len) return error.StaleLock;
-        try self.entries.append(self.a, .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps, .downloads = if (downloads.len == 0) null else downloads });
+        pkg.entry = .{ .id = pkg.id, .path = pkg.dir, .dependencies = deps, .downloads = if (downloads.len == 0) null else downloads };
         try self.tasks.append(self.a, try pkg.task(self.a, pkg.manifest.build, false, deps));
         pkg.state = .ready;
     }
@@ -355,26 +363,40 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         }
         member.* = .{ .dir = dir, .remote = remote, .manifest = manifest, .id = id, .version = try parseVersion(manifest.version) };
     }
-    const results = try a.alloc(?Str, members.len * 2);
-    @memset(results, null);
-    var resolver = Resolver{ .io = io, .a = a, .log = log, .stats = stats, .members = members, .pins = pins, .results = results, .registry = workspace.registry, .offline = offline };
+    // Reserve one scanner and one build per member. Appending never moves
+    // the task prefix still in use by an independent worker.
+    const capacity = members.len * 2;
+    var resolver = Resolver{ .io = io, .a = a, .log = log, .members = members, .pins = pins, .tasks = try .initCapacity(a, capacity), .registry = workspace.registry, .offline = offline };
     const root = try resolver.select(workspace.root, if (pins) |lock| lock.root else null);
-    while (root.state != .ready) {
-        const first = resolver.tasks.items.len;
+    var scheduler = try engine.Scheduler.init(io, a, log, stats, capacity);
+    defer scheduler.deinit();
+    const discovery_only = mode == .lock or mode == .fetch;
+    while (true) {
         try resolver.visit(root, 0);
-        if (root.state == .waiting) try resolver.discover(first);
+        if (root.state == .ready) {
+            try resolver.collect(root);
+            if (pins) |lock| if (lock.packages.len != resolver.entries.items.len) return error.StaleLock;
+            if (discovery_only) break;
+        }
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const plan = try engine.analyze(io, scratch.allocator(), log, resolver.tasks.items);
+        try scheduler.select(scratch.allocator(), &plan, if (discovery_only) "discovery" else null);
+        while (try scheduler.next(&plan)) |index| {
+            if (!std.mem.eql(u8, plan.tasks[index].group, "discovery")) continue;
+            try resolver.discovered(index, scheduler.results[index].?);
+            break;
+        } else {
+            if (root.state != .ready) return error.DependencyCycle;
+            return;
+        }
     }
     const closure = Lock{ .format = 1, .root = root.id, .packages = resolver.entries.items, .registry = workspace.registry };
-    if (pins) |lock| if (lock.packages.len != closure.packages.len) return error.StaleLock;
     if (mode == .fetch) return log.print("verified sources for {d} packages\n", .{closure.packages.len});
-    const plan = try engine.analyze(io, a, log, resolver.tasks.items);
-    if (mode == .lock) {
-        const data = try std.json.Stringify.valueAlloc(a, closure, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
-        if (data.len >= 1024 * 1024) return error.LockTooLarge;
-        const tmp = ".out/six.lock.tmp";
-        try cwd.writeFile(io, .{ .sub_path = tmp, .data = try std.mem.concat(a, u8, &.{ data, "\n" }) });
-        try cwd.rename(tmp, cwd, "six.lock", io);
-        return log.print("locked {d} packages for {s} in six.lock\n", .{ closure.packages.len, root.id });
-    }
-    try engine.buildInto(io, a, log, stats, &plan, "package", results[0..plan.tasks.len]);
+    const data = try std.json.Stringify.valueAlloc(a, closure, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    if (data.len >= 1024 * 1024) return error.LockTooLarge;
+    const tmp = ".out/six.lock.tmp";
+    try cwd.writeFile(io, .{ .sub_path = tmp, .data = try std.mem.concat(a, u8, &.{ data, "\n" }) });
+    try cwd.rename(tmp, cwd, "six.lock", io);
+    return log.print("locked {d} packages for {s} in six.lock\n", .{ closure.packages.len, root.id });
 }
