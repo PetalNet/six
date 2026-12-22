@@ -1001,7 +1001,9 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 	natives = if (has_library and !in_library) [] else own.map(|{ libraries, .. }| libraries).join()
 	link_args = if (crate.kind == Lib or crate.kind == StaticLib) [] else own.map(|asked| asked.link_args).join().keep_if(|{ to, .. }| to.is_empty() or to == unit.target.name).map(|{ value, .. }| "-Clink-arg=${value}")
 	common = ["--crate-name", crate.name, "--edition", unit.target.edition].concat(linked.map(|library| "-Ldependency=${library_place(library)}")).concat(unit.features.map(|feature| ["--cfg", "feature=\"${feature}\""]).join()).concat(externs.map(|{ name, crate: library }| ["--extern", "${name}=${library_file(library)}"]).join()).concat(own.map(|{ flags, .. }| flags).join()).concat(told.map(|{ searches, .. }| searches).join())
-	source = unit.target.src_path.drop_prefix(Build.input_path(""))
+	# Like Cargo, name a downloaded crate's file in full. A script may use its
+	# `file!()` to find others, and does not run where rustc does.
+	source = if (crate.from == Registry) unit.target.src_path else unit.target.src_path.drop_prefix(Build.input_path(""))
 	compiled = |emit, levels| ["--crate-type", crate_type, "--emit=${emit}"].concat(common).concat(codegen.map(|option| "-C${option}")).concat(kind_flags).concat(if (unit.mode == "test") ["--test"] else []).concat(natives).concat(link_args).concat(levels)
 	(argv, outputs) = match tool {
 		Rustc if crate.kind == Lib or crate.kind == ProcMacro => ([rustc_path].concat(compiled("link", lints)).concat(["-o", library_file(crate), source]), [Build.tree("library", library_place(crate))])
