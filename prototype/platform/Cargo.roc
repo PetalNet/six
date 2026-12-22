@@ -68,7 +68,7 @@ Cargo := [].{
 		.and_then(
 			|graph| {
 				manifests_read = graph.members.fold([], |seen, { manifest, .. }| if (seen.contains(manifest)) seen else seen.append(manifest))
-				Build.all(manifests_read.map(|path| Build.read_source("${member.root}/${path}", |text| without_lints(path, text)))).and_then(|_| Build.all(graph.members.map(|unit| unit.lint)))
+				Build.all(manifests_read.map(|path| Build.read_source(under(member.root, path), |text| without_lints(path, text)))).and_then(|_| Build.all(graph.members.map(|unit| unit.lint)))
 			},
 		)
 		.and_then(|checks| Build.group("${member.name}:clippy", "cargo", checks))
@@ -106,6 +106,10 @@ Cargo := [].{
 	link = |unit, libraries| (unit.link)(libraries)
 }
 
+## A path in the workspace, whose `root` is empty at the top of a repository.
+under : Str, Str -> Str
+under = |root, path| if (root.is_empty()) path else "${root}/${path}"
+
 whole : Cargo.Member -> Cargo.Workspace
 whole = |{ name, root, sources, member, features }| { name, root, sources, member, features, binary: "" }
 
@@ -129,7 +133,7 @@ only_root = |{ units, roots, .. }| match roots {
 }
 
 plan_units : Cargo.Workspace, Str, List(Str), List(Str) -> Build(Planning)
-plan_units = |workspace, name, verb, selection| Build.read_source("${workspace.root}/Cargo.lock", locked).and_then(
+plan_units = |workspace, name, verb, selection| Build.read_source(under(workspace.root, "Cargo.lock"), locked).and_then(
 	|pins| Build.all(pins.map(download)).and_then(
 		|_| Build.all([
 			Build.task("${name}:plan", "cargo", plan_action(workspace, verb, selection, pins)),
@@ -177,7 +181,7 @@ cargo_env = [
 	{ name: "RUSTFLAGS", value: "-C ${linker}" },
 ]
 
-manifests = |root, sources| ["Cargo.toml", "Cargo.lock"].concat(sources).map(|path| Build.source("${root}/${path}", path))
+manifests = |root, sources| ["Cargo.toml", "Cargo.lock"].concat(sources).map(|path| Build.source(under(root, path), path))
 
 command = |root, sources, inputs, args, outputs, extra_env| Run({
 	toolchain,
@@ -332,6 +336,9 @@ Crate : {
 	sources : List(Build.Input),
 	unit : Planned,
 	package_info : Package,
+
+	## rustc's options for link-time optimization.
+	lto : List(Str),
 }
 
 ## `artifact` tells whether the plan is for one program or static library.
@@ -345,10 +352,11 @@ parse_units = |workspace, artifact, units_json, metadata_json, cfg| {
 	infos = Dict.from_list(metadata.crates.map(|info| (info.id, info)))
 	checkouts = metadata.crates.keep_if(|info| info.source == Err(Null)).map(directory_of)
 	targeted = plan.roots.fold_try(Set.empty(), |seen, root| for_target(plan.units, seen, root))?
+	on_host = for_host(plan.units)?
 	crates = plan.units.map_with_index(|unit, i| (unit, i)).map_try(
 		|(unit, i)| {
 			info = infos.get(unit.pkg_id).map_err(|_| "Cargo's metadata lacks ${unit.pkg_id}")?
-			describe(workspace, checkouts, unit, info, targeted.contains(i), artifact and plan.roots.contains(i))
+			describe(workspace, checkouts, unit, info, targeted.contains(i), on_host.contains(i), artifact and plan.roots.contains(i))
 		},
 	)?
 	context = { crates, cfg: script_cfg(cfg) }
@@ -408,6 +416,29 @@ for_target = |units, seen, i| if seen.contains(i) {
 	}
 }
 
+## What macros and build scripts link, which may include crates of the binary.
+for_host : List(Planned) -> Try(Set(U64), Str)
+for_host = |units| units.keep_if(|unit| is_macro(unit) or (is_script(unit) and !is_run(unit))).fold_try(
+	Set.empty(),
+	|seen, unit| unit.dependencies.fold_try(seen, |state, { index, .. }| for_target(units, state, index)),
+)
+
+## As Cargo does: what links the target's crates optimizes them together, and
+## they carry only the bitcode for that. Crates that a macro or a build script
+## links too also need machine code. Those programs themselves never need it.
+link_time : Str, Kind, Bool, Bool -> List(Str)
+link_time = |setting, kind, targeted, on_host| {
+	without = ["embed-bitcode=no"]
+	match setting {
+		"false" => without
+		_ if !targeted or kind == ProcMacro or kind == BuildScript => without
+		"off" => ["lto=off"].concat(without)
+		_ if kind == Lib => if (on_host) [] else ["linker-plugin-lto"]
+		"true" => ["lto"]
+		_ => ["lto=${setting}"]
+	}
+}
+
 directory_of : Package -> Str
 directory_of = |info| info.manifest_path.drop_prefix(Build.input_path("")).drop_suffix("Cargo.toml").drop_suffix("/")
 
@@ -415,8 +446,8 @@ within : Str, Str -> Bool
 within = |directory, path| directory.is_empty() or path == directory or path.starts_with("${directory}/")
 
 ## Finds a unit's sources, or explains why Six cannot build it.
-describe : Cargo.Workspace, List(Str), Planned, Package, Bool, Bool -> Try(Crate, Str)
-describe = |workspace, checkouts, unit, package_info, targeted, is_root| {
+describe : Cargo.Workspace, List(Str), Planned, Package, Bool, Bool, Bool -> Try(Crate, Str)
+describe = |workspace, checkouts, unit, package_info, targeted, on_host, is_root| {
 	name = unit.target.name.replace_each("-", "_")
 	{ name: member, version, source, .. } = package_info
 	reject = |reason| Err("${member} ${version}: ${reason}")
@@ -426,9 +457,6 @@ describe = |workspace, checkouts, unit, package_info, targeted, is_root| {
 		Ok(_) => {
 			return reject("only workspace and crates.io crates are supported")
 		}
-	}
-	if unit.profile.lto != "false" {
-		return reject("link-time optimization is not supported")
 	}
 	directory = directory_of(package_info)
 	base = "${if (targeted) "//cargo:" else "//cargo:host:"}${member}@${version}"
@@ -458,9 +486,10 @@ describe = |workspace, checkouts, unit, package_info, targeted, is_root| {
 	listed = workspace.sources.keep_if(|path| path != directory and within(directory, path) and !inner.any(|other| within(other, path)))
 	sources = match from {
 		Registry => [Artifact({ producer: download_name(member, version), output: "source", path: directory, overlay: Bool.False })]
-		Checkout => (if (listed.is_empty()) [directory] else listed).map(|path| Build.source("${workspace.root}/${path}", path))
+		Checkout => (if (listed.is_empty()) [directory] else listed).map(|path| Build.source(under(workspace.root, path), path))
 	}
-	Ok({ member, version, directory, name, from, kind, output, task, sources, unit, package_info })
+	lto = link_time(unit.profile.lto, kind, targeted, on_host)
+	Ok({ member, version, directory, name, from, kind, output, task, sources, unit, package_info, lto })
 }
 
 ## Whether an integration test could ask for a program of its package.
@@ -854,7 +883,7 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 		"overflow-checks=${switch(profile.overflow_checks)}",
 		"panic=${profile.panic}",
 		"strip=${profile.strip}",
-	].append("debuginfo=${profile.debuginfo}").concat(number("codegen-units", profile.codegen_units))
+	].append("debuginfo=${profile.debuginfo}").concat(crate.lto).concat(number("codegen-units", profile.codegen_units))
 	(crate_type, kind_flags, kind_inputs) = match crate.kind {
 		Lib => ("lib", [], [])
 		StaticLib => ("staticlib", [], [])
@@ -873,7 +902,7 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 		Rustc if crate.kind == Lib or crate.kind == ProcMacro => ([rustc_path].concat(compiled("link")).concat(["-o", library_file(crate), source]), [Build.tree("library", library_place(crate))])
 		Rustc => ([rustc_path].concat(compiled("link")).concat(["-o", Build.output_path(crate.output), source]), [Build.output(crate.output, crate.output)])
 		Clippy => (logged(["/usr/local/bin/clippy-driver"].concat(compiled("metadata")).concat(["--out-dir", "/tmp", source])), [Build.output("log", "log")])
-		Rustdoc => (logged(["/usr/local/bin/rustdoc", "--test", "--crate-type", "lib"].concat(common).concat(["-C${linker}", source])), [Build.output("log", "log")])
+		Rustdoc => (logged(["/usr/local/bin/rustdoc", "--test", "--crate-type", "lib"].concat(common).concat([linker].concat(crate.lto).map(|option| "-C${option}")).append(source)), [Build.output("log", "log")])
 	}
 	Run({
 		toolchain,

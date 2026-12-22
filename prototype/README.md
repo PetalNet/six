@@ -318,8 +318,11 @@ but no CMake, Make, Perl or Python. If a script passes on the path of a file in
 its own package, such as a header, the scripts after it see that package too.
 Links in `OUT_DIR` become copies of what they name.
 
-`Cargo.unit_graph` names the crate it refuses when a build uses link-time
-optimization, a git dependency or another registry.
+A profile's `lto` works as it does in Cargo: the binary optimizes its crates
+together, while macros and build scripts stay out of it.
+
+`Cargo.unit_graph` names the crate it refuses when a build uses a git dependency
+or another registry.
 
 `Cargo.test`, `Cargo.clippy` and `Cargo.format` check one package the way
 `cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` do:

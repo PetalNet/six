@@ -415,8 +415,14 @@ fi
             self.assertIn(reason, self.cli('build', 'crates', code=1))
         lock.write_text(locked)
         workspace = self.work / 'examples/cargo/Cargo.toml'
+        size = lambda log: (self.work / log.split('//cargo:app@0.1.0/app: ')[1].splitlines()[0] / 'app').stat().st_size
+        self.cli('build', 'crates')
+        separate = size(self.cli('build', 'crates'))
         workspace.write_text(workspace.read_text() + '[profile.release]\nlto = true\n')
-        self.assertIn('link-time optimization is not supported', self.cli('build', 'crates', code=1))
+        self.cli('build', 'crates')
+        together = self.cli('build', 'crates')
+        self.assertEqual(run(together), 'Good evening, Six! (3 letters)\n')
+        self.assertLess(size(together), separate * 0.9)
 
     def test_cargo_scripts(self):
         def crate(name, files, manifest=''):
@@ -515,7 +521,7 @@ fi
         self.assertIn('no compiler here', self.cli('build', 'app', code=1))
 
     def test_cargo_checks(self):
-        root = self.work / 'ws'
+        root = self.work
         locked = (self.work / 'examples/cargo/Cargo.lock').read_text()
         itoa = re.search(r'\[\[package\]\]\nname = "itoa"\n(?:.+\n)+', locked).group()
         for path, text in {
@@ -569,7 +575,7 @@ fi
             import pf.Build
             import pf.Cargo
 
-            sum = { name: "//sum", root: "ws", sources: ["src", "examples", "tests", "vendor/cases"], member: "sum", features: [] }
+            sum = { name: "//sum", root: "", sources: ["src", "examples", "tests", "vendor/cases"], member: "sum", features: [] }
 
             check = |group, build| Build.target({ name: "//${group}", group, outputs: [] }, build)
 
