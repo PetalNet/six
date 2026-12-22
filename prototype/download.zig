@@ -20,6 +20,9 @@ var pinning: std.Io.Mutex = .init;
 /// Unpacking shares one staging directory, and pins may share an archive.
 var unpacking: std.Io.Mutex = .init;
 
+/// Compilers in npm packages can exceed 64 MiB compressed.
+const max_bytes = 512 * 1024 * 1024;
+
 pub const Download = struct {
     path: Str,
     url: Str,
@@ -170,7 +173,7 @@ pub const Download = struct {
         const cwd = std.Io.Dir.cwd();
         try engine.requireRegular(io, path);
         const a = std.heap.page_allocator;
-        const bytes = try cwd.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
+        const bytes = try cwd.readFileAlloc(io, path, a, .limited(max_bytes));
         defer a.free(bytes);
         if (self.sha256) |hex| {
             var digest: [32]u8 = undefined;
@@ -224,7 +227,7 @@ pub const Download = struct {
         const tmp = try std.fmt.allocPrint(a, ".out/sources/.pinning-{x}", .{std.hash.Wyhash.hash(0, self.url)});
         defer cwd.deleteFile(io, tmp) catch {};
         try self.transfer(io, a, tmp);
-        const bytes = try cwd.readFileAlloc(io, tmp, a, .limited(64 * 1024 * 1024));
+        const bytes = try cwd.readFileAlloc(io, tmp, a, .limited(max_bytes));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         var pinned = self;
@@ -259,7 +262,7 @@ pub const Download = struct {
         try cwd.createDirPath(io, ".out/sources");
         try cwd.deleteTree(io, tmp);
         var child = try engine.spawn(io, .{
-            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
+            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--retry", "3", "--retry-all-errors", "--retry-delay", "1", "--max-time", "600", "--max-filesize", std.fmt.comptimePrint("{d}", .{max_bytes}), "-o", tmp, "--", self.url },
             .stdin = .ignore,
         });
         const term = try child.wait(io);
