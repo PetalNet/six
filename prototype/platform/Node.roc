@@ -8,9 +8,10 @@ Node := [].{
 	## `@duckdb/node-api` 1.x, only have builds for glibc.
 	Libc : [Musl, Glibc]
 
-	## The release that a file such as `.nvmrc` or `.node-version` names.
+	## The release that a file such as `.nvmrc` or `.node-version` names, or
+	## that a pnpm-lock.yaml pins for `devEngines.runtime`.
 	file : Str, Libc -> Build(Str)
-	file = |path, libc| Build.read_source(path, |text| Ok(text.trim())).and_then(|version| release(version, libc))
+	file = |path, libc| Build.read_source(path, |text| named(path, text)).and_then(|version| release(version, libc))
 
 	## A release by its version, such as `25.2.1`. `25` or `25.2` means the
 	## newest one that this copy of Six knows.
@@ -20,6 +21,16 @@ Node := [].{
 		Ok({ found, sums }) => Build.task("//node:cpu", "internal", probe).and_then(
 			|built| Build.read(built, "env", |text| toolchain(found, sums, libc, text.contains(".target = \"aarch64"))),
 		)
+	}
+}
+
+named : Str, Str -> Try(Str, Str)
+named = |path, text| if !path.ends_with("pnpm-lock.yaml") {
+	Ok(text.trim())
+} else {
+	match text.split_first("\n  node@runtime:") {
+		Ok({ after, .. }) => Ok(after.split_on(":").first() ?? "")
+		Err(_) => Err("${path} pins no Node. Set `devEngines.runtime` in package.json with `onFail` as `download`, or name a release in the plan.")
 	}
 }
 

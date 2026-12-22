@@ -26,6 +26,16 @@ SIX = ROOT / '.out/six'
 EMULATED = Path('/proc/sys/fs/binfmt_misc/qemu-aarch64').exists()
 
 
+# pnpm 12 pins its own executables in a document before the lockfile.
+PNPM_12_PIN = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.30.1\n        version: 12.30.1\n\npackages:\n" + ''.join(
+    f"\n  '@pnpm/exe.linux-{key}@12.30.1':\n    resolution: {{integrity: {sri}}}\n" for key, sri in {
+        'arm64': 'sha512-3SiAKy6D4+Fs7jy3xNIdL1bt1Ag9DD8K5FGBhEV5ouMZXJ8XBcBEdqZrdypwoU3r58m/nd9qy9pRkaMwnapeRg==',
+        'arm64-musl': 'sha512-ekXoLYK9QA8SNjtjGbO88qP5o8foZOVIM/EvgaZZ2UwEKA83Ww9HWlJ4CP7fQgJnh77KoXD6T+z7xESlzmvbaQ==',
+        'x64': 'sha512-WMPwIwsKex7d1yHcJt+cbaDV3cgqG26kVf3+0D4lk0UbjdPwi2OpTh2lj7XaeC9yLvcY4ymwwDaK6P+TLrP5aQ==',
+        'x64-musl': 'sha512-LscuMHK2bXLBdDZFRmuNz6oNxFXtbdCxRZ4A5r0gEkhAhRa289H0addQWcWS55QrRA/scZ4sa/iFFfxqLmjwjw==',
+    }.items()) + '\n---\n'
+
+
 class Six(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(dir=ROOT / '.out')
@@ -1283,14 +1293,6 @@ fi
         lock = lock.replace('snapshots:\n', 'snapshots:\n' + ''.join(f"\n  '{name}{key}@2.6.0':\n    optional: true\n" for key in native))
         (repo / 'pnpm-lock.yaml').write_text(lock)
         newer = {'11.29.1': '+sha512.c13adfdbf6ba9addb9714ca4dc9538819d49c16ed3f142ff1d509c259df825378f6884aa6c673b0c67ded5d08e7ca5e052393a4d638f72ef3981472989836c73', '12.30.1': ''}
-        # pnpm 12 pins its own executables in a document before the lockfile.
-        tools = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.30.1\n        version: 12.30.1\n\npackages:\n" + ''.join(
-            f"\n  '@pnpm/exe.linux-{key}@12.30.1':\n    resolution: {{integrity: {sri}}}\n" for key, sri in {
-                'arm64': 'sha512-3SiAKy6D4+Fs7jy3xNIdL1bt1Ag9DD8K5FGBhEV5ouMZXJ8XBcBEdqZrdypwoU3r58m/nd9qy9pRkaMwnapeRg==',
-                'arm64-musl': 'sha512-ekXoLYK9QA8SNjtjGbO88qP5o8foZOVIM/EvgaZZ2UwEKA83Ww9HWlJ4CP7fQgJnh77KoXD6T+z7xESlzmvbaQ==',
-                'x64': 'sha512-WMPwIwsKex7d1yHcJt+cbaDV3cgqG26kVf3+0D4lk0UbjdPwi2OpTh2lj7XaeC9yLvcY4ymwwDaK6P+TLrP5aQ==',
-                'x64-musl': 'sha512-LscuMHK2bXLBdDZFRmuNz6oNxFXtbdCxRZ4A5r0gEkhAhRa289H0addQWcWS55QrRA/scZ4sa/iFFfxqLmjwjw==',
-            }.items()) + '\n---\n'
         example = self.plan.read_text().split('pnpm_report = ')[1].split('\n\n')[0].replace('examples/pnpm', '')
         plan = ('app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Node\nimport pf.Pnpm\n\nreport = ' + example +
                 '\n\nplan = [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)]\n')
@@ -1328,7 +1330,7 @@ fi
                 (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', f'Node.release("24", {libc})'))
                 if version == '12.30.1' and libc == 'Musl':
                     self.assertIn(f'pnpm-lock.yaml does not pin @pnpm/exe.linux-{cpu}-musl@12.30.1', build(six, 1))
-                    (repo / 'pnpm-lock.yaml').write_text(tools + locked)
+                    (repo / 'pnpm-lock.yaml').write_text(PNPM_12_PIN + locked)
                 path = build(six).split('artifact //pnpm:start/log: ')[1].splitlines()[0]
                 self.assertEqual((repo / path).read_text(), f'Hello, pnpm! 3 is odd.\n{cpu}\nwatcher-linux-{cpu}-{libc.lower()}\n')
                 self.assertNotIn('building //', build(six))
@@ -1338,6 +1340,71 @@ fi
             (repo / '.nvmrc').write_text('lts/*\n')
             (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', 'Node.file(".nvmrc", Musl)'))
             self.assertIn('Six knows no Node release lts/*', build(six, 1))
+
+    def test_pnpm_runtime(self):
+        # A project that pins Node as a dependency runs the toolchain's copy of it.
+        repo = self.work / 'runtime'
+        repo.mkdir()
+        plan = textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Node
+            import pf.Pnpm
+
+            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: NODE, integrity: "", config: [], sources: [], scripts: [], outputs: [], env: [] })
+
+            plan = [Build.target({ name: "//version", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:version", group: "app", member: ".", args: ["--silent", "start"], sources: [], outputs: [] })))]
+            """)
+        ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
+        # pnpm 10 and later versions describe the executable differently.
+        for pnpm, before, executable in [(ten, '', ' bin/node'), ('pnpm@12.30.1', PNPM_12_PIN, '\n              node: bin/node')]:
+            (repo / 'package.json').write_text(json.dumps({
+                'packageManager': pnpm, 'scripts': {'start': 'node -p process.version && node_modules/.bin/node -p process.execPath'},
+                'devEngines': {'runtime': {'name': 'node', 'version': '24.9.0', 'onFail': 'download'}}}))
+            (repo / 'pnpm-lock.yaml').write_text(before + textwrap.dedent("""\
+                lockfileVersion: '9.0'
+
+                settings:
+                  autoInstallPeers: true
+                  excludeLinksFromLockfile: false
+
+                importers:
+
+                  .:
+                    devDependencies:
+                      node:
+                        specifier: runtime:24.9.0
+                        version: runtime:24.9.0
+
+                packages:
+
+                  node@runtime:24.9.0:
+                    resolution:
+                      type: variations
+                      variants:
+                        - resolution:
+                            archive: tarball
+                            bin:EXECUTABLE
+                            integrity: sha256-zvLmWJf5cIi1EvkiiWpW3j7AYU0CCBbvDst2KQ5wi4E=
+                            type: binary
+                            url: https://nodejs.org/download/release/v24.9.0/node-v24.9.0-linux-x64.tar.gz
+                          targets:
+                            - cpu: x64
+                              os: linux
+                    version: 24.9.0
+                    hasBin: true
+
+                snapshots:
+
+                  node@runtime:24.9.0: {}
+                """).replace('EXECUTABLE', executable))
+            (repo / 'plan.roc').write_text(plan.replace('NODE', 'Node.file("pnpm-lock.yaml", Musl)'))
+            log = self.cli('build', cwd=repo)
+            self.assertEqual((repo / log.split('artifact //app:version/log: ')[1].splitlines()[0]).read_text(), 'v24.9.0\n/usr/local/bin/node\n')
+            self.assertNotIn('building //', self.cli('build', cwd=repo))
+        (repo / 'plan.roc').write_text(plan.replace('NODE', 'Node.release("24.10.0", Musl)'))
+        self.assertIn("pnpm-lock.yaml pins Node 24.9.0, but the plan's Node is 24.10.0", self.cli('build', cwd=repo, code=1))
 
     def test_pnpm_local_paths(self):
         repo = self.work / 'local'

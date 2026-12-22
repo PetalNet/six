@@ -65,17 +65,23 @@ install_with : Pnpm.Spec, Str -> Build(Pnpm.Workspace)
 install_with = |spec, toolchain| Build.all([
 	Build.read_source(under(spec.root, "pnpm-lock.yaml"), |text| Ok(text)),
 	Build.read_source(under(spec.root, "package.json"), |text| Ok(text)),
-	Build.task("${spec.name}:node", "pnpm", Capture({ toolchain, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl')"], env: [], inputs: [], output: "platform" })).and_then(
+	Build.task("${spec.name}:node", "pnpm", Capture({ toolchain, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl') + '\\n' + process.versions.node"], env: [], inputs: [], output: "platform" })).and_then(
 		|built| Build.read(built, "platform", |text| Ok(text.trim())),
 	),
 ]).and_then(
 	|texts| match texts {
-		[lock, manifest, platform_name] => match (read_lock(documents(lock).main, platform_name), pinned_pnpm(manifest, documents(lock).tools, platform_name, spec.integrity)) {
-			(Ok(locked), Ok(pnpm)) => Build.all(
-				members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
-			).map(|members| describe(spec, toolchain, locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
-			(Err(message), _) => Build.fail(message)
-			(_, Err(message)) => Build.fail(message)
+		[lock, manifest, probed] => {
+			(platform_name, version) = match probed.split_first("\n") {
+				Ok({ before, after }) => (before, after)
+				Err(_) => (probed, "")
+			}
+			match (read_lock(documents(lock).main, platform_name, version), pinned_pnpm(manifest, documents(lock).tools, platform_name, spec.integrity)) {
+				(Ok(locked), Ok(pnpm)) => Build.all(
+					members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
+				).map(|members| describe(spec, toolchain, locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
+				(Err(message), _) => Build.fail(message)
+				(_, Err(message)) => Build.fail(message)
+			}
 		}
 		_ => Build.fail("the workspace is incomplete")
 	},
@@ -174,8 +180,8 @@ entries = |text, section| text.replace_each("\r\n", "\n").split_on("\n").fold(
 unquote : Str -> Str
 unquote = |text| text.drop_prefix("'").drop_suffix("'")
 
-read_lock : Str, Str -> Try(Locked, Str)
-read_lock = |text, platform_name| {
+read_lock : Str, Str, Str -> Try(Locked, Str)
+read_lock = |text, platform_name, node_version| {
 	if !text.starts_with("lockfileVersion: '9.0'") {
 		return Err("pnpm-lock.yaml does not have version 9.0, which pnpm 9 to 12 write")
 	}
@@ -207,18 +213,26 @@ read_lock = |text, platform_name| {
 		},
 	)?
 	found = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, platform_name)).map_try(|{ key, lines }| locate(key, lines))?
+	for place in found {
+		match place {
+			Runtime(version) if version != node_version => {
+				return Err("pnpm-lock.yaml pins Node ${version}, but the plan's Node is ${node_version}. Set `node` to `Node.file(\"pnpm-lock.yaml\", Glibc)`, or refresh the lockfile.")
+			}
+			_ => {}
+		}
+	}
 	Ok({
 		importers,
 		tarballs: found.map(
 			|place| match place {
 				Registry(pin) => [pin]
-				Local(_) => []
+				_ => []
 			},
 		).join(),
 		local: found.map(
 			|place| match place {
-				Registry(_) => []
 				Local(path) => [path]
+				_ => []
 			},
 		).join(),
 	})
@@ -258,9 +272,14 @@ installs = |lines, platform_name| [("os", "linux"), ("cpu", (platform_name.split
 	},
 )
 
-## Where a package comes from: npm's registry, or a path in the workspace.
-locate : Str, List(Str) -> Try([Registry(Tarball), Local(Str)], Str)
-locate = |id, lines| {
+## Where a package comes from: npm's registry, a path in the workspace, or a
+## release of Node, which `devEngines.runtime` makes a dependency.
+Place : [Registry(Tarball), Local(Str), Runtime(Str)]
+
+locate : Str, List(Str) -> Try(Place, Str)
+locate = |id, lines| if id.starts_with("node@runtime:") {
+	Ok(Runtime(id.drop_prefix("node@runtime:")))
+} else {
 	resolution = lines.find_first(|line| line.starts_with("resolution: {")) ?? ""
 	fields = resolution.drop_prefix("resolution: {").drop_suffix("}").split_on(", ")
 	field = |key| fields.find_first(|text| text.starts_with("${key}: ")).map_ok(|text| unquote(text.drop_prefix("${key}: ")))
@@ -279,7 +298,7 @@ locate = |id, lines| {
 	}
 }
 
-local_path : Str, Str -> Try([Registry(Tarball), Local(Str)], Str)
+local_path : Str, Str -> Try(Place, Str)
 local_path = |id, path| match confine(id, ".", path) {
 	Ok(".") => Err("pnpm-lock.yaml: ${id} is the whole workspace")
 	Ok(found) => Ok(Local(found))
@@ -386,7 +405,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 					"pnpm",
 					Run({
 						toolchain,
-						argv: [node_path, ".six/install.mjs"].concat((pinned.command)(".six/pnpm")).concat(pinned.flags),
+						argv: [node_path, ".six/install.mjs", Str.join_with(importers.map(|{ path, .. }| path), "\n")].concat((pinned.command)(".six/pnpm")).concat(pinned.flags),
 						env: base_env.append({ name: "CI", value: "true" }),
 						inputs: checkout(
 							manifests.append("pnpm-lock.yaml").concat(members.map(|path| "${path}/package.json")).drop_if(|path| covers(install_local, path)),
@@ -516,25 +535,55 @@ bin_script = Str.join_with(
 )
 
 ## Serves the downloaded tarballs to pnpm on this sandbox's own loopback, then
-## drops the files where pnpm records the time of the install.
+## drops the files where pnpm records the time of the install. If the lockfile
+## pins Node, pnpm gets a package that runs the toolchain's copy of it, so the
+## sandbox's lockfile names that package instead of a release on nodejs.org.
 install_script : Str
 install_script = Str.join_with(
 	[
 		"import { spawn } from \"node:child_process\";",
-		"import { createReadStream, existsSync, rmSync } from \"node:fs\";",
+		"import { createHash } from \"node:crypto\";",
+		"import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from \"node:fs\";",
 		"import { createServer } from \"node:http\";",
+		"import { gzipSync } from \"node:zlib\";",
+		"const wrapper = \"#!/bin/sh\\nexec ${node_path} \\\"$@\\\"\\n\";",
+		"const lock = readFileSync(\"pnpm-lock.yaml\", \"utf8\").replaceAll(\"\\r\\n\", \"\\n\");",
+		"const releases = /(\\n  node@runtime:.*\\n    resolution:\\n      type: variations\\n      variants:\\n)((?: {8}.*\\n)+)/g;",
+		"if (releases.test(lock)) {",
+		"  const file = Buffer.from(wrapper);",
+		"  const header = Buffer.alloc(512);",
+		"  const field = (offset, text) => header.write(text, offset);",
+		"  field(0, \"node/bin/node\"), field(100, \"0000755\"), field(108, \"0000000\"), field(116, \"0000000\");",
+		"  field(124, file.length.toString(8).padStart(11, \"0\")), field(136, \"0\".repeat(11)), field(148, \" \".repeat(8)), field(156, \"0\"), field(257, \"ustar\\x0000\");",
+		"  field(148, header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, \"0\") + \"\\0\");",
+		"  const tarball = gzipSync(Buffer.concat([header, file, Buffer.alloc(512 - file.length + 1024)]));",
+		"  mkdirSync(\".six/registry\", { recursive: true });",
+		"  writeFileSync(\".six/registry/node.tgz\", tarball);",
+		"  const integrity = \"sha256-\" + createHash(\"sha256\").update(tarball).digest(\"base64\");",
+		"  writeFileSync(\"pnpm-lock.yaml\", lock.replace(releases, (_, start, variants) => start + [",
+		"    \"        - resolution:\", \"            archive: tarball\", variants.match(/ {12}bin:(\\n {14}.*|.+)(?=\\n)/)[0], \"            integrity: \" + integrity,",
+		"    \"            type: binary\", \"            url: http://127.0.0.1:4873/node.tgz\", \"          targets:\\n\" + [\"\", \"              libc: musl\\n\"].map((libc) => \"            - cpu: \" + process.arch + \"\\n              os: linux\\n\" + libc).join(\"\"),",
+		"  ].join(\"\\n\")));",
+		"}",
 		"const missing = [];",
+		"const members = process.argv[2].split(\"\\n\");",
 		"createServer((request, response) => {",
 		"  const path = \".six/registry\" + decodeURIComponent(request.url);",
 		"  if (path.endsWith(\".tgz\") && existsSync(path)) return createReadStream(path).pipe(response);",
 		"  missing.push(request.url);",
 		"  response.writeHead(404).end();",
 		"}).listen(4873, \"127.0.0.1\", () => {",
-		"  const [pnpm, ...first] = process.argv.slice(2);",
-		"  const flags = [\"--frozen-lockfile\", \"--ignore-scripts\", \"--store-dir\", \"/tmp/store\", \"--registry\", \"http://127.0.0.1:4873/\", \"--reporter\", \"append-only\"];",
+		"  const [pnpm, ...first] = process.argv.slice(3);",
+		"  const flags = [\"--frozen-lockfile\", \"--ignore-scripts\", \"--config.save=false\", \"--store-dir\", \"/tmp/store\", \"--registry\", \"http://127.0.0.1:4873/\", \"--reporter\", \"append-only\"];",
 		"  spawn(pnpm, [...first, \"install\", ...flags], { stdio: \"inherit\" }).on(\"exit\", (code) => {",
 		"    for (const path of missing) console.error(\"Six did not download \" + path);",
 		"    for (const name of [\".modules.yaml\", \".pnpm-workspace-state-v1.json\"]) rmSync(\"node_modules/\" + name, { force: true });",
+		"    // pnpm 11 and 12 link this one into their store, which goes away.",
+		"    for (const link of members.map((path) => path + \"/node_modules/.bin/node\")) {",
+		"      if (!lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) continue;",
+		"      rmSync(link);",
+		"      writeFileSync(link, wrapper, { mode: 0o755 });",
+		"    }",
 		"    process.exit(code ?? 1);",
 		"  });",
 		"});",

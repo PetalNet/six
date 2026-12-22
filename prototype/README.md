@@ -120,8 +120,9 @@ sees.
 [examples/repositories](examples/repositories) holds complete plans for two public
 repositories, a 20-member workspace and a single package.
 
-`Node.file` reads the release from `.nvmrc` or `.node-version`. Without such a
-file, name one, as in `Node.release("25.2.1", Musl)`. A shorter version, such as
+`Node.file` reads the release from `.nvmrc`, `.node-version`, or the
+`pnpm-lock.yaml` of a project that pins Node in `devEngines.runtime`. Without such
+a file, name one, as in `Node.release("25.2.1", Musl)`. A shorter version, such as
 `25`, means the newest 25 release that your copy of Six knows. Six carries the
 checksums of the Linux releases since Node 18, so nothing is trusted on download. To
 use a later release, update Six, or give the plan [a lock of your
@@ -697,6 +698,10 @@ records it. Packages always go in `node_modules`, even if the project sets
 `enableGlobalVirtualStore`. pnpm 11 and 12 also check each locked package's age and
 publisher against the registry. Six turns those checks off, because the sandbox
 has no network, so run `pnpm install` with them on when the lockfile changes.
+
+If `devEngines.runtime` makes Node a dependency, pnpm installs a small program in
+its place that starts the plan's Node, which must be the release that the lockfile
+pins. Nothing downloads Node twice. Deno and Bun are refused.
 
 Six gives pnpm the directories and tarballs that `file:` and `link:` dependencies
 name, and pnpm packs or checks them itself. Editing one repeats the install, and
