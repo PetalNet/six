@@ -5,8 +5,10 @@ The same plan builds [local packages](six.json) that discover dependencies at bu
 Use it on a local filesystem with Linux user namespaces, `flock`, and atomic
 directory rename. The executor and server share a store.
 
-**Build only repositories that you trust.** Actions run in a sandbox, but a
-repository can still [run code on your machine](#trust-and-limits).
+**On Linux and in WSL2, a repository's own tools run only in a sandbox.** Windows
+has none for native actions, so build only repositories that you trust there. Delete
+an `.out` that came with a repository, as [Six reuses the results in
+it](#trust-and-limits).
 
 Install Bash, bubblewrap (`bwrap`), curl, GNU tar, xz, zstd, coreutils,
 `cmp` and `flock`. No system Zig or Roc is required. The checks also use
@@ -78,9 +80,8 @@ plan](#any-repository-can-have-a-plan) covers what a plan names.
 
 A fresh clone needs only the installed `six`. The first build that needs a
 toolchain lock assembles it from its pinned, checksummed archives in
-`${XDG_CACHE_HOME:-~/.cache}/six`, then links it into the clone's private
-`.out/toolchains`. Later clones reuse the cached tree, and identical sources
-produce the same action keys in every clone.
+`${XDG_CACHE_HOME:-~/.cache}/six`. Later clones reuse the cached tree, and
+identical sources produce the same action keys in every clone.
 
 Run Six from the directory that holds `plan.roc` or any directory below it. Six
 walks up to the nearest one, stopping at a Git or `.out` boundary.
@@ -164,7 +165,7 @@ b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e https://ziglang
 ```
 
 `six.exe` downloads it with Windows curl, checks the hash and unpacks it into
-`.out/toolchains/DIGEST/root` without its top-level directory. Its actions run
+`%LOCALAPPDATA%\six\.out\toolchains\DIGEST\root` without its top-level directory. Its actions run
 on Windows itself, with no WSL2, and build for that host. Recipe paths keep
 their Linux spelling: `/tmp/work` names the action's input copies, `/tmp/out`
 its output directory, `/tmp` a private temporary directory, and any other
@@ -256,12 +257,12 @@ Windows and Linux store locks are independent.
 ## The seed builds a sandboxed copy of six
 
 [`provision.sh`](provision.sh) verifies each download against a SHA-256 pin
-before extraction. [`bootstrap.lock`](bootstrap.lock) supplies [Zig 0.17.1](https://github.com/roc-lang/roc/blob/0.1.0/build.zig.zon#L4),
+before extraction, and unpacks it in a sandbox. [`bootstrap.lock`](bootstrap.lock) supplies [Zig 0.17.1](https://github.com/roc-lang/roc/blob/0.1.0/build.zig.zon#L4),
 Roc 0.1.0, its glue generator, and the platform's musl CRT
 and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, Clippy, rustfmt,
 the Rust standard library, Alpine musl, libgcc, BusyBox and CA certificates, and
 the same Zig, which compiles C. Each lock selects its own read-only
-action root at `.out/toolchains/<lockfile-sha256>/root/`.
+action root at `.out/toolchains/<lockfile-sha256>/root/` in Six's user cache.
 
 1. [`run.sh`](run.sh) uses the pinned tools on the host to compile a temporary
    seed executor and host archive. This is the trusted stage zero.
@@ -754,8 +755,7 @@ it, and chooses again, until nothing is left to discover. Only then do the other
 packages build, since a later discovery could change which release they use. A chain
 of packages in which each is discovered by the last can be about 60 long.
 
-A package from another project must use a toolchain that Six carries, because Six
-installs toolchains outside the sandbox. Its `downloads` need `with_origins`. An
+A package from another project must use a toolchain that Six carries. Its `downloads` need `with_origins`. An
 `Index` source is a JSON list of descriptions, whose packages state a pinned
 download for every recipe source.
 
@@ -825,7 +825,8 @@ Tasks chosen inside `and_then` cannot add origins, so give each ecosystem a
 
 `six` carries its Roc platform and the locks `bootstrap.lock`, `toolchain.lock`,
 `node.lock` and `node-glibc.lock`. A `plan.roc` elsewhere names the platform that
-Six writes to `.out`, and a lock of the same name in the repository wins:
+Six writes to `.out`. For a task's `toolchain`, a lock of the same name in the
+repository wins, but Six always compiles `plan.roc` with its own Roc:
 
 ```roc
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
@@ -981,18 +982,28 @@ refuses every platform but its own, `.out/platform/main.roc`, which it writes ag
 each build. Six's checkout names `platform/main.roc` instead, and each file there must
 match the copy inside `six`. After editing the platform, run `bash run.sh`.
 
-That check does not make an untrusted repository safe to build. A repository can
-supply its own toolchain lock, and Six runs the `install.sh` of a generic `.tar.xz`
-in it outside the sandbox. Six also trusts what it finds in `.out`, including unpacked
-compilers, so a repository must not come with one.
+Six chooses the Roc that it runs outside the sandbox by a lock that it carries, and
+runs only toolchains that it unpacked itself in the user cache. It ignores any in the
+workspace. A repository can supply locks for its tasks. Six downloads their archives
+on the host, checks them, and unpacks each in a bubblewrap sandbox, where the
+`install.sh` of a generic `.tar.xz` also runs. That sandbox has no network, sees the
+host's `/usr` but no home directory, and can write only to the new toolchain. Unpacking
+uses the `tar`, `xz`, `zstd` and Bash in `/usr` or `/bin`.
+
+Six refuses to build if `.out`, or a file or directory that it writes there, is a link,
+which could lead to a file such as `.git/config`. It does not check the results in
+`.out`. A repository that comes with an `.out` can forge what its actions made, and
+name files outside the workspace as results for its actions to read. Delete such an
+`.out` before the first build.
+
+Native Windows actions have no sandbox, so a plan there can run any program that its
+lock pins, with your rights.
 
 The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
 non-deterministic tools still matter. Six trusts the checkout, local action store
-and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
-on every run. Host tools run the trusted installer scripts during provisioning,
-including when a build assembles a toolchain lock from a cloned workspace;
-actions are filesystem- and network-isolated. There is no
+and the user cache; checked archive digests do not mean the assembled tree is re-audited
+on every run. Keep the cache outside every repository. There is no
 registry publishing, scoped lockfile, remote execution, OS activation, or CI
 emitter. Sandboxing requires Linux and bubblewrap.
 

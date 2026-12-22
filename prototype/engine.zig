@@ -974,11 +974,67 @@ pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) 
     return lockHost(try std.Io.Dir.cwd().readFileAlloc(io, lock, allocator, .limited(2048)));
 }
 
-/// Downloads and unpacks a Windows host lock's archive into the workspace's
-/// `.out/toolchains/DIGEST/root`, without its top-level directory.
+/// Six's directory in the user cache, which `openCache` sets. A repository can
+/// commit an `.out`, so Six runs only toolchains that it unpacked here itself.
+var cache: []const u8 = "";
+
+pub fn openCache(a: std.mem.Allocator, env: std.process.Environ) !void {
+    const names = if (windows) .{.{ "LOCALAPPDATA", "" }} else .{ .{ "XDG_CACHE_HOME", "" }, .{ "HOME", ".cache" } };
+    inline for (names) |name| {
+        const base = env.getAlloc(a, name[0]) catch |err| switch (err) {
+            error.EnvironmentVariableMissing => "",
+            else => return err,
+        };
+        if (base.len > 0) {
+            // A relative one would lie in the workspace.
+            if (!std.fs.path.isAbsolute(base)) return error.RelativeCacheDirectory;
+            cache = try std.fs.path.join(a, &.{ base, name[1], "six" });
+            return;
+        }
+    }
+    return error.CacheDirectoryUnknown;
+}
+
+/// Where the toolchain of a lock with this text belongs. A Linux toolchain on
+/// Windows is relative to the WSL user's cache.
+pub fn toolchainPath(a: std.mem.Allocator, lock: []const u8) ![]const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(lock, &digest, .{});
+    const place = try std.fmt.allocPrint(a, ".out/toolchains/{s}", .{std.fmt.bytesToHex(digest, .lower)});
+    if (windows and try lockHost(lock) == null) return place;
+    return std.fs.path.join(a, &.{ cache, place });
+}
+
+/// The links that a repository could commit in `.out` to make Six write
+/// elsewhere, such as in `.git`.
+pub fn refuseLinks(io: std.Io, log: *std.Io.Writer) !void {
+    for ([_][]const u8{
+        ".out",               ".out/actions",   ".out/locks",     ".out/platform",
+        ".out/sources",       ".out/store",     ".out/work",      ".out/configure.log",
+        ".out/executor.lock", ".out/graph.bin", ".out/plan.json", ".out/provision.log",
+        ".out/six-configure",
+    }) |path| {
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (stat.kind != .sym_link) continue;
+        try log.print("{s} is a link, which Six did not make. Delete .out if it came with the repository.\n", .{path});
+        return error.LinkedOutputDirectory;
+    }
+}
+
+/// Downloads and unpacks a Windows host lock's archive into `base/root`, without
+/// its top-level directory. Nothing in the archive runs here.
 fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, text: []const u8, base: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
-    if (cwd.statFile(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{})) |_| return else |_| {}
+    const complete = try std.fmt.allocPrint(allocator, "{s}/.complete", .{base});
+    if (cwd.access(io, complete, .{})) |_| return else |_| {}
+    // Other workspaces share the cache.
+    try cwd.createDirPath(io, std.fs.path.dirname(base).?);
+    const lock_file = try cwd.createFile(io, try std.fs.path.join(allocator, &.{ cache, ".out/provision.lock" }), .{ .truncate = false, .lock = .exclusive });
+    defer lock_file.close(io);
+    if (cwd.access(io, complete, .{})) |_| return else |_| {}
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     _ = lines.next(); // the host line
     const pin = lines.next() orelse return error.InvalidToolchainLock;
@@ -1023,6 +1079,14 @@ fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer
     try reader.seekTo(0);
     var unpacked = try cwd.openDir(io, try std.fmt.allocPrint(allocator, "{s}/unpacked", .{staging}), .{});
     defer unpacked.close(io);
+    // On Windows a name such as `C:/file` leads outside the directory, which
+    // std.zip allows.
+    var entries = try std.zip.Iterator.init(&reader);
+    var name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    while (try entries.next()) |entry| {
+        const name = try entry.getFilename(&reader, &name_buffer, .{});
+        try checkPath(std.mem.trimEnd(u8, name, "/"));
+    }
     var diagnostics: std.zip.Diagnostics = .{ .allocator = allocator };
     try std.zip.extract(unpacked, &reader, .{ .diagnostics = &diagnostics });
     if (diagnostics.root_dir.len == 0) return error.InvalidToolchainArchive;
@@ -1033,23 +1097,24 @@ fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer
     try cwd.rename(staging, cwd, base, io);
 }
 
-/// Makes a workspace toolchain lock usable, assembling its pinned tree in the
-/// user cache on first use. Like run.sh, provisioning runs trusted host tools
-/// (curl, tar and the lock's installers) for a trusted checkout. On Windows
-/// the tree lives in the WSL2 user's cache, where actions run.
+/// Makes a toolchain lock usable, assembling its pinned tree in the user cache
+/// on first use. The lock can be the repository's own, so its archives are
+/// unpacked in a sandbox. On Windows the tree of a Linux lock lives in the WSL2
+/// user's cache, where actions run.
 pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8) !void {
     try checkPath(lock);
-    // Actions share the provisioner's log and its links in the workspace.
+    // Actions share the provisioner's log.
     provisioning.lockUncancelable(io);
     defer provisioning.unlock(io);
     const cwd = std.Io.Dir.cwd();
     const bytes = try cwd.readFileAlloc(io, lock, allocator, .limited(2048));
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    const complete = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}/.complete", .{std.fmt.bytesToHex(digest, .lower)});
+    const base = try toolchainPath(allocator, bytes);
+    const complete = try std.fmt.allocPrint(allocator, "{s}/.complete", .{base});
     if (try lockHost(bytes)) |host| {
         if (host != default_target) return error.ToolchainNeedsWindowsHost;
-        return provisionNative(io, allocator, log, lock, bytes, complete[0 .. complete.len - "/.complete".len]);
+        return provisionNative(io, allocator, log, lock, bytes, base);
     }
     if (windows) {
         for (provisioned.items) |done| if (std.mem.eql(u8, &done, &digest)) return;
@@ -1058,8 +1123,7 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
     if (windows) try argv.appendSlice(allocator, &.{
         try systemTool(allocator, "wsl"), "--cd", try std.process.currentPathAlloc(io, allocator), "--exec",
     });
-    try argv.appendSlice(allocator, &.{ "bash", "-c", provisioner, "six-provision", if (windows) "--cache" else "--link" });
-    try argv.append(allocator, lock);
+    try argv.appendSlice(allocator, &.{ "bash", "-c", provisioner, "six-provision", lock });
     try cwd.createDirPath(io, ".out");
     const log_path = ".out/provision.log";
     const term = blk: {
@@ -1089,7 +1153,7 @@ var provisioned: std.ArrayList([32]u8) = .empty;
 var provisioning: std.Io.Mutex = .init;
 
 /// Writes a lock that no workspace file holds where provisioning can read it.
-fn keepLock(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []const u8) ![]const u8 {
+pub fn keepLock(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []const u8) ![]const u8 {
     provisioning.lockUncancelable(io);
     defer provisioning.unlock(io);
     const cwd = std.Io.Dir.cwd();
@@ -1165,10 +1229,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     if (action.argv.len == 0 or action.outputs.len == 0) return error.InvalidAction;
     const lock = try toolchainLock(io, allocator, log, action.toolchain, task.host);
     const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, lock, allocator, .limited(2048));
-    var toolchain_digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(toolchain, &toolchain_digest, .{});
-    const base = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}", .{std.fmt.bytesToHex(toolchain_digest, .lower)});
-    const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
+    const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{try toolchainPath(allocator, toolchain)});
     // A Windows host lock runs natively on that host; any other in bubblewrap.
     const lock_host = try lockHost(toolchain);
     if (windows and lock_host == null and !std.mem.eql(u8, task.host, native)) {
@@ -1348,14 +1409,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     if (windows) try provision(io, allocator, log, lock);
     const root = try std.process.currentPathAlloc(io, allocator);
     const output_dir = if (windows) work else try std.fs.path.join(allocator, &.{ root, work });
-    const toolchain_root = if (windows) rootfs else try std.fs.path.join(allocator, &.{ root, rootfs });
     var command: std.ArrayList([]const u8) = .empty;
     const args_path = try std.fmt.allocPrint(allocator, "{s}.args", .{work});
     if (windows) {
         // Keep recipe arguments out of shell code. Only the digest-derived
         // toolchain path is relative to the WSL user's cache.
         try command.appendSlice(allocator, &.{
-            try systemTool(allocator, "wsl"), "--cd",         root,      "--exec",                                                 "/bin/sh",                                                 "-c",
+            try systemTool(allocator, "wsl"), "--cd", root,      "--exec",                                                 "/bin/sh",                                                 "-c",
             \\cache="${XDG_CACHE_HOME:-$HOME/.cache}/six"
             \\root="$cache/$1" args=$2 inputs=$3 skeleton=$4; shift 4
             \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain' >&2; exit 1; }
@@ -1377,10 +1437,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             \\rm -rf -- "$inputs" "$skeleton"
             \\exit "$status"
             ,
-            "six",                            toolchain_root, args_path, try std.fmt.allocPrint(allocator, "{s}.inputs", .{work}), try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}),
+            "six",                            rootfs, args_path, try std.fmt.allocPrint(allocator, "{s}.inputs", .{work}), try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}),
         });
     } else {
-        try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", toolchain_root, "/" });
+        try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", rootfs, "/" });
     }
     const options_start = command.items.len;
     // Never reopen an editor's live path after hashing it.
@@ -1583,6 +1643,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             try options.appendSlice(allocator, arg);
             try options.append(allocator, 0);
         }
+        cwd.deleteFile(io, args_path) catch |err| if (err != error.FileNotFound) return err;
         try cwd.writeFile(io, .{ .sub_path = args_path, .data = options.items });
         command.shrinkRetainingCapacity(options_start);
     }
@@ -1640,6 +1701,8 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats:
     // directory, then to the caller's log, which may be a remote client.
     const log_path = try std.fmt.allocPrint(allocator, "{s}.log", .{work});
     const term = blk: {
+        // Never write through a link that came with the repository.
+        cwd.deleteFile(io, log_path) catch |err| if (err != error.FileNotFound) return err;
         const log_file = try cwd.createFile(io, log_path, .{});
         defer log_file.close(io);
         const stdout_file = if (action.stdout) |path| out: {
@@ -1775,7 +1838,7 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         .work = try std.fs.path.join(allocator, &.{ root, inputs }),
         .out = try std.fs.path.join(allocator, &.{ root, work }),
         .tmp = try std.fs.path.join(allocator, &.{ root, tmp }),
-        .toolchain = try std.fs.path.join(allocator, &.{ root, rootfs }),
+        .toolchain = rootfs,
     };
     const argv = try allocator.alloc([]const u8, action.argv.len);
     for (argv, action.argv) |*mapped, arg| mapped.* = try places.arg(allocator, arg);

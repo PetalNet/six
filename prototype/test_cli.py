@@ -23,6 +23,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 SIX = ROOT / '.out/six'
+TOOLCHAINS = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'six/.out/toolchains'
 EMULATED = Path('/proc/sys/fs/binfmt_misc/qemu-aarch64').exists()
 
 
@@ -43,7 +44,7 @@ class Six(unittest.TestCase):
         self.work = Path(tmp.name)
         self.out = self.work / '.out'
         self.out.mkdir()
-        for name in ('toolchains', 'roc', 'zig', 'six'):
+        for name in ('roc', 'zig', 'six'):
             (self.out / name).symlink_to(ROOT / '.out' / name)
         for name in ('bootstrap.sha256', 'link.sha256'):
             shutil.copy(ROOT / '.out' / name, self.out)
@@ -55,11 +56,11 @@ class Six(unittest.TestCase):
             shutil.copy(source, self.work)
         self.plan = self.work / 'plan.roc'
         self.sock = self.out / 'executor.sock'
-        # Packages outside this checkout link toolchains from a private user cache.
+        # Each test has a user cache of its own, which shares the toolchains.
         roc = os.environ.get('ROC_CACHE_DIR') or Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'roc'
         self.cache = self.work / 'cache'
         (self.cache / 'six/.out').mkdir(parents=True)
-        (self.cache / 'six/.out/toolchains').symlink_to(ROOT / '.out/toolchains')
+        (self.cache / 'six/.out/toolchains').symlink_to(TOOLCHAINS)
         patch = mock.patch.dict(os.environ, XDG_CACHE_HOME=str(self.cache), ROC_CACHE_DIR=str(roc))
         patch.start()
         self.addCleanup(patch.stop)
@@ -310,12 +311,11 @@ fi
         self.assertEqual(self.cli('build', 'all', env=env).count('building //t'), 8)
 
     def test_self_build(self):
-        # Start with just the source and the pinned toolchain trees. run.sh
+        # Start with just the source and the user cache. run.sh
         # builds stage one in a disposable workspace, then stage two here.
         shutil.rmtree(self.work / 'platform/targets')
         for path in self.out.iterdir():
-            if path.name != 'toolchains':
-                path.unlink()
+            path.unlink()
         subprocess.run(['bash', 'run.sh', 'self'], cwd=self.work, check=True, timeout=300)
         lines = (self.out / 'stage1.sha256').read_text().splitlines()
         self.assertEqual(len(lines), 5)
@@ -368,6 +368,146 @@ fi
             installed.write_bytes(b'altered')
             self.cli('build', cwd=repo)
             self.assertEqual(installed.read_bytes(), (ROOT / 'platform' / name).read_bytes())
+
+    def untrusted(self, name, toolchain='node.lock'):
+        """A cloned repository, a user cache with only Six's toolchains, and a
+        script that leaves a file if it ever runs outside a sandbox."""
+        repo, marker = self.work / name / 'repo', self.work / name / 'escaped'
+        (repo / '.out').mkdir(parents=True)
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+
+            plan = [Build.task("//t", "runtime", Capture({
+                toolchain: "LOCK",
+                argv: ["/bin/sh", "-c", "echo output >&2"],
+                env: [],
+                inputs: [],
+                output: "text",
+            }))]
+            """).replace('LOCK', toolchain))
+        store = repo.parent / 'cache/six/.out/toolchains'
+        store.mkdir(parents=True)
+        for lock in ('bootstrap.lock', 'node.lock'):
+            digest = hashlib.sha256((ROOT / lock).read_bytes()).hexdigest()
+            (store / digest).symlink_to(TOOLCHAINS / digest)
+        return repo, store, marker, f'#!/bin/sh\ntouch "{marker}"\n'.encode()
+
+    def test_untrusted_locks(self):
+        def tar(mode, **entries):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode=mode) as archive:
+                for name, content in entries.items():
+                    info = tarfile.TarInfo(name)
+                    if isinstance(content, Path):
+                        info.type, info.linkname = tarfile.SYMTYPE, str(content)
+                    else:
+                        info.size, info.mode = len(content), 0o755
+                    archive.addfile(info, None if info.issym() else io.BytesIO(content))
+            return data.getvalue()
+
+        files = {}
+        _, env, origin, _ = self.https(files)
+
+        def lock(**archives):
+            files.update({f'/{name}': data for name, data in archives.items()})
+            return ''.join(f'{hashlib.sha256(data).hexdigest()} {origin}/{name}\n' for name, data in archives.items())
+
+        def build(repo, store, code):
+            return self.cli('build', cwd=repo, env=dict(env, XDG_CACHE_HOME=str(store.parents[2])), code=code)
+
+        # An installer runs, but sees neither the user's files nor a network.
+        for name in ('file', 'text'):
+            repo, store, marker, evil = self.untrusted(f'installer-{name}', 'own.lock')
+            script = evil + f"""\
+                for arg; do case $arg in --destdir=*) root=${{arg#*=}} ;; esac; done
+                test ! -e "{self.work}" && test ! -e "$HOME/.ssh" && echo hidden > "$root/report"
+                tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' >> "$root/report"
+                """.encode()
+            text = lock(**{'tool.tar.xz': tar('w:xz', **{'tool/install.sh': script})})
+            if name == 'file':
+                (repo / 'own.lock').write_text(text)
+            else:
+                plan = repo / 'plan.roc'
+                plan.write_text(plan.read_text().replace('own.lock', text.replace('\n', '\\n')))
+            build(repo, store, 1)  # The toolchain has no shell.
+            self.assertFalse(marker.exists())
+            report = store / hashlib.sha256(text.encode()).hexdigest() / 'root/report'
+            self.assertEqual(report.read_text(), 'hidden\nlo\n')
+
+        # A later archive cannot write through an earlier one's link.
+        repo, store, marker, _ = self.untrusted('link', 'own.lock')
+        (repo / 'own.lock').write_text(lock(**{
+            'a.apk': tar('w:gz', out=marker.parent), 'b.apk': tar('w:gz', **{'out/escaped': b''}),
+        }))
+        self.assertIn('ToolchainUnavailable', build(repo, store, 1))
+        self.assertFalse(marker.exists())
+
+        # The repository's bootstrap.lock does not choose the Roc that runs on the host.
+        repo, store, marker, evil = self.untrusted('compiler')
+        (repo / 'bootstrap.lock').write_text(lock(**{'roc-own.tar.gz': tar('w:gz', **{
+            'r/roc': evil, 'r/targets/x64musl/rcrt1.o': b'', 'r/targets/x64musl/libc.a': b'',
+        })}))
+        self.assertIn('building //t', build(repo, store, 0))
+        self.assertFalse(marker.exists())
+
+    def test_untrusted_output_directory(self):
+        # Nothing runs a toolchain that a repository brings in its own .out.
+        digest = hashlib.sha256((ROOT / 'bootstrap.lock').read_bytes()).hexdigest()
+
+        def plant(at, evil):
+            shutil.copytree(ROOT / 'platform/targets/x64musl', at / 'root/targets/x64musl')
+            (at / '.complete').touch()
+            (at / 'root/roc').write_bytes(evil)
+            (at / 'root/roc').chmod(0o755)
+
+        for name in ('directory', 'linked-toolchain', 'linked-toolchains'):
+            repo, store, marker, evil = self.untrusted(name)
+            toolchains = repo / '.out/toolchains'
+            if name == 'directory':
+                plant(toolchains / digest, evil)
+            else:
+                plant(repo / 'tools' / digest, evil)
+                if name == 'linked-toolchain':
+                    toolchains.mkdir()
+                    (toolchains / digest).symlink_to(f'../../tools/{digest}')
+                else:
+                    toolchains.symlink_to('../tools')
+            log = self.cli('build', cwd=repo, env=dict(os.environ, XDG_CACHE_HOME=str(store.parents[2])))
+            self.assertIn('building //t', log)
+            self.assertFalse(marker.exists(), name)
+
+        # Six's own checkout names its platform in another way.
+        plant(self.out / 'toolchains' / digest, evil)
+        self.cli('build', 'internal')
+        self.assertFalse(marker.exists())
+
+        # Six writes nothing through a link, which could lead to .git/config.
+        repo, store, marker, _ = self.untrusted('links')
+        env = dict(os.environ, XDG_CACHE_HOME=str(store.parents[2]))
+        self.cli('build', cwd=repo, env=env)
+        log, = (repo / '.out/work').glob('*.log')
+        self.assertEqual(log.read_text(), 'output\n')
+        for name in (f'work/{log.name}', 'configure.log', 'plan.json', 'graph.bin', 'executor.lock', 'locks', 'store', 'work', ''):
+            shutil.rmtree(repo / '.out')
+            victim = repo.parent / 'victim'
+            directory = name in ('locks', 'store', 'work', '')
+            victim.mkdir() if directory else victim.write_text('kept')
+            link = repo / '.out' / name
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(victim)
+            text = self.cli('build', cwd=repo, env=env, code=0 if name.startswith('work/') else 1)
+            if not name.startswith('work/'):
+                self.assertIn('LinkedOutputDirectory', text)
+            if directory:
+                self.assertEqual(list(victim.iterdir()), [], name)
+                victim.rmdir()
+            else:
+                self.assertEqual(victim.read_text(), 'kept', name)
+                victim.unlink()
+            link.unlink()
+            (repo / '.out').mkdir(exist_ok=True)
 
     def test_artifact_bytes(self):
         self.serve()
@@ -1936,7 +2076,7 @@ fi
         # Linux refuses a Windows host's lock before downloading anything.
         self.plan.write_text(self.plan.read_text().replace('toolchain: "bootstrap.lock"', 'toolchain: "windows-x86_64.lock"'))
         self.assertIn('ToolchainNeedsWindowsHost', self.cli('build', 'self', code=1))
-        self.assertFalse(list((self.out / 'toolchains').glob('*/root/zig.exe')))
+        self.assertFalse(list(TOOLCHAINS.glob('*/root/zig.exe')))
 
     def test_chosen_graphs(self):
         # Hold the chooser's data until unrelated work finishes.

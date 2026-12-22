@@ -1,23 +1,14 @@
 #!/usr/bin/env bash
-# Assemble each toolchain once, with its lock digest as the directory name.
+# Assemble each toolchain once in the user cache, with its lock digest as the
+# directory name.
 #
-#   bash provision.sh [ARCH]               this checkout's locks, into its .out
-#   bash provision.sh --cache [ARCH]       the same locks, into the user cache
-#   bash provision.sh --link LOCK...       what six runs for workspace locks
+#   bash provision.sh [ARCH]      this checkout's locks
+#   bash provision.sh LOCK...     what six runs for a plan's locks
 #
-# The user cache is ${XDG_CACHE_HOME:-$HOME/.cache}/six. --link uses it and
-# points ./.out/toolchains/DIGEST at the cached tree. Six embeds this script, so it must not read files beside it.
+# The user cache is ${XDG_CACHE_HOME:-$HOME/.cache}/six. A repository can supply
+# a lock, so its archives are unpacked in a sandbox that can write only to the
+# new toolchain. Six embeds this script, so it must not read files beside it.
 set -euo pipefail
-workspace=$PWD
-cache=0 link=0
-while [[ ${1:-} == --* ]]; do
-  case $1 in
-    --cache) cache=1 ;;
-    --link) cache=1 link=1 ;;
-    *) echo "unknown option $1" >&2; exit 2 ;;
-  esac
-  shift
-done
 locks=()
 if [[ $# == 0 || $1 != *.lock ]]; then
   checkout=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -30,13 +21,8 @@ if [[ $# == 0 || $1 != *.lock ]]; then
 else
   for lock in "$@"; do locks+=("$(realpath "$lock")"); done
 fi
-if (( cache )); then
-  mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/six"
-  cd "${XDG_CACHE_HOME:-$HOME/.cache}/six"
-else
-  cd "$(dirname "${BASH_SOURCE[0]}")"
-fi
-mkdir -p .out/toolchains
+mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains"
+cd "${XDG_CACHE_HOME:-$HOME/.cache}/six"
 exec 9>.out/provision.lock
 flock 9
 
@@ -52,97 +38,112 @@ EOF
   chmod +x "$1/dart"
 }
 
+# Adds the archive /six/archive, whose URL ends in $1, to /six/root. Runs in the
+# sandbox, because it runs installers and an archive's links can lead anywhere.
+unpack() {
+  local name=$1 archive=/six/archive root=/six/root
+  case $name in
+    zig-*.tar.xz|roc-*.tar.gz)
+      tar -xf "$archive" -C "$root" --strip-components=1 ;;
+    *.deb)
+      # A Debian package, such as glibc for ARM64: its data member, read
+      # from the ar archive with coreutils alone.
+      [[ $(head -c 8 "$archive") == '!<arch>' ]] || { echo "not a Debian package: $name" >&2; exit 1; }
+      offset=8
+      while :; do
+        header=$(dd if="$archive" iflag=skip_bytes,count_bytes skip="$offset" count=60 status=none)
+        (( ${#header} >= 58 )) || { echo "no data member in $name" >&2; exit 1; }
+        member=${header:0:16} size=${header:48:10}
+        member=${member%% *} size=${size%% *}
+        [[ $size =~ ^[0-9]+$ ]] || exit 1
+        if [[ ${member%/} == data.tar.xz ]]; then
+          dd if="$archive" iflag=skip_bytes,count_bytes skip="$((offset + 60))" count="$size" bs=64K status=none |
+            tar -xJ -C "$root" --exclude=./usr/share
+          break
+        fi
+        offset=$((offset + 60 + size + size % 2))
+      done
+      [[ $name != dart_* ]] || offline_plugins "$root/usr/lib/dart/bin" ;;
+    *.pkg.tar.zst)
+      # An Arch Linux package, such as glibc: its files without the package
+      # metadata, headers or docs. glibc programs load /lib64's loader.
+      tar --zstd -xf "$archive" -C "$root" --exclude='.[A-Z]*' --exclude=usr/include --exclude=usr/share
+      [[ -e $root/lib64 || ! -e $root/usr/lib/ld-linux-x86-64.so.2 ]] || ln -s usr/lib "$root/lib64" ;;
+    *.tar.zst)
+      # Roc's link inputs, for the CPU whose Roc the lock pins.
+      musl=x64musl
+      ! grep -q '/roc-linux_arm64-' /six/lock || musl=arm64musl
+      tar --zstd -xf "$archive" -C "$root" "targets/$musl"/{rcrt1.o,libc.a} ;;
+    ZigGlue.roc) cp "$archive" "$root/ZigGlue.roc" ;;
+    node-v*-linux-*.tar.xz)
+      mkdir -p "$root/usr/local"
+      tar -xJf "$archive" -C "$root/usr/local" --strip-components=1 ;;
+    flutter_linux_*.tar.xz)
+      # Without .git, the tool reads its version from a file instead of
+      # asking git. It makes the package list that goes in .dart_tool on its
+      # first run, which here is an action, so later ones find it there.
+      ios=$root/opt/flutter/bin/cache/artifacts
+      mkdir -p "$ios"/lib{imobiledevice,usbmuxd} "$root"/usr/{bin,lib}
+      tar -xJf "$archive" -C "$root/opt" --exclude=flutter/{.git,packages/flutter_tools/.dart_tool}
+      ln -s /tmp/work/.six/flutter/config "$root/opt/flutter/packages/flutter_tools/.dart_tool"
+      ln -s /opt/flutter/bin/cache/dart-sdk "$root/usr/lib/dart"
+      offline_plugins "$root/opt/flutter/bin/cache/dart-sdk/bin"
+      # It repeats a download that Linux skips while these macOS tools lack.
+      touch "$ios"/{libimobiledevice/{idevicescreenshot,idevicesyslog},libusbmuxd/iproxy}
+      # bin/flutter wants bash and git, and then starts this. Git would only
+      # tell it about newer releases.
+      printf '#!/bin/sh\nexec dart --packages=%s %s --no-version-check "$@"\n' /opt/flutter/packages/flutter_tools/.dart_tool/package_config.json \
+        /opt/flutter/bin/cache/flutter_tools.snapshot > "$root/usr/bin/flutter"
+      chmod +x "$root/usr/bin/flutter" ;;
+    *.apk)
+      tar --warning=no-unknown-keyword -xf "$archive" -C "$root" --exclude='.SIGN*' --exclude='.PKGINFO' \
+        --exclude='.post-*' --exclude='.pre-*' --exclude='.trigger'
+      # Alpine's install trigger would link each busybox applet; do it here.
+      if [[ $name == busybox-[0-9]*.apk ]]; then
+        while read -r applet; do
+          [[ $applet =~ ^[a-z/]+/[^/]+$ && ! -e $root/$applet && ! -L $root/$applet ]] || continue
+          mkdir -p "$root/${applet%/*}"
+          ln -s /bin/busybox "$root/$applet"
+        done < "$root/etc/busybox-paths.d/busybox"
+      fi ;;
+    *.tar.xz)
+      tar -xJf "$archive"
+      (cd "${name%.tar.xz}" && ./install.sh --destdir="$root" --prefix=/usr/local --disable-ldconfig >/dev/null) ;;
+    *) echo "unsupported toolchain archive: $name" >&2; exit 1 ;;
+  esac
+}
+
+# Runs unpack with the host's own tools, and without its other files or network.
+sandboxed_unpack() {
+  local system=() dir
+  for dir in /bin /sbin /lib /lib32 /lib64; do
+    if [[ -L $dir ]]; then system+=(--symlink "$(readlink "$dir")" "$dir")
+    elif [[ -d $dir ]]; then system+=(--ro-bind "$dir" "$dir"); fi
+  done
+  mkdir "$staging/scratch"
+  bwrap --die-with-parent --unshare-all --new-session --clearenv --setenv PATH /usr/local/bin:/usr/bin:/bin \
+    --ro-bind /usr /usr "${system[@]}" --ro-bind-try /etc/alternatives /etc/alternatives \
+    --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --proc /proc --dev /dev --tmpfs /tmp \
+    --ro-bind "$staging/lock" /six/lock --ro-bind "$staging/archive" /six/archive \
+    --bind "$staging/root" /six/root --bind "$staging/scratch" /six/scratch --chdir /six/scratch \
+    -- bash -euo pipefail -c "$(declare -f offline_plugins unpack); unpack \"\$1\"" unpack "$1" </dev/null 9>&-
+  rm -rf "$staging/scratch"
+}
+
 assemble() (
   staging=$(mktemp -d .out/toolchains/.stage.XXXXXX)
   trap 'rm -rf "$staging"' EXIT
   cp "$1" "$staging/lock"
   base=".out/toolchains/$(sha256sum "$staging/lock" | cut -d ' ' -f 1)"
-  if (( link )); then
-    mkdir -p "$workspace/.out/toolchains"
-    ln -sfn "$PWD/$base" "$workspace/$base"
-  fi
   [[ ! -f "$base/.complete" ]] || exit 0
   echo "Provisioning ${1##*/} in $PWD/$base" >&2
-  root=$(realpath "$staging/root")
-  mkdir -p "$root"/{proc,dev,tmp}
+  mkdir -p "$staging"/root/{proc,dev,tmp}
   while read -r checksum url || [[ -n $checksum ]]; do
     [[ $checksum =~ ^[0-9a-f]{64}$ && $url == https://* ]] || exit 1
-    archive="$staging/${url##*/}"
-    curl --compressed --retry 3 --proto '=https' -fsSL "$url" -o "$archive"
-    echo "$checksum  $archive" | sha256sum -c --quiet
-    case "${url##*/}" in
-      zig-*.tar.xz|roc-*.tar.gz)
-        tar -xf "$archive" -C "$root" --strip-components=1 ;;
-      *.deb)
-        # A Debian package, such as glibc for ARM64: its data member, read
-        # from the ar archive with coreutils alone.
-        [[ $(head -c 8 "$archive") == '!<arch>' ]] || { echo "not a Debian package: $archive" >&2; exit 1; }
-        offset=8
-        while :; do
-          header=$(dd if="$archive" iflag=skip_bytes,count_bytes skip="$offset" count=60 status=none)
-          (( ${#header} >= 58 )) || { echo "no data member in $archive" >&2; exit 1; }
-          member=${header:0:16} size=${header:48:10}
-          member=${member%% *} size=${size%% *}
-          [[ $size =~ ^[0-9]+$ ]] || exit 1
-          if [[ ${member%/} == data.tar.xz ]]; then
-            dd if="$archive" iflag=skip_bytes,count_bytes skip="$((offset + 60))" count="$size" bs=64K status=none |
-              tar -xJ -C "$root" --exclude=./usr/share
-            break
-          fi
-          offset=$((offset + 60 + size + size % 2))
-        done
-        [[ ${url##*/} != dart_* ]] || offline_plugins "$root/usr/lib/dart/bin" ;;
-      *.pkg.tar.zst)
-        # An Arch Linux package, such as glibc: its files without the package
-        # metadata, headers or docs. glibc programs load /lib64's loader.
-        tar --zstd -xf "$archive" -C "$root" --exclude='.[A-Z]*' --exclude=usr/include --exclude=usr/share
-        [[ -e $root/lib64 || ! -e $root/usr/lib/ld-linux-x86-64.so.2 ]] || ln -s usr/lib "$root/lib64" ;;
-      *.tar.zst)
-        # Roc's link inputs, for the CPU whose Roc the lock pins.
-        musl=x64musl
-        ! grep -q '/roc-linux_arm64-' "$staging/lock" || musl=arm64musl
-        tar --zstd -xf "$archive" -C "$root" "targets/$musl"/{rcrt1.o,libc.a} ;;
-      ZigGlue.roc) cp "$archive" "$root/" ;;
-      node-v*-linux-*.tar.xz)
-        mkdir -p "$root/usr/local"
-        tar -xJf "$archive" -C "$root/usr/local" --strip-components=1 ;;
-      flutter_linux_*.tar.xz)
-        # Without .git, the tool reads its version from a file instead of
-        # asking git. It makes the package list that goes in .dart_tool on its
-        # first run, which here is an action, so later ones find it there.
-        ios=$root/opt/flutter/bin/cache/artifacts
-        mkdir -p "$ios"/lib{imobiledevice,usbmuxd} "$root"/usr/{bin,lib}
-        tar -xJf "$archive" -C "$root/opt" --exclude=flutter/{.git,packages/flutter_tools/.dart_tool}
-        ln -s /tmp/work/.six/flutter/config "$root/opt/flutter/packages/flutter_tools/.dart_tool"
-        ln -s /opt/flutter/bin/cache/dart-sdk "$root/usr/lib/dart"
-        offline_plugins "$root/opt/flutter/bin/cache/dart-sdk/bin"
-        # It repeats a download that Linux skips while these macOS tools lack.
-        touch "$ios"/{libimobiledevice/{idevicescreenshot,idevicesyslog},libusbmuxd/iproxy}
-        # bin/flutter wants bash and git, and then starts this. Git would only
-        # tell it about newer releases.
-        printf '#!/bin/sh\nexec dart --packages=%s %s --no-version-check "$@"\n' /opt/flutter/packages/flutter_tools/.dart_tool/package_config.json \
-          /opt/flutter/bin/cache/flutter_tools.snapshot > "$root/usr/bin/flutter"
-        chmod +x "$root/usr/bin/flutter" ;;
-      *.apk)
-        tar --warning=no-unknown-keyword -xf "$archive" -C "$root" --exclude='.SIGN*' --exclude='.PKGINFO' \
-          --exclude='.post-*' --exclude='.pre-*' --exclude='.trigger'
-        # Alpine's install trigger would link each busybox applet; do it here.
-        if [[ ${url##*/} == busybox-[0-9]*.apk ]]; then
-          while read -r applet; do
-            [[ $applet =~ ^[a-z/]+/[^/]+$ && ! -e $root/$applet && ! -L $root/$applet ]] || continue
-            mkdir -p "$root/${applet%/*}"
-            ln -s /bin/busybox "$root/$applet"
-          done < "$root/etc/busybox-paths.d/busybox"
-        fi ;;
-      *.tar.xz)
-        tar -xJf "$archive" -C "$staging"
-        component="${archive##*/}"
-        component="${component%.tar.xz}"
-        (cd "$staging/$component" && ./install.sh --destdir="$root" --prefix=/usr/local --disable-ldconfig >/dev/null)
-        rm -rf "$staging/$component" ;;
-      *) echo "unsupported toolchain archive: $archive" >&2; exit 1 ;;
-    esac
-    rm "$archive"
+    curl --compressed --retry 3 --proto '=https' -fsSL "$url" -o "$staging/archive"
+    echo "$checksum  $staging/archive" | sha256sum -c --quiet
+    sandboxed_unpack "${url##*/}"
+    rm "$staging/archive"
   done < "$staging/lock"
   cmp "$1" "$staging/lock"
   touch "$staging/.complete"

@@ -13,7 +13,7 @@ case $arch in
 esac
 lock=bootstrap.lock
 if [[ $machine != x86_64 ]]; then lock=bootstrap-$machine.lock; fi
-bash provision.sh --cache "$lock"
+bash provision.sh "$lock"
 tools="${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains/$(sha256sum "$lock" | cut -d ' ' -f 1)/root"
 mingw=$tools/lib/libc/mingw
 

@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 bash provision.sh
+toolchains="${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains"
 
 # The executor is one static binary that provisions its own
 # toolchains, so it can be copied onto PATH.
@@ -14,7 +15,7 @@ install_six() {
 # build the executor, which embeds the host library for Roc plans.
 if [[ $(uname -m) == aarch64 ]]; then
   [[ ${1:-} == install ]] || { echo 'This checkout builds only its executor on ARM64. Run bash run.sh install, then six build in your repository.' >&2; exit 1; }
-  tools=".out/toolchains/$(sha256sum bootstrap-aarch64.lock | cut -d ' ' -f 1)/root"
+  tools="$toolchains/$(sha256sum bootstrap-aarch64.lock | cut -d ' ' -f 1)/root"
   flags=(-target aarch64-linux-musl -O ReleaseSafe -fstrip)
   "$tools/roc" glue "$tools/ZigGlue.roc" .out platform/main.roc
   mkdir -p platform/targets/arm64musl
@@ -42,9 +43,7 @@ bootstrap() (
   mkdir -p "$seed"/{.out,platform/targets/{x64musl,x64v1musl}}
   cp *.zig plan.roc bootstrap*.lock toolchain.lock windows-*.lock node*.lock run.sh provision.sh "$seed/"
   cp platform/*.roc "$seed/platform/"
-  lock=$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)
-  tools="$PWD/.out/toolchains/$lock/root"
-  ln -s "$PWD/.out/toolchains" "$seed/.out/toolchains"
+  tools="$toolchains/$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)/root"
   (
     cd "$seed"
     [[ $(fingerprint) == "$digest" ]]
@@ -79,8 +78,8 @@ bootstrap() (
   rm -f .out/link.sha256 .out/bootstrap.sha256
   if [[ -d platform/targets ]]; then mv platform/targets "$seed/old-targets"; fi
   mv "$seed/platform/targets" platform/targets
-  ln -sfn "toolchains/$lock/root/roc" .out/roc
-  ln -sfn "toolchains/$lock/root/zig" .out/zig
+  ln -sfn "$tools/roc" .out/roc
+  ln -sfn "$tools/zig" .out/zig
   mv -f "$seed/roc_platform_abi.zig" .out/
   mv -f "$seed/stage1.sha256" .out/
   mv -f "$seed/six" .out/six

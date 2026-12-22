@@ -244,9 +244,7 @@ const host_library = @embedFile("platform/targets/" ++ musl ++ "/libhost.a");
 /// variants count, since the self-build consumes both.
 fn checkoutPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
     const lock = @embedFile("bootstrap.lock");
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(lock, &digest, .{});
-    const tools = try std.fmt.allocPrint(a, ".out/toolchains/{s}/root", .{std.fmt.bytesToHex(digest, .lower)});
+    const tools = try std.fmt.allocPrint(a, "{s}/root", .{try engine.toolchainPath(a, lock)});
     try expectOwn(io, a, log, "bootstrap.lock", lock);
     inline for (platform_files) |name| try expectOwn(io, a, log, "platform/" ++ name, @embedFile("platform/" ++ name));
     for ([_][]const u8{ "x64musl", "x64v1musl" }) |target| {
@@ -273,20 +271,14 @@ fn expectOwn(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, path: []cons
 /// user's cache.
 fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
     const cwd = std.Io.Dir.cwd();
-    const lock = if (windows and !use_wsl) blk: {
-        if (arm) {
-            try log.writeAll("Roc has no compiler for ARM64 Windows; set SIX_WINDOWS_ACTIONS=wsl to run this plan in WSL2\n");
-            return error.UnsupportedRocHost;
-        }
-        try cwd.createDirPath(io, ".out/locks");
-        try cwd.writeFile(io, .{ .sub_path = ".out/locks/roc.lock", .data = @embedFile("windows-roc-x86_64.lock") });
-        break :blk ".out/locks/roc.lock";
-    } else try engine.toolchainLock(io, a, log, "bootstrap.lock", engine.native);
-    try engine.provision(io, a, log, lock);
-    const pins = try cwd.readFileAlloc(io, lock, a, .limited(2048));
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(pins, &digest, .{});
-    const tools = try std.fmt.allocPrint(a, ".out/toolchains/{s}/root", .{std.fmt.bytesToHex(digest, .lower)});
+    if (windows and arm and !use_wsl) {
+        try log.writeAll("Roc has no compiler for ARM64 Windows; set SIX_WINDOWS_ACTIONS=wsl to run this plan in WSL2\n");
+        return error.UnsupportedRocHost;
+    }
+    // Roc runs outside the sandbox, so the repository's own locks cannot choose it.
+    const lock = if (windows and !use_wsl) @embedFile("windows-roc-x86_64.lock") else if (arm) @embedFile("bootstrap-aarch64.lock") else @embedFile("bootstrap.lock");
+    try engine.provision(io, a, log, try engine.keepLock(io, a, "roc", lock));
+    const tools = try std.fmt.allocPrint(a, "{s}/root", .{try engine.toolchainPath(a, lock)});
     try cwd.deleteTree(io, ".out/platform");
     inline for (if (arm) .{"arm64musl"} else .{ "x64musl", "x64v1musl" }) |target| {
         const dir = ".out/platform/targets/" ++ target;
@@ -324,6 +316,7 @@ const wsl_configure =
 /// actions are sandboxed.
 fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]engine.Task {
     const cwd = std.Io.Dir.cwd();
+    try engine.refuseLinks(io, log); // again for each request to a server
     // Configuring runs the platform's host code outside the sandbox, so only
     // Six's own platform may take part.
     const platform = planPlatform(try cwd.readFileAlloc(io, "plan.roc", allocator, .limited(max_plan_bytes))) orelse "";
@@ -514,6 +507,12 @@ fn handle(io: std.Io, gpa: std.mem.Allocator, state: *State, stream: std.Io.net.
 extern "kernel32" fn CreateFileW(path: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, creation: u32, flags: u32, template: ?*anyopaque) callconv(.winapi) *anyopaque;
 
 fn lockStore(io: std.Io) !?std.Io.File {
+    var text: [256]u8 = undefined;
+    var log = std.Io.Writer.fixed(&text);
+    engine.refuseLinks(io, &log) catch |err| {
+        std.debug.print("{s}", .{log.buffered()});
+        return err;
+    };
     try std.Io.Dir.cwd().createDirPath(io, ".out");
     if (windows) {
         // OPEN_ALWAYS with no sharing: closing the handle releases the lock.
@@ -628,6 +627,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
         if (windows) return error.ServerUnavailableOnWindows;
         try enterWorkspace(io, gpa, false);
+        try engine.openCache(std.heap.page_allocator, env);
         try serve(io, gpa, try jobLimit(env));
         return 0;
     }
@@ -674,6 +674,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     };
     defer lock.close(io);
     use_wsl = try windowsActions(env);
+    try engine.openCache(std.heap.page_allocator, env);
     var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     return @intCast(runLogged(io, gpa, &state, kind, verbose, group, &stdout.interface));
