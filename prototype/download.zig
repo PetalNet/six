@@ -182,7 +182,7 @@ pub const Download = struct {
 
     /// Makes the verified source available at `sourcePath`. Returns whether it
     /// had to be downloaded.
-    pub fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !bool {
+    pub fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, job: *engine.Job) !bool {
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(self.path);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
@@ -204,7 +204,8 @@ pub const Download = struct {
         defer cwd.deleteFile(io, tmp) catch {};
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
-        try self.transfer(io, a, tmp);
+        job.start(io);
+        try self.transfer(io, a, log, tmp);
         try self.verify(io, tmp);
         try cwd.rename(tmp, cwd, dest, io);
         if (self.unpack != null) try self.extract(io, a, log);
@@ -213,14 +214,15 @@ pub const Download = struct {
 
     /// Trusts what the URL serves now, and records its SHA-256 in the file of
     /// pins at `unpinned`, whose lines are `<sha256> <url>`.
-    pub fn record(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !Download {
+    pub fn record(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, job: *engine.Job) !Download {
         const file = self.unpinned.?;
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(file);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.findAny(u8, self.url, "\x00\n ") != null) return error.InvalidSourceUrl;
         const tmp = try std.fmt.allocPrint(a, ".out/sources/.pinning-{x}", .{std.hash.Wyhash.hash(0, self.url)});
         defer cwd.deleteFile(io, tmp) catch {};
-        try self.transfer(io, a, tmp);
+        job.start(io);
+        try self.transfer(io, a, log, tmp);
         const digest = try hashFile(std.crypto.hash.sha2.Sha256, io, tmp);
         var pinned = self;
         pinned.unpinned = null;
@@ -251,32 +253,32 @@ pub const Download = struct {
     /// Follows no redirects, so only the URL's own origin can answer. Sends the
     /// login that Git has for it, if any. A server may refuse an expired login
     /// even for a public file, so then asks without one.
-    fn transfer(self: Download, io: std.Io, a: Allocator, tmp: Str) !void {
+    fn transfer(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, tmp: Str) !void {
         const cwd = std.Io.Dir.cwd();
         try cwd.createDirPath(io, ".out/sources");
         try cwd.deleteTree(io, tmp);
         const host = loginHost(self.url);
-        if (host) |name| if (try login(io, a, name)) |user| switch (try self.attempt(io, a, tmp, user)) {
+        if (host) |name| if (try login(io, a, name)) |user| switch (try self.attempt(io, a, log, tmp, user)) {
             .done => return,
             .failed => return error.SourceFetchFailed,
             .refused => forget(io, name),
         };
-        if (try self.attempt(io, a, tmp, null) != .done) return error.SourceFetchFailed;
+        if (try self.attempt(io, a, log, tmp, null) != .done) return error.SourceFetchFailed;
     }
 
     /// Repeats a request that fails, but not one that the server refuses.
-    fn attempt(self: Download, io: std.Io, a: Allocator, tmp: Str, user: ?Str) !Answer {
+    fn attempt(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, tmp: Str, user: ?Str) !Answer {
         for (0..3) |_| {
-            const answer = try self.request(io, a, tmp, user);
+            const answer = try self.request(io, a, log, tmp, user);
             if (answer != .failed) return answer;
             try std.Io.sleep(io, .fromMilliseconds(1000), .awake);
         }
-        return self.request(io, a, tmp, user);
+        return self.request(io, a, log, tmp, user);
     }
 
     /// `user` is a curl option, which goes to its standard input because other
-    /// users of the machine can read arguments.
-    fn request(self: Download, io: std.Io, a: Allocator, tmp: Str, user: ?Str) !Answer {
+    /// users of the machine can read arguments. Why curl failed goes to `log`.
+    fn request(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, tmp: Str, user: ?Str) !Answer {
         const status = try output(io, a, &.{
             try engine.systemTool(a, "curl"), "-q",                                       "-fsSL",
             "--globoff",                      "--proto",                                  "=https",
@@ -285,13 +287,18 @@ pub const Download = struct {
             "--speed-limit",                  "1000",                                     "--speed-time",
             "30",                             "--max-time",                               "600",
             "--max-filesize",                 std.fmt.comptimePrint("{d}", .{max_bytes}), "--write-out",
-            "%{http_code}",                   "--config",                                 "-",
-            "-o",                             tmp,                                        "--",
-            self.url,
-        }, user orelse "", .inherit) orelse return .failed;
+            "\\n%{http_code}",                "--config",                                 "-",
+            "--stderr",                       "-",                                        "-o",
+            tmp,                              "--",                                       self.url,
+        }, user orelse "") orelse return .failed;
         if (status.ok) return .done;
+        // curl's message, then a line with the status code.
+        const end = std.mem.findScalarLast(u8, status.text, '\n') orelse 0;
+        const message = std.mem.trim(u8, status.text[0..end], "\r\n");
+        if (message.len > 0) try log.print("{s}\n", .{message});
+        const answer = std.mem.trim(u8, status.text[end..], "\r\n");
         // GitHub says 404 for a private repository.
-        for ([_]Str{ "401", "403", "404" }) |code| if (std.mem.eql(u8, status.text, code)) return .refused;
+        for ([_]Str{ "401", "403", "404" }) |code| if (std.mem.eql(u8, answer, code)) return .refused;
         return .failed;
     }
 };
@@ -317,8 +324,8 @@ fn hashFile(comptime Hash: type, io: std.Io, path: Str) ![Hash.digest_length]u8 
 }
 
 /// What a host tool wrote, or null if there is no such tool.
-fn output(io: std.Io, a: Allocator, argv: []const Str, input: Str, stderr: std.process.SpawnOptions.StdIo) !?struct { ok: bool, text: Str } {
-    var child = engine.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .pipe, .stderr = stderr }) catch |err| {
+fn output(io: std.Io, a: Allocator, argv: []const Str, input: Str) !?struct { ok: bool, text: Str } {
+    var child = engine.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore }) catch |err| {
         if (err == error.FileNotFound) return null;
         return err;
     };
@@ -373,7 +380,6 @@ fn askGit(io: std.Io, a: Allocator, host: Str) !?Str {
         a,
         &.{ "git", "-c", "core.askPass=true", "-c", "credential.interactive=false", "credential", "fill" },
         try std.fmt.allocPrint(a, "protocol=https\nhost={s}\n\n", .{host}),
-        .ignore,
     ) orelse return null;
     if (!found.ok) return null;
     var name: Str = "";

@@ -60,6 +60,8 @@ only waits for what is already running. `six build GROUP -v` prints everything
 instead: Roc's messages, the build order, cache hits and the log of each action.
 `six` on its own lists the groups that you can build.
 
+`six build GROUP --json` prints [events](#builds-send-events) for other programs.
+
 `.out/six build [GROUP]` reconfigures from the current `plan.roc` and builds,
 so the same command follows source and `plan.roc` edits. Without a server it
 is a one-shot executor for that build. To keep one executor process alive
@@ -1001,12 +1003,36 @@ one-shot build waits for it, and `six serve` refuses to start while it is held.
 The kernel releases the lock when its holder dies, so after a crash the next
 `six build` can proceed. `six serve` replaces any stale socket.
 
-The server creates the Unix socket with mode 0600 and checks the `SXR5`
+The server creates the Unix socket with mode 0600 and checks the `SXR6`
 protocol version. Each incoming request and each outgoing frame has a two-second
 transfer deadline. Groups are limited to 4 KiB and plans to 16 MiB. The server
 handles one request at a time. A running compiler or action has no wall-clock
 deadline; a stuck tool can still block the queue. The server does not start
 automatically, watch files or reload its own binary.
+
+## Builds send events
+
+The terminal view and `--json` both read the events that a build sends while it runs.
+With `--json`, `six build` and `six ci` print one JSON object per line, and nothing else
+on standard output:
+
+```text
+$ six build --json
+{"time_ms":0,"event":"begin","version":1,"group":"runtime"}
+{"time_ms":43,"event":"ready","jobs":8}
+{"time_ms":43,"event":"task","id":0,"name":"//app:generate","kind":"action","deps":[]}
+{"time_ms":43,"event":"task","id":1,"name":"//app:server","kind":"action","deps":[0]}
+{"time_ms":61,"event":"started","id":0}
+{"time_ms":412,"event":"output","id":0,"text":"   Compiling generator v0.1.0\n"}
+…
+{"time_ms":9120,"event":"done","ran":2,"cached":0,"results":[{"id":1,"parts":[1]}]}
+```
+
+[`events.zig`](events.zig) describes each event and the order that they come in. Match
+tasks by `id`, because two choices can each name a task alike. Ignore any event or field
+that you do not know. `version` changes only when an existing one does.
+
+A server sends each event in a frame tagged `V`, and the client shows it.
 
 ## Actions consume named artifacts
 

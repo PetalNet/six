@@ -382,6 +382,85 @@ fi
         self.assertNotIn('second reason', log)
         self.assertTrue(log.endswith('did not start\nsix: BuildFailed\n'), log)
 
+    def test_events(self):
+        _, env, base, _ = self.https({'/data.txt': b'pinned'})
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            capture = |name, script, inputs| Build.task(name, "x", Capture({
+                toolchain: "node.lock",
+                argv: ["/bin/sh", "-c", script],
+                env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                inputs,
+                output: "text",
+            }))
+
+            data = Build.fetch({ name: "//data", group: "x", url: "BASE/data.txt", digest: Sha256("DIGEST"), unpack: File })
+
+            # One byte that is not UTF-8, and a last line without an end.
+            slow = data.and_then(|file| capture("//slow", "cat in >&2; echo >&2; echo one; sleep 1; printf 'two\\\\377' >&2", [Build.artifact(file, "source", "in")]))
+
+            broken = capture("//broken", "echo reason; exit 3", [])
+
+            plan : Plan
+            plan = {
+                outputs: [
+                    Build.target({ name: "//top", group: "top", outputs: ["text"] }, slow.and_then(|built| Build.read(built, "text", |_| Ok({}))).and_then(|_| capture("//picked", "echo picked", []))),
+                    broken.and_then(|built| capture("//user", "cat in", [Build.artifact(built, "text", "in")])).and_then(|built| Build.group("//all", "broken", [built])),
+                ],
+            }
+            """).replace('BASE', base).replace('DIGEST', hashlib.sha256(b'pinned').hexdigest()))
+
+        def build(group, code=0):
+            log = self.cli('build', group, '--json', env=env, code=code, brief=True)
+            return [json.loads(line) for line in log.splitlines()]
+
+        for served in (False, True):
+            if served:
+                server = subprocess.Popen([SIX, 'serve'], cwd=self.work, env=env)
+                self.addCleanup(server.wait)
+                self.addCleanup(server.kill)
+                while not self.sock.exists():
+                    time.sleep(0.01)
+            for path in ('actions', 'sources'):
+                shutil.rmtree(self.out / path, ignore_errors=True)
+            events = build('top')
+            self.assertEqual([events[0]['event'], events[0]['version'], events[1]['event'], events[-1]['event']], ['begin', 1, 'ready', 'done'])
+            tasks = {e['name']: e for e in events if e['event'] == 'task'}
+            self.assertEqual({name: task['kind'] for name, task in tasks.items()},
+                             {'//data': 'fetch', '//slow': 'action', '//top': 'choose', '//picked': 'action'})
+            ids = {name: task['id'] for name, task in tasks.items()}
+            self.assertEqual((tasks['//slow']['deps'], tasks['//top']['deps']), ([ids['//data']], [ids['//slow']]))
+            of = lambda name: [e for e in events if e['event'] != 'task' and e.get('id') == ids[name]]
+            self.assertEqual([e['event'] for e in of('//data')], ['started', 'finished'])
+            self.assertEqual(of('//data')[-1]['bytes'], 6)
+            first, *output, last = of('//slow')
+            self.assertEqual((first['event'], {e['event'] for e in output}, last['event']), ('started', {'output'}, 'finished'))
+            self.assertCountEqual(''.join(e['text'] for e in output).splitlines(), ['pinned', 'one', 'two\ufffd'])
+            # What it printed before it slept came while it slept.
+            self.assertLess(output[0]['time_ms'] + 500, output[-1]['time_ms'])
+            self.assertGreaterEqual(last['duration_ms'], 1000)
+            self.assertTrue((self.work / last['outputs'][0]['path']).read_text() == 'one\n')
+            self.assertEqual([e['event'] for e in of('//top')], ['started', 'chosen', 'finished'])
+            self.assertEqual((of('//top')[1]['result'], of('//top')[1]['tasks']), (ids['//picked'], [ids['//picked']]))
+            self.assertEqual({key: events[-1][key] for key in ('ran', 'cached', 'results')},
+                             {'ran': 4, 'cached': 0, 'results': [{'id': ids['//top'], 'parts': [ids['//picked']]}]})
+            self.assertEqual({e['event'] for e in build('top')}, {'begin', 'ready', 'task', 'cached', 'chosen', 'done'})
+
+            events = build('broken', code=1)
+            ids = {e['name']: e['id'] for e in events if e['event'] == 'task'}
+            failure, = (e for e in events if e['event'] == 'finished')
+            self.assertEqual((failure['id'], failure['error']), (ids['//broken'], 'BuildFailed'))
+            self.assertIn('reason\n', failure['detail'])
+            self.assertIn('reason\n', [(self.work / log).read_text() for log in failure['logs']])
+            skipped, = (e for e in events if e['event'] == 'skipped' and e['id'] == ids['//user'])
+            self.assertEqual(skipped['needs'], ids['//broken'])
+            self.assertEqual(events[-1]['error'], 'BuildFailed')
+            self.assertIn('The plan has no group nope', build('nope', code=1)[-1]['detail'])
+
     def test_self_build(self):
         # Start with just the source and the user cache. run.sh
         # builds stage one in a disposable workspace, then stage two here.
@@ -2596,7 +2675,12 @@ fi
         # Without a login, it fails instead of asking for one.
         shutil.rmtree(self.out / 'sources')
         config.write_text('')
-        self.assertIn('SourceFetchFailed', self.cli('build', 'file', env=env, code=1))
+        # Events say why, and curl prints nothing beside them.
+        log = self.cli('build', 'file', '--json', env=env, code=1, brief=True)
+        failures = [e for e in map(json.loads, log.splitlines()) if e['event'] == 'finished']
+        self.assertEqual([e['error'] for e in failures], ['SourceFetchFailed'] * 2)
+        for failure in failures:
+            self.assertRegex(failure['detail'], r'(?m)^curl: \(22\) .*404')
 
     def test_windows_lock(self):
         # Linux refuses a Windows host's lock before downloading anything.

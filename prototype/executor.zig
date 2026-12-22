@@ -8,6 +8,8 @@ const std = @import("std");
 const windows = @import("builtin").os.tag == .windows;
 const linux = std.os.linux;
 const engine = @import("engine.zig");
+const events = @import("events.zig");
+const View = @import("view.zig").View;
 
 const arm = @import("builtin").cpu.arch == .aarch64;
 /// Whether a Windows host builds plans in WSL2, which `SIX_WINDOWS_ACTIONS` sets.
@@ -19,12 +21,12 @@ const configurer_path = ".out/six-configure";
 const configure_log_path = ".out/configure.log";
 const plan_path = ".out/plan.json";
 const magic = "SXR";
-const version = "5";
+const version = "6";
 const max_group_bytes = 4096;
 const max_plan_bytes = 16 * 1024 * 1024;
 
 /// Request: magic, ASCII version, kind, options, u32 group length, group. Response: frames of tag +
-/// u32 length + bytes: 'L' log text, then one 'E' frame with the i32 status.
+/// u32 length + bytes: 'L' log text or 'V' an event as JSON, then one 'E' frame with the i32 status.
 const Kind = enum(u8) {
     build = 'B',
     status = 'S',
@@ -37,15 +39,41 @@ const Kind = enum(u8) {
 };
 
 const Options = packed struct(u8) {
-    /// Send the whole log instead of results.
+    /// Send the whole log instead of events.
     verbose: bool = false,
     fail_fast: bool = false,
     _: u6 = 0,
 };
 
-/// Sends one request to a server and streams its log to `out`. Returns null
-/// when no server accepts connections (absent or stale socket).
-fn request(io: std.Io, kind: Kind, options: Options, group: []const u8, out: *std.Io.Writer) !?i32 {
+/// Shows events to whoever started the build.
+const Screen = struct {
+    json: bool,
+    out: *std.Io.Writer,
+    view: View,
+
+    fn send(context: *anyopaque, timed: events.Timed) std.Io.Writer.Error!void {
+        const self: *Screen = @ptrCast(@alignCast(context));
+        if (!self.json) return self.view.handle(timed);
+        try std.json.Stringify.value(timed, .{}, self.out);
+        try self.out.writeByte('\n');
+        try self.out.flush();
+    }
+
+    /// Takes an event from a server.
+    fn receive(self: *Screen, gpa: std.mem.Allocator, bytes: []const u8) !void {
+        if (self.json) {
+            try self.out.print("{s}\n", .{bytes});
+            return self.out.flush();
+        }
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        if (try events.Timed.parse(arena.allocator(), bytes)) |timed| try self.view.handle(timed);
+    }
+};
+
+/// Sends one request to a server and shows its answer. Returns null when no
+/// server accepts connections (absent or stale socket).
+fn request(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, group: []const u8, screen: *Screen) !?i32 {
     if (group.len > max_group_bytes) return error.BadRequest;
     const address = try std.Io.net.UnixAddress.init(socket_path);
     const stream = address.connect(io) catch |err| switch (err) {
@@ -70,8 +98,13 @@ fn request(io: std.Io, kind: Kind, options: Options, group: []const u8, out: *st
         const length = r.takeInt(u32, .little) catch return error.ExecutorDisconnected;
         switch (tag) {
             'L' => {
-                r.streamExact(out, length) catch return error.ExecutorDisconnected;
-                try out.flush();
+                r.streamExact(screen.out, length) catch return error.ExecutorDisconnected;
+                try screen.out.flush();
+            },
+            'V' => {
+                const bytes = r.readAlloc(gpa, length) catch |err| return if (err == error.OutOfMemory) err else error.ExecutorDisconnected;
+                defer gpa.free(bytes);
+                try screen.receive(gpa, bytes);
             },
             'E' => {
                 if (length != 4) return error.BadResponse;
@@ -126,13 +159,22 @@ const Transfer = struct {
     }
 };
 
-/// Log sink that frames text for one client. A vanished client must not abort
+/// Sink that frames text and events for one client. A vanished client must not abort
 /// the build, so send failures only stop forwarding.
 const FrameWriter = struct {
     io: std.Io,
     fd: i32,
     interface: std.Io.Writer,
+    /// Scratch space for an event.
+    json: std.Io.Writer.Allocating,
     gone: bool = false,
+
+    fn event(context: *anyopaque, timed: events.Timed) std.Io.Writer.Error!void {
+        const self: *FrameWriter = @ptrCast(@alignCast(context));
+        self.json.clearRetainingCapacity();
+        try std.json.Stringify.value(timed, .{}, &self.json.writer);
+        self.send('V', self.json.written(), "");
+    }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *FrameWriter = @alignCast(@fieldParentPtr("interface", w));
@@ -459,8 +501,21 @@ fn replace(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state
     });
 }
 
-fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer, brief: ?engine.Brief) !void {
-    const start = std.Io.Timestamp.now(io, .awake);
+/// What a request without `verbose` gets in place of the log.
+const Quiet = struct {
+    out: *std.Io.Writer,
+    /// The log, for a failure to show.
+    detail: *std.Io.Writer.Allocating,
+    /// A list of groups has no events.
+    sink: ?events.Sink,
+
+    fn notice(self: Quiet, a: std.mem.Allocator, text: []const u8) !void {
+        if (text.len == 0) return;
+        if (self.sink) |sink| try sink.emit(.{ .notice = .{ .text = try events.clean(a, text) } }) else try self.out.writeAll(text);
+    }
+};
+
+fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer, quiet: ?Quiet, done: *events.Done) !void {
     const pid = if (windows) 0 else linux.getpid();
     switch (kind) {
         .status => return log.print("executor pid {d}: generation {d}, {d} tasks, {d} requests, {d} rejected plans, {d} failed builds, {d} cache hits, {d} actions run, job limit {d}\n", .{
@@ -471,7 +526,12 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build, .ci, .pin, .list => {
             try engine.loadTracked(io, scratch);
-            try engine.claimOutput(io, scratch, if (brief) |b| b.out else log);
+            if (quiet) |q| {
+                var text: std.Io.Writer.Allocating = .init(scratch);
+                const claimed = engine.claimOutput(io, scratch, &text.writer);
+                try q.notice(scratch, text.written());
+                try claimed;
+            } else try engine.claimOutput(io, scratch, log);
             // Plans read their pins, so even a first run needs the file.
             if (kind == .pin) {
                 const file = group[0 .. std.mem.findScalar(u8, group, '\n') orelse return error.BadRequest];
@@ -479,15 +539,18 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
                 if (!try exists(io, file)) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "" });
             }
             try replace(io, gpa, scratch, state, log);
-            if (brief) |b| {
+            if (quiet) |q| {
                 // Roc's warnings matter to whoever wrote the plan.
                 const roc = std.Io.Dir.cwd().readFileAlloc(io, configure_log_path, scratch, .limited(1024 * 1024)) catch "";
-                if (std.mem.find(u8, roc, "warning") != null and std.mem.find(u8, roc, " and 0 warnings") == null) try b.out.writeAll(roc);
-                if (kind == .list) return engine.list(scratch, b.out, &state.plan.?);
+                if (std.mem.find(u8, roc, "warning") != null and std.mem.find(u8, roc, " and 0 warnings") == null) try q.notice(scratch, roc);
+                if (kind == .list) return engine.list(scratch, q.out, &state.plan.?);
             }
             if (kind == .ci) for (state.plan.?.tasks) |task| {
                 if (std.mem.eql(u8, task.group, group)) break;
-            } else return (if (brief) |b| b.out else log).print("No workflow runs on {s}.\n", .{group[engine.event_prefix.len..]});
+            } else {
+                const text = try std.fmt.allocPrint(scratch, "No workflow runs on {s}.\n", .{group[engine.event_prefix.len..]});
+                return if (quiet) |q| q.notice(scratch, text) else log.writeAll(text);
+            };
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
     }
@@ -495,31 +558,45 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
     defer {
         state.totals.hits += stats.hits;
         state.totals.misses += stats.misses;
+        done.ran = stats.misses;
+        done.cached = stats.hits;
     }
     errdefer state.failed += 1;
     if (kind != .pin) {
-        try engine.build(io, scratch, log, &stats, &state.plan.?, group, brief, .{ .jobs = state.jobs, .fail_fast = options.fail_fast });
-        if (brief) |b| try b.out.print("{d} run, {d} cached, {d:.1} s\n", .{ stats.misses, stats.hits, engine.secondsSince(io, start) });
+        var report: ?engine.Report = null;
+        if (quiet) |q| {
+            report = .{ .sink = q.sink.?, .detail = q.detail };
+            try q.sink.?.emit(.{ .ready = .{ .jobs = state.jobs } });
+        }
+        done.results = try engine.build(io, scratch, log, &stats, &state.plan.?, group, report, .{ .jobs = state.jobs, .fail_fast = options.fail_fast });
         return;
     }
     const file, const selected = std.mem.cutScalar(u8, group, '\n') orelse return error.BadRequest;
-    return engine.build(io, scratch, log, &stats, &state.plan.?, selected, null, .{ .jobs = state.jobs, .pins = file });
+    _ = try engine.build(io, scratch, log, &stats, &state.plan.?, selected, null, .{ .jobs = state.jobs, .pins = file });
 }
 
 /// Runs one request against `state`, logging errors; returns the exit status.
-fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer) i32 {
+fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer, target: events.Sink) i32 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     state.requests += 1;
     var code: i32 = 0;
     var detail: std.Io.Writer.Allocating = .init(gpa);
     defer detail.deinit();
-    const brief: ?engine.Brief = if (options.verbose) null else .{ .out = log, .detail = &detail };
-    run(io, gpa, arena.allocator(), state, kind, options, group, if (options.verbose) log else &detail.writer, brief) catch |err| {
-        log.writeAll(detail.written()) catch {};
-        log.print("six: {s}\n", .{@errorName(err)}) catch {};
+    const sink = if (options.verbose or kind == .list) null else target;
+    const quiet: ?Quiet = if (options.verbose) null else .{ .out = log, .detail = &detail, .sink = sink };
+    var done: events.Done = .{};
+    if (sink) |s| s.emit(.{ .begin = .{ .group = group } }) catch {};
+    run(io, gpa, arena.allocator(), state, kind, options, group, if (options.verbose) log else &detail.writer, quiet, &done) catch |err| {
+        if (sink == null) {
+            log.writeAll(detail.written()) catch {};
+            log.print("six: {s}\n", .{@errorName(err)}) catch {};
+        }
+        done.@"error" = @errorName(err);
+        if (detail.written().len > 0) done.detail = events.clean(arena.allocator(), detail.written()) catch null;
         code = 1;
     };
+    if (sink) |s| s.emit(.{ .done = done }) catch {};
     log.flush() catch {};
     return code;
 }
@@ -531,7 +608,9 @@ fn handle(io: std.Io, gpa: std.mem.Allocator, state: *State, stream: std.Io.net.
         .io = io,
         .fd = stream.socket.handle,
         .interface = .{ .vtable = &.{ .drain = FrameWriter.drain }, .buffer = &log_buffer },
+        .json = .init(gpa),
     };
+    defer frames.json.deinit();
     const input = Transfer.start(io, stream.socket.handle);
     var prefix: [4]u8 = undefined;
     try input.all(.receive, &prefix);
@@ -549,7 +628,7 @@ fn handle(io: std.Io, gpa: std.mem.Allocator, state: *State, stream: std.Io.net.
     if (group_length > group_buffer.len) return error.BadRequest;
     const group = group_buffer[0..group_length];
     try input.all(.receive, group);
-    const code = runLogged(io, gpa, state, kind, @bitCast(header[1]), group, &frames.interface);
+    const code = runLogged(io, gpa, state, kind, @bitCast(header[1]), group, &frames.interface, .{ .io = io, .start = .now(io, .awake), .context = &frames, .send = FrameWriter.event });
     frames.finish(code);
     std.debug.print("six: {s} request{s}{s} -> {d}\n", .{
         @tagName(kind), if (group.len > 0) " " else "", group, code,
@@ -684,10 +763,11 @@ fn isEvent(name: []const u8, values: []const [:0]const u8) bool {
 
 fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env: std.process.Environ) !u8 {
     var options: Options = .{};
+    var json = false;
     var args = given;
     while (args.len > 2 and (std.mem.eql(u8, args[1], "build") or std.mem.eql(u8, args[1], "ci"))) : (args.len -= 1) {
         const last = args[args.len - 1];
-        if (std.mem.eql(u8, last, "-v")) options.verbose = true else if (std.mem.eql(u8, last, "--fail-fast")) options.fail_fast = true else break;
+        if (std.mem.eql(u8, last, "-v")) options.verbose = true else if (std.mem.eql(u8, last, "--fail-fast")) options.fail_fast = true else if (std.mem.eql(u8, last, "--json")) json = true else break;
     }
     const name = if (args.len >= 2) args[1] else "";
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
@@ -709,9 +789,10 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     else if (std.mem.eql(u8, name, "ci") and args.len >= 3 and isEvent(args[2], args[3..]))
         .ci
     else {
-        std.debug.print("usage: six | build [GROUP] [-v] [--fail-fast] | ci push BRANCH|pull_request|schedule CRON [-v] [--fail-fast] | pin FILE [GROUP] | serve | status | stop\n", .{});
+        std.debug.print("usage: six | build [GROUP] [-v | --json] [--fail-fast] | ci push BRANCH|pull_request|schedule CRON [-v | --json] [--fail-fast] | pin FILE [GROUP] | serve | status | stop\n", .{});
         return 2;
     };
+    if (json) options.verbose = false;
     if (kind != .build and kind != .ci and kind != .list) options.verbose = true;
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
@@ -724,12 +805,15 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     };
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var screen: Screen = .{ .json = json, .out = &stdout.interface, .view = .{ .a = arena.allocator(), .out = &stdout.interface } };
     // A starting server holds the lock before it listens, and won't release
     // it until shutdown. Retry both paths instead of blocking on the lock.
     var waiting = false;
     const lock = while (true) {
         if (!windows) {
-            if (try request(io, kind, options, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
+            if (try request(io, gpa, kind, options, group, &screen)) |status| return @intCast(@min(@max(status, 0), 255));
         }
         if (kind == .status or kind == .stop) {
             std.debug.print("six: no executor serving {s}\n", .{socket_path});
@@ -745,7 +829,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     try engine.openCache(io, std.heap.page_allocator, env);
     var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
-    return @intCast(runLogged(io, gpa, &state, kind, options, group, &stdout.interface));
+    return @intCast(runLogged(io, gpa, &state, kind, options, group, &stdout.interface, .{ .io = io, .start = .now(io, .awake), .context = &screen, .send = Screen.send }));
 }
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
