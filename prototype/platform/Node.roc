@@ -18,11 +18,19 @@ Node := [].{
 	release : Str, Libc -> Build(Str)
 	release = |version, libc| match find(version) {
 		Err(message) => Build.fail(message)
-		Ok({ found, sums }) => Build.task("//node:cpu", "internal", probe).and_then(
-			|built| Build.read(built, "env", |text| toolchain(found, sums, libc, text.contains(".target = \"aarch64"))),
-		)
+		Ok({ found, sums }) => for_cpu(|arm| toolchain(found, sums, libc, arm))
 	}
+
+	## A toolchain of your own with glibc and busybox, given the lines of its
+	## lock for each CPU.
+	glibc : { x64 : Str, arm64 : Str } -> Build(Str)
+	glibc = |{ x64, arm64 }| for_cpu(|arm| Ok(if (arm) "${arm64}${glibc_arm64}" else "${x64}${glibc_x64}"))
 }
+
+for_cpu : (Bool -> Try(Str, Str)) -> Build(Str)
+for_cpu = |choose| Build.task("//node:cpu", "internal", probe).and_then(
+	|built| Build.read(built, "env", |text| choose(text.contains(".target = \"aarch64"))),
+)
 
 named : Str, Str -> Try(Str, Str)
 named = |path, text| if !path.ends_with("pnpm-lock.yaml") {

@@ -102,7 +102,7 @@ pnpm_report = Pnpm.workspace({
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Pnpm.roc", "platform/Zig.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/Zig.roc"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",

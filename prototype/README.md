@@ -117,9 +117,9 @@ Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
-[examples/repositories](examples/repositories) holds complete plans for three public
-repositories: a 20-member workspace, a single package, and an Elm site whose
-packages run install scripts.
+[examples/repositories](examples/repositories) holds complete plans for four public
+repositories: a 20-member workspace, a single package, an Elm site whose packages
+run install scripts, and a Dart command-line tool.
 
 `Node.file` reads the release from `.nvmrc`, `.node-version`, or the
 `pnpm-lock.yaml` of a project that pins Node in `devEngines.runtime`. Without such
@@ -722,6 +722,48 @@ then the scripts whose packages changed. A script also sees the directories that
 its member reaches through `link:`. Paths outside the workspace are refused.
 pnpm leaves symlinks out of the `file:` directories that it packs. List patch
 files in `config`.
+
+### A plan can run a Dart project
+
+[`Pub.workspace`](platform/Pub.roc) downloads the packages in `pubspec.lock` from
+pub.dev and checks each against its SHA-256 there. Commands then run the real `dart
+pub get --offline --enforce-lockfile` in a sandbox without a network, and then `argv`:
+
+```roc
+hello = Pub.workspace({
+	name: "//hello",
+	root: "",
+	sdk: Pub.dart({
+		version: "3.14.5",
+		amd64: "c12faf4e7179d93dc156380066e5a7065bbc31e5ad2118e6f0747c25402d6dad",
+		arm64: "01ba312da655bfdbf22792b25bf2608ca110a34f28fd3d9820597ea362f97eb8",
+	}),
+	sources: ["lib"],
+}).and_then(|workspace| Pub.run(workspace, {
+	name: "//hello:compile",
+	group: "hello",
+	directory: "",
+	argv: ["dart", "compile", "exe", "bin/main.dart", "-o", "hello"],
+	sources: ["bin"],
+	inputs: [],
+	outputs: ["hello"],
+}))
+
+plan = [Build.target({ name: "//compile", group: "runtime", outputs: ["files"] }, hello)]
+```
+
+Every command reads the `sources` of the workspace, so list each workspace member's
+`pubspec.yaml` and the packages that `path:` names there. Give files that one command
+reads to that command. All paths are relative to the plan. A checkout's `.dart_tool`
+and the command's own outputs never reach it.
+
+Google publishes the SHA-256 of a stable release's Debian packages, for example in
+`https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.5/linux_packages/dart_3.14.5-1_amd64.deb.intoto.jsonl`.
+The `payload` there is base64, and names the hash under `subject`.
+
+Git packages, other package servers and Flutter are refused. The [plan for
+fvm](examples/repositories/fvm/plan.roc) compiles, analyzes and tests a
+command-line tool with 100 packages.
 
 ### A plan can pin what no lockfile hashes
 

@@ -172,6 +172,25 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	output_path : Str -> Str
 	output_path = |path| "/tmp/out/${path}"
 
+	## A word of a shell command.
+	quoted : Str -> Str
+	quoted = |word| "'${word.replace_each("'", "'\\''")}'"
+
+	## A script for `sh -c` that runs the commands, then keeps those of the
+	## paths in its arguments that exist, in the output path `files`.
+	keeping : List(Str) -> Str
+	keeping = |commands| Str.join_with(
+		["set -e"].concat(commands).concat([
+			"mkdir /tmp/out/files",
+			"for path; do",
+			"  [ -e \"\$path\" ] || continue",
+			"  mkdir -p \"/tmp/out/files/\$(dirname \"\$path\")\"",
+			"  cp -R \"\$path\" \"/tmp/out/files/\$path\"",
+			"done",
+		]),
+		"\n",
+	)
+
 	# The rest is for the platform.
 	Data : [Output({ producer : Str, output : Str }), Checkout(Str)]
 	State(value, build) : [

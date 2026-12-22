@@ -463,8 +463,8 @@ describe = |spec, toolchain, locked, pinned, running| {
 
 	aside = |path| ".six/modules/${modules(path)}"
 	copy = |path| {
-		to = quote(Build.input_path(modules(path)))
-		"mkdir -p ${to} && cp -a ${quote(Build.input_path(aside(path)))}/. ${to}"
+		to = Build.quoted(Build.input_path(modules(path)))
+		"mkdir -p ${to} && cp -a ${Build.quoted(Build.input_path(aside(path)))}/. ${to}"
 	}
 	script = |name, group, path, commands, copied, sources, others, outputs, visible, ready| install.and_then(
 		|installed| pnpm_tool.and_then(
@@ -475,7 +475,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 					directory: if (path == ".") "" else path,
 					stdout: "log",
 					toolchain,
-					argv: ["/bin/sh", "-c", collect((if (copied) ["."].concat(visible).map(copy) else []).concat(commands)), "six"].concat(outputs),
+					argv: ["/bin/sh", "-c", Build.keeping((if (copied) ["."].concat(visible).map(copy) else []).concat(commands)), "six"].concat(outputs),
 					env: base_env.concat([
 						{ name: "npm_config_verify_deps_before_run", value: "false" },
 						{ name: "pnpm_config_verify_deps_before_run", value: "false" },
@@ -492,7 +492,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 
 	build_one = |path| {
 		used = reaches(path).drop_if(|other| other == path)
-		script(build_name(path), "pnpm", path, spec.scripts.map(|name| "pnpm run --if-present ${quote(name)}"), Bool.False, [], [], spec.outputs, used.append(path), used)
+		script(build_name(path), "pnpm", path, spec.scripts.map(|name| "pnpm run --if-present ${Build.quoted(name)}"), Bool.False, [], [], spec.outputs, used.append(path), used)
 	}
 	build = |path| if !members.contains(path) {
 		Build.fail("${path} is not a member of the workspace")
@@ -502,7 +502,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 	run = |command| {
 		seen = if (command.member == ".") members else reaches(command.member).drop_if(|other| other == command.member).append(command.member)
 		Build.all(seen.map(build)).and_then(
-			|_| script(command.name, command.group, command.member, ["pnpm ${Str.join_with(command.args.map(quote), " ")}"], command.modules == Copied, command.sources, command.inputs, command.outputs, seen, seen),
+			|_| script(command.name, command.group, command.member, ["pnpm ${Str.join_with(command.args.map(Build.quoted), " ")}"], command.modules == Copied, command.sources, command.inputs, command.outputs, seen, seen),
 		)
 	}
 	{ members, build, run }
@@ -517,23 +517,6 @@ base_env = [
 	{ name: "HOME", value: "/tmp" },
 	{ name: "PATH", value: "${Build.input_path("node_modules/.six/bin")}:/usr/local/bin:/usr/bin:/bin" },
 ]
-
-quote : Str -> Str
-quote = |text| "'${text.replace_each("'", "'\\''")}'"
-
-## Runs the commands, then keeps those of the paths in `$@` that exist.
-collect : List(Str) -> Str
-collect = |commands| Str.join_with(
-	["set -e"].concat(commands).concat([
-		"mkdir /tmp/out/files",
-		"for path; do",
-		"  [ -e \"\$path\" ] || continue",
-		"  mkdir -p \"/tmp/out/files/\$(dirname \"\$path\")\"",
-		"  cp -R \"\$path\" \"/tmp/out/files/\$path\"",
-		"done",
-	]),
-	"\n",
-)
 
 ## Copies the files that a member's package.json declares as executables.
 bin_script : Str
