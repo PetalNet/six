@@ -34,6 +34,20 @@ cargo install --path prototype/demo --root /tmp/six-demo-install --offline
 (cd prototype && .out/six build runtime)
 ```
 
+A build prints each action that it runs and how long that took, then what it built.
+If it built one thing, it also prints where the outputs are:
+
+```text
+$ six build
+✓ app:server
+    .out/store/481b6fe6fb9c…/six-demo
+0 run, 2 cached, 0.1 s
+```
+
+If an action fails, its log follows. `six build GROUP -v` prints everything
+instead: Roc's messages, the build order, cache hits and the log of each action.
+`six` on its own lists the groups that you can build.
+
 `.out/six build [GROUP]` reconfigures from the current `plan.roc` and builds,
 so the same command follows source and `plan.roc` edits. Without a server it
 is a one-shot executor for that build. To keep one executor process alive

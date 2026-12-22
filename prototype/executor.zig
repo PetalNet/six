@@ -19,11 +19,11 @@ const configurer_path = ".out/six-configure";
 const configure_log_path = ".out/configure.log";
 const plan_path = ".out/plan.json";
 const magic = "SXR";
-const version = "2";
+const version = "3";
 const max_group_bytes = 4096;
 const max_plan_bytes = 16 * 1024 * 1024;
 
-/// Request: magic, ASCII version, kind, u32 group length, group. Response: frames of tag +
+/// Request: magic, ASCII version, kind, whether to send the whole log, u32 group length, group. Response: frames of tag +
 /// u32 length + bytes: 'L' log text, then one 'E' frame with the i32 status.
 const Kind = enum(u8) {
     build = 'B',
@@ -31,11 +31,12 @@ const Kind = enum(u8) {
     stop = 'Q',
     // Its group is the file of pins, a newline and the group to build.
     pin = 'H',
+    list = 'T',
 };
 
 /// Sends one request to a server and streams its log to `out`. Returns null
 /// when no server accepts connections (absent or stale socket).
-fn request(io: std.Io, kind: Kind, group: []const u8, out: *std.Io.Writer) !?i32 {
+fn request(io: std.Io, kind: Kind, verbose: bool, group: []const u8, out: *std.Io.Writer) !?i32 {
     if (group.len > max_group_bytes) return error.BadRequest;
     const address = try std.Io.net.UnixAddress.init(socket_path);
     const stream = address.connect(io) catch |err| switch (err) {
@@ -43,10 +44,11 @@ fn request(io: std.Io, kind: Kind, group: []const u8, out: *std.Io.Writer) !?i32
         else => return err,
     };
     defer stream.close(io);
-    var write_buffer: [9 + max_group_bytes]u8 = undefined;
+    var write_buffer: [10 + max_group_bytes]u8 = undefined;
     var w = std.Io.Writer.fixed(&write_buffer);
     try w.writeAll(magic ++ version);
     try w.writeByte(@backingInt(kind));
+    try w.writeByte(@intFromBool(verbose));
     try w.writeInt(u32, @intCast(group.len), .little);
     try w.writeAll(group);
     const tx = Transfer.start(io, stream.socket.handle);
@@ -415,7 +417,8 @@ fn replace(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state
     });
 }
 
-fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, group: []const u8, log: *std.Io.Writer) !void {
+fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, group: []const u8, log: *std.Io.Writer, brief: ?engine.Brief) !void {
+    const start = std.Io.Timestamp.now(io, .awake);
     const pid = if (windows) 0 else linux.getpid();
     switch (kind) {
         .status => return log.print("executor pid {d}: generation {d}, {d} tasks, {d} requests, {d} rejected plans, {d} failed builds, {d} cache hits, {d} actions run, job limit {d}\n", .{
@@ -424,7 +427,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             state.totals.hits, state.totals.misses, state.jobs,
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
-        .build, .pin => {
+        .build, .pin, .list => {
             if (windows) try engine.loadTracked(io, scratch);
             // Plans read their pins, so even a first run needs the file.
             if (kind == .pin) {
@@ -433,6 +436,12 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
                 if (!try exists(io, file)) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "" });
             }
             try replace(io, gpa, scratch, state, log);
+            if (brief) |b| {
+                // Roc's warnings matter to whoever wrote the plan.
+                const roc = std.Io.Dir.cwd().readFileAlloc(io, configure_log_path, scratch, .limited(1024 * 1024)) catch "";
+                if (std.mem.find(u8, roc, "warning") != null and std.mem.find(u8, roc, " and 0 warnings") == null) try b.out.writeAll(roc);
+                if (kind == .list) return engine.list(scratch, b.out, &state.plan.?);
+            }
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
     }
@@ -442,18 +451,26 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         state.totals.misses += stats.misses;
     }
     errdefer state.failed += 1;
-    if (kind == .build) return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group, null);
+    if (kind == .build) {
+        try engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group, null, brief);
+        if (brief) |b| try b.out.print("{d} run, {d} cached, {d:.1} s\n", .{ stats.misses, stats.hits, engine.secondsSince(io, start) });
+        return;
+    }
     const file, const selected = std.mem.cutScalar(u8, group, '\n') orelse return error.BadRequest;
-    return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, selected, file);
+    return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, selected, file, null);
 }
 
 /// Runs one request against `state`, logging errors; returns the exit status.
-fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, group: []const u8, log: *std.Io.Writer) i32 {
+fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, verbose: bool, group: []const u8, log: *std.Io.Writer) i32 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     state.requests += 1;
     var code: i32 = 0;
-    run(io, gpa, arena.allocator(), state, kind, group, log) catch |err| {
+    var detail: std.Io.Writer.Allocating = .init(gpa);
+    defer detail.deinit();
+    const brief: ?engine.Brief = if (verbose) null else .{ .out = log, .detail = &detail };
+    run(io, gpa, arena.allocator(), state, kind, group, if (verbose) log else &detail.writer, brief) catch |err| {
+        log.writeAll(detail.written()) catch {};
         log.print("six: {s}\n", .{@errorName(err)}) catch {};
         code = 1;
     };
@@ -478,15 +495,15 @@ fn handle(io: std.Io, gpa: std.mem.Allocator, state: *State, stream: std.Io.net.
         frames.finish(1);
         return error.UnsupportedProtocolVersion;
     }
-    var header: [5]u8 = undefined;
+    var header: [6]u8 = undefined;
     try input.all(.receive, &header);
     const kind = std.enums.fromInt(Kind, header[0]) orelse return error.BadRequest;
-    const group_length = std.mem.readInt(u32, header[1..], .little);
+    const group_length = std.mem.readInt(u32, header[2..], .little);
     var group_buffer: [max_group_bytes]u8 = undefined;
     if (group_length > group_buffer.len) return error.BadRequest;
     const group = group_buffer[0..group_length];
     try input.all(.receive, group);
-    const code = runLogged(io, gpa, state, kind, group, &frames.interface);
+    const code = runLogged(io, gpa, state, kind, header[1] != 0, group, &frames.interface);
     frames.finish(code);
     std.debug.print("six: {s} request{s}{s} -> {d}\n", .{
         @tagName(kind), if (group.len > 0) " " else "", group, code,
@@ -604,7 +621,9 @@ fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
     return error.WorkspaceNotFound;
 }
 
-fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: std.process.Environ) !u8 {
+fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env: std.process.Environ) !u8 {
+    const long = given.len > 2 and std.mem.eql(u8, given[1], "build") and std.mem.eql(u8, given[given.len - 1], "-v");
+    const args = given[0 .. given.len - @intFromBool(long)];
     const name = if (args.len >= 2) args[1] else "";
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
         if (windows) return error.ServerUnavailableOnWindows;
@@ -612,7 +631,9 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         try serve(io, gpa, try jobLimit(env));
         return 0;
     }
-    const kind: Kind = if (std.mem.eql(u8, name, "status") and args.len == 2)
+    const kind: Kind = if (args.len == 1)
+        .list
+    else if (std.mem.eql(u8, name, "status") and args.len == 2)
         .status
     else if (std.mem.eql(u8, name, "stop") and args.len == 2)
         .stop
@@ -621,16 +642,17 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     else if (std.mem.eql(u8, name, "pin") and (args.len == 3 or args.len == 4))
         .pin
     else {
-        std.debug.print("usage: six build [GROUP] | pin FILE [GROUP] | serve | status | stop\n", .{});
+        std.debug.print("usage: six | build [GROUP] [-v] | pin FILE [GROUP] | serve | status | stop\n", .{});
         return 2;
     };
+    const verbose = long or (kind != .build and kind != .list);
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
     var request_buffer: [max_group_bytes]u8 = undefined;
     const group = switch (kind) {
         .build => if (args.len == 3) args[2] else "runtime",
         .pin => try std.fmt.bufPrint(&request_buffer, "{s}\n{s}", .{ args[2], if (args.len == 4) args[3] else "runtime" }),
-        .status, .stop => "",
+        .status, .stop, .list => "",
     };
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
@@ -639,7 +661,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     var waiting = false;
     const lock = while (true) {
         if (!windows) {
-            if (try request(io, kind, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
+            if (try request(io, kind, verbose, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
         }
         if (kind == .status or kind == .stop) {
             std.debug.print("six: no executor serving {s}\n", .{socket_path});
@@ -654,7 +676,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     use_wsl = try windowsActions(env);
     var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
-    return @intCast(runLogged(io, gpa, &state, kind, group, &stdout.interface));
+    return @intCast(runLogged(io, gpa, &state, kind, verbose, group, &stdout.interface));
 }
 
 pub fn main(init: std.process.Init.Minimal) !u8 {

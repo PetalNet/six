@@ -209,6 +209,10 @@ const Stored = struct {
 
 pub const Stats = struct { hits: u32 = 0, misses: u32 = 0 };
 
+/// Short output for people. The log then goes to `detail`, which holds only the
+/// latest step, so that a failure can show it.
+pub const Brief = struct { out: *std.Io.Writer, detail: *std.Io.Writer.Allocating };
+
 fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, tasks: []const Task, digest: [32]u8) !Plan {
     const path = ".out/graph.bin";
     // A versioned, pointer-free snapshot: magic, plan digest, counts, offsets,
@@ -1836,13 +1840,14 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
 
 /// Builds the selected group from an analyzed plan. Downloads without a pin
 /// fail, unless they lack one in the file `pins`, which then gains it.
-pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, jobs: usize, plan: *const Plan, group: []const u8, pins: ?[]const u8) !void {
+pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, jobs: usize, plan: *const Plan, group: []const u8, pins: ?[]const u8, brief: ?Brief) !void {
     const dynamic = for (plan.tasks) |task| {
         if (task.chooses) break true;
     } else false;
     const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
     var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, jobs);
     defer scheduler.deinit();
+    scheduler.brief = brief;
     for (scheduler.jobs) |*job| job.pins = pins;
     var graph: Graph = .{ .a = allocator, .scheduler = &scheduler, .tasks = try .initCapacity(allocator, capacity) };
     graph.tasks.appendSliceAssumeCapacity(plan.tasks);
@@ -1860,9 +1865,42 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     for (plan.tasks, 0..) |task, i| {
         if (std.mem.eql(u8, task.group, group)) try scheduler.activate(plan.tasks, i);
     }
-    if (scheduler.ready.items.len == 0) return error.UnknownGroup;
+    if (scheduler.ready.items.len == 0) {
+        if (brief) |b| b.detail.clearRetainingCapacity();
+        try log.print("The plan has no group {s}. It has:\n", .{group});
+        try list(allocator, log, plan);
+        return error.UnknownGroup;
+    }
     while (try scheduler.next(graph.tasks.items)) |i| {
         if (graph.tasks.items[i].chooses) try graph.expand(@intCast(i));
+    }
+    if (brief) |b| try scheduler.report(b.out, graph.tasks.items, plan.tasks.len, group);
+}
+
+/// Whether a task is a part of another's choice, which `Build.choices` names
+/// after it with a number.
+fn isPart(tasks: []const Task, task: Task) bool {
+    const slash = std.mem.findScalarLast(u8, task.name, '/') orelse return false;
+    if (!task.chooses or slash + 1 == task.name.len) return false;
+    for (task.name[slash + 1 ..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return for (tasks) |other| {
+        if (std.mem.eql(u8, other.name, task.name[0..slash])) break true;
+    } else false;
+}
+
+/// Prints each group that a build can name, with its tasks in the plan.
+pub fn list(allocator: std.mem.Allocator, out: *std.Io.Writer, plan: *const Plan) !void {
+    var groups: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var width: usize = 0;
+    for (plan.tasks) |task| {
+        try groups.put(allocator, task.group, {});
+        width = @max(width, task.group.len);
+    }
+    for (groups.keys()) |group| {
+        try out.writeAll(group);
+        try out.splatByteAll(' ', width - group.len);
+        for (plan.tasks) |task| if (std.mem.eql(u8, task.group, group) and !isPart(plan.tasks, task)) try out.print("  {s}", .{task.name});
+        try out.writeAll("\n");
     }
 }
 
@@ -1897,6 +1935,7 @@ const Graph = struct {
     fn expand(self: *Graph, chooser: u32) !void {
         const scheduler = self.scheduler;
         const task = self.tasks.items[chooser];
+        if (scheduler.brief) |b| b.detail.clearRetainingCapacity();
         errdefer scheduler.log.print("in the graph chosen by {s}\n", .{task.name}) catch {};
         const path = try scheduler.results[chooser].?.find(self.a, "graph.json");
         const bytes = try std.Io.Dir.cwd().readFileAlloc(scheduler.io, path, self.a, .limited(16 * 1024 * 1024));
@@ -2033,6 +2072,8 @@ pub const Scheduler = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     log: *std.Io.Writer,
+    brief: ?Brief = null,
+    downloads: u32 = 0,
     stats: *Stats,
     workers: std.Io.Select(Event),
     results: []?Built,
@@ -2064,6 +2105,11 @@ pub const Scheduler = struct {
     }
 
     pub fn deinit(self: *Scheduler) void {
+        // The log ends with the step that failed, not those still running.
+        const brief = self.brief;
+        self.brief = null;
+        const kept = if (brief) |b| b.detail.written().len else 0;
+        defer if (brief) |b| b.detail.shrinkRetainingCapacity(kept);
         while (self.running != 0) _ = self.finish(&.{}) catch continue;
         self.workers.group.await(self.io) catch unreachable;
         for (self.jobs) |*job| job.arena.deinit();
@@ -2103,6 +2149,37 @@ pub const Scheduler = struct {
             }
         }
         try w.writeAll("\n");
+    }
+
+    /// Adds the tasks that task `i` stands for: itself, or those that an
+    /// aggregate names. `choices` also follows what it chose.
+    fn leaves(self: *Scheduler, tasks: []const Task, i: u32, choices: bool, found: *std.AutoArrayHashMapUnmanaged(u32, void)) !void {
+        if (self.nodes[i].result) |result| {
+            if (choices) return self.leaves(tasks, result, choices, found);
+        } else if (tasks[i].action == null and tasks[i].fetch == null) {
+            for (self.nodes[i].deps) |dep| try self.leaves(tasks, dep, choices, found);
+            return;
+        }
+        try found.put(self.allocator, i, {});
+    }
+
+    /// Prints what a group built: one line each, or where the outputs are if
+    /// it built one thing.
+    fn report(self: *Scheduler, out: *std.Io.Writer, tasks: []const Task, planned: usize, group: []const u8) !void {
+        var built: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        for (tasks[0..planned], 0..) |task, i| {
+            if (std.mem.eql(u8, task.group, group) and !isPart(tasks[0..planned], task)) try self.leaves(tasks, @intCast(i), false, &built);
+        }
+        for (built.keys()) |i| try out.print("{s} {s}\n", .{ tick, std.mem.trimStart(u8, tasks[i].name, "/") });
+        if (built.count() != 1) return;
+        var parts: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        try self.leaves(tasks, built.keys()[0], true, &parts);
+        for (parts.keys()) |i| {
+            const result = self.results[i] orelse continue;
+            if (parts.count() > 1) try out.print("  {s}\n", .{std.mem.trimStart(u8, tasks[i].name, "/")});
+            if (result.digest != null) try out.print("    {s}\n", .{result.path});
+            for (result.outputs) |output| try out.print("    {s}\n", .{try output.path(self.allocator)});
+        }
     }
 
     /// Completes a finished choosing task once `result` does.
@@ -2155,9 +2232,18 @@ pub const Scheduler = struct {
         defer _ = job.arena.reset(.free_all);
         self.stats.hits += job.stats.hits;
         self.stats.misses += job.stats.misses;
+        if (self.brief) |b| b.detail.clearRetainingCapacity();
         try self.log.writeAll(job.output.written());
         try self.log.flush();
         const built = try job.result;
+        if (self.brief) |b| if (job.stats.misses > 0) {
+            const task = tasks[job.index];
+            if (task.fetch != null) {
+                self.downloads += 1;
+                if (self.downloads % 100 == 0) try b.out.print("  {d} downloads\n", .{self.downloads});
+            } else if (!task.chooses) try b.out.print("  {s}  {d:.1} s\n", .{ std.mem.trimStart(u8, task.name, "/"), job.seconds });
+            try b.out.flush();
+        };
         // The job's arena goes with the job.
         const outputs = try self.allocator.alloc(Stored, built.outputs.len);
         for (built.outputs, outputs) |output, *copy| copy.* = .{
@@ -2176,6 +2262,13 @@ pub const Scheduler = struct {
     }
 };
 
+pub fn secondsSince(io: std.Io, start: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(start.durationTo(std.Io.Timestamp.now(io, .awake)).toMilliseconds())) / 1000;
+}
+
+/// Windows consoles rarely show UTF-8.
+const tick = if (windows) "ok" else "✓";
+
 const Job = struct {
     busy: bool = false,
     index: usize = undefined,
@@ -2184,10 +2277,13 @@ const Job = struct {
     output: std.Io.Writer.Allocating = undefined,
     result: anyerror!Built = undefined,
     pins: ?[]const u8 = null,
+    seconds: f64 = 0,
 
     fn run(job: *Job, io: std.Io, tasks: []const Task, deps: []const u32, results: []const ?Built) *Job {
         const task = tasks[job.index];
         const a = job.arena.allocator();
+        const start = std.Io.Timestamp.now(io, .awake);
+        defer job.seconds = secondsSince(io, start);
         job.stats = .{};
         job.output = .init(a);
         job.result = if (task.fetch) |source|

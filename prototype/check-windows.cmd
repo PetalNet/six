@@ -13,7 +13,7 @@ copy "%~dp0examples\windows\plan.roc" . >nul || goto fail
 copy "%~dp0six.json" . >nul || goto fail
 xcopy /e /i /q "%~dp0packages" packages >nul || goto fail
 "%six%" build || goto fail
-"%six%" build >warm.log || goto fail
+"%six%" build -v >warm.log || goto fail
 find "cache hit //packages:welcome@1.0.0:" warm.log || goto fail
 find "building //packages" warm.log >nul && goto fail
 for /d %%D in (.out\store\*) do call :try "%%D\result"
@@ -27,7 +27,7 @@ cd node || goto fail
 copy "%~dp0examples\windows\pnpm.roc" plan.roc >nul || goto fail
 xcopy /e /i /q "%~dp0examples\pnpm" pnpm >nul || goto fail
 "%six%" build || goto fail
-"%six%" build >warm.log || goto fail
+"%six%" build -v >warm.log || goto fail
 find "cache hit //pnpm:start:" warm.log || goto fail
 find "building //pnpm" warm.log >nul && goto fail
 type nul >hello.log

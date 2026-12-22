@@ -64,7 +64,9 @@ class Six(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def cli(self, *args, code=0, env=None, cwd=None):
+    def cli(self, *args, code=0, env=None, cwd=None, brief=False):
+        if args[:1] == ('build',) and not brief:
+            args = (*args, '-v')
         result = subprocess.run([SIX, *args], cwd=cwd or self.work, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=180)
         self.assertEqual(result.returncode, code, result.stdout)
@@ -321,7 +323,7 @@ fi
             digest, name = line.split()
             artifact, = self.out.glob(f'store/*/{name}')
             self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), digest, name)
-        warm = subprocess.check_output([self.out / 'six', 'build', 'self'], cwd=self.work, timeout=30)
+        warm = subprocess.check_output([self.out / 'six', 'build', 'self', '-v'], cwd=self.work, timeout=30)
         self.assertEqual(warm.count(b'cache hit //six:'), 5)
 
     def test_incomplete_install(self):
@@ -380,6 +382,32 @@ fi
         log = self.cli('build')
         self.assertIn('building //app:generate', log)
         self.assertIn('cache hit //app:server', log)
+
+    def test_short_output(self):
+        # What people see: what ran, what they got and where it is.
+        def build(*args, code=0):
+            return self.cli('build', *args, code=code, brief=True)
+
+        for served in (False, True):
+            if served:
+                self.serve()
+                shutil.rmtree(self.out / 'actions')
+            log = build()
+            self.assertRegex(log, r'\A  app:generate  \d+\.\d s\n  app:server  \d+\.\d s\n✓ app:server\n    \S+/six-demo\n2 run, 0 cached, \d+\.\d s\n\Z')
+            self.assertTrue((self.work / log.splitlines()[3].strip()).is_file())
+            self.assertRegex(build(), r'\A✓ app:server\n    \S+\n0 run, 2 cached, \d+\.\d s\n\Z')
+            # A failure shows the log of the step that failed, and no other.
+            log = build('probe', code=1)
+            self.assertIn('undeclared input was unavailable', log)
+            self.assertNotIn('Build order', log)
+            self.assertNotIn('cache hit', log)
+            self.assertIn('runtime   //app:server\n', build('nope', code=1))
+            groups = self.cli()
+            self.assertIn('runtime   //app:server\n', groups)
+            self.assertNotIn('/0', groups)
+        self.assertRegex(build('crates'), r'(?m)^✓ cargo:app\n    \S+/app$')
+        self.plan.write_text(self.plan.read_text() + '\nbroken = 1 + "x"\n')
+        self.assertIn('type mismatch', build(code=1).lower())
 
     def test_content_addressed_store(self):
         def plan(tasks):
@@ -1113,7 +1141,7 @@ fi
                 '\n\nplan = [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)]\n')
 
         def build(six, code=0):
-            result = subprocess.run([six, 'build'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+            result = subprocess.run([six, 'build', '-v'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
             self.assertEqual(result.returncode, code, result.stdout)
             return result.stdout
 
@@ -2021,7 +2049,7 @@ exec {shutil.which('bwrap')} "$@"
         original = self.plan.read_text()
         self.cli('build')
         self.plan.write_text(original.replace('env: [', 'env: [{ name: "FLAVOR", value: "test" }, ', 1))
-        log = subprocess.check_output(['bash', 'run.sh'], cwd=self.work, text=True, timeout=30)
+        log = subprocess.check_output(['bash', 'run.sh', '-v'], cwd=self.work, text=True, timeout=30)
         self.assertIn(f'executor pid {server.pid}: building generation 2', log)
         self.assertIn('cache hit //app:generate', log)
         self.assertIn('building //app:server', log)
