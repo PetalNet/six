@@ -101,8 +101,19 @@ it can use, the files in `reads`, and what the scripts in `needs` wrote. A scrip
 that needs another only sees what that one declares.
 
 `six build test` runs one script and what it needs, and `six build` runs them all.
+
+A script can also take `inputs` that other builds made, and `modules: Copied` gives it a
+private copy of `node_modules` to write in. `Pnpm.command` names any other pnpm command,
+such as a script with arguments:
+
+```roc
+no_attw = Pnpm.command("no-attw", ["run", "build", "--no-attw"], { writes: ["dist"] })
+```
+
+`only: ["apps/slide"]` runs the scripts in `each_package` just for those packages and
+the ones they use, and `six build slide` builds that one.
 [`Pnpm.workspace`](platform/Pnpm.roc) has a few more settings with defaults.
-`Pnpm.install` gives a plan more control, such as over a script's arguments.
+`Pnpm.install` is the lower level, for a plan that joins pnpm to other builds itself.
 
 Set `config: []` if the repository has no `pnpm-workspace.yaml`, and add
 `.out/` to `.gitignore`. Then `six build` runs it. [How pnpm plans
@@ -561,15 +572,15 @@ scripts, so Six runs none for it. The workspace's own hooks, such as `prepare`, 
 not run during the install. Name them in `scripts`, or call them with `Pnpm.run`.
 
 A script that downloads a native module fails, unless the plan supplies the module.
-`Pnpm.install_with` gives install scripts environment variables and inputs. For
+`install_scripts` in `Pnpm.workspace` gives them environment variables and inputs. For
 `better-sqlite3` 12, that is the variable `npm_config_better_sqlite3_local_prebuilds`
 and a directory with an archive that Six built:
 
 ```roc
-petalnet = sqlite.and_then(|built| Pnpm.install_with({ ... }, {
+install_scripts: sqlite.map(|built| {
 	env: [{ name: "npm_config_better_sqlite3_local_prebuilds", value: Build.input_path("prebuilds") }],
 	inputs: [Build.artifact(built, "prebuilds", "prebuilds")],
-}))
+}),
 ```
 
 The [monorepo plan](examples/repositories/monorepo/plan.roc) has the rest. It compiles

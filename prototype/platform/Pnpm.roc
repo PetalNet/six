@@ -42,6 +42,9 @@ Pnpm := [].{
 		build : (Str -> Build(Build.Built)),
 		run : (Command -> Build(Build.Built)),
 
+		## The members where `Pnpm.workspace` runs the scripts of packages.
+		chosen : List(Str),
+
 		## Runs a script that `Pnpm.workspace` lists, given a directory.
 		listed : (Str, Script -> Build(Build.Built)),
 	}
@@ -58,13 +61,31 @@ Pnpm := [].{
 	## What a script reads and writes. Six runs those in `needs` first, and
 	## shows it what they wrote. `reads` lists files outside the packages, and
 	## `writes` the paths to keep, relative to where the script runs.
-	Options := { needs : List(Script) ?? [], reads : List(Str) ?? [], writes : List(Str) ?? [] }
+	Options := {
+		needs : List(Script) ?? [],
+		reads : List(Str) ?? [],
+		writes : List(Str) ?? [],
+
+		## What other builds made for it.
+		inputs : Build(List(Build.Input)) ?? Build.ready([]),
+
+		## As in `Command`.
+		modules : [Shared, Copied] ?? Shared,
+	}
+
+	## Runs `pnpm` with `args`. `six build NAME` runs it by its name.
+	Script := { name : Str, args : List(Str), options : Options }
 
 	## A script in package.json.
-	Script := { name : Str, options : Options }
-
 	script : Str, Options -> Script
-	script = |name, options| { name, options }
+	script = |name, options| command(name, ["run", name], options)
+
+	## Any other pnpm command, such as `["exec", "tsc"]` or a script with
+	## arguments, under a name of its own.
+	command : Str, List(Str), Options -> Script
+	command = |name, args, options| { name, args, options }
+
+	Given : { env : List(Build.Env), inputs : List(Build.Input) }
 
 	Config := {
 		node : Build(Str),
@@ -76,6 +97,10 @@ Pnpm := [].{
 		## in the packages that it uses.
 		each_package : List(Script) ?? [],
 
+		## Runs those scripts only in these packages and the ones they use,
+		## given their directories. `six build slide` builds `apps/slide`.
+		only : List(Str) ?? [],
+
 		## Files outside the packages that every script sees.
 		reads : List(Str) ?? [],
 
@@ -84,12 +109,17 @@ Pnpm := [].{
 		pins : Str ?? "",
 		env : List(Build.Env) ?? [],
 
+		## What the packages' own install scripts can use. For one that would
+		## download a native module, that is a variable that names an input with
+		## a module that Six built.
+		install_scripts : Build(Given) ?? Build.ready({ env: [], inputs: [] }),
+
 		## Servers besides npm's registry that packages come from.
 		origins : List(Str) ?? [],
 	}
 
 	## A plan that runs the scripts of a workspace. `six build NAME` runs one of
-	## them wherever it is listed, and `six build` runs them all.
+	## them wherever it is listed, or all those of a package in `only`, and `six build` runs them all.
 	workspace : Config -> List(Build(Build.Built))
 	workspace = |config| scripts_of(config)
 
@@ -99,13 +129,7 @@ Pnpm := [].{
 	## the install scripts of the packages that the workspace allows, without a
 	## network. The workspace's own hooks, such as `prepare`, do not run.
 	install : Spec -> Build(Workspace)
-	install = |spec| install_with(spec, { env: [], inputs: [] })
-
-	## Like `install`, with more for the packages' own install scripts to use.
-	## For one that would download a native module, that is a variable that
-	## names an input with a module that Six built.
-	install_with : Spec, { env : List(Build.Env), inputs : List(Build.Input) } -> Build(Workspace)
-	install_with = |spec, given| spec.node.and_then(|toolchain| fetch_and_describe(spec, given, { root: [], each_package: [] }, toolchain)).with_origins([npm])
+	install = |spec| spec.node.and_then(|toolchain| fetch_and_describe(spec, { env: [], inputs: [] }, { root: [], each_package: [], only: [] }, toolchain)).with_origins([npm])
 
 	## Runs the build scripts of a member, after those of the members it uses.
 	## The output `files` holds what they wrote, relative to the member.
@@ -115,10 +139,10 @@ Pnpm := [].{
 	## Runs a command that sees the members its own member uses, or all of them
 	## in the root, each with its built files.
 	run : Workspace, Command -> Build(Build.Built)
-	run = |self, command| (self.run)(command)
+	run = |self, wanted| (self.run)(wanted)
 }
 
-fetch_and_describe : Pnpm.Spec, Given, Tasks, Str -> Build(Pnpm.Workspace)
+fetch_and_describe : Pnpm.Spec, Pnpm.Given, Tasks, Str -> Build(Pnpm.Workspace)
 fetch_and_describe = |spec, given, tasks, toolchain| Build.all([
 	Build.read_source(under(spec.root, "pnpm-lock.yaml"), |text| Ok(text)),
 	Build.read_source(under(spec.root, "package.json"), |text| Ok(text)),
@@ -139,9 +163,12 @@ fetch_and_describe = |spec, given, tasks, toolchain| Build.all([
 				(Ok(locked), Ok(pnpm)) => Build.all(
 					members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, text, runs: text.contains("\"bin\"") }))),
 				).and_then(
-					|members| match tasks.each_package.find_first(|item| !members.any(|{ text, .. }| text.contains("\"${item.name}\""))) {
+					|members| match tasks.each_package.find_first(|item| is_script(item) and !members.any(|{ text, .. }| text.contains("\"${item.name}\""))) {
 						Ok(item) => Build.fail("each_package lists the script ${item.name}, but no package has it")
-						Err(_) => Build.ready(describe(spec, given, tasks, toolchain, default_registry(sources), locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
+						Err(_) => match tasks.only.find_first(|path| !members.any(|member| member.path == path)) {
+							Ok(path) => Build.fail("`only` lists ${path}, which is not a package of the workspace")
+							Err(_) => Build.ready(describe(spec, given, tasks, toolchain, default_registry(sources), locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
+						}
 					},
 				)
 				(Err(message), _) => Build.fail(message)
@@ -155,11 +182,11 @@ fetch_and_describe = |spec, given, tasks, toolchain| Build.all([
 npm = "https://registry.npmjs.org"
 
 ## The scripts that `Pnpm.workspace` lists.
-Tasks : { root : List(Pnpm.Script), each_package : List(Pnpm.Script) }
+Tasks : { root : List(Pnpm.Script), each_package : List(Pnpm.Script), only : List(Str) }
 
 scripts_of : Pnpm.Config -> List(Build(Build.Built))
 scripts_of = |config| {
-	tasks = { root: config.root, each_package: config.each_package }
+	tasks = { root: config.root, each_package: config.each_package, only: config.only }
 	spec = {
 		name: "//workspace",
 		group: "pnpm",
@@ -172,19 +199,28 @@ scripts_of = |config| {
 		outputs: unique(config.each_package.map(|item| item.options.writes).join()),
 		env: config.env,
 	}
-	installed = config.node.and_then(|toolchain| fetch_and_describe(spec, { env: [], inputs: [] }, tasks, toolchain)).with_origins([npm].concat(config.origins))
-	in_root = config.root.map(
-		|item| Build.target({ name: "//${item.name}", group: item.name, outputs: ["log", "files"] }, installed.and_then(|self| (self.listed)(".", item))),
+	installed = config.install_scripts.and_then(|given| config.node.and_then(|toolchain| fetch_and_describe(spec, given, tasks, toolchain)))
+
+	# What gives a script its inputs is part of the plan, so that the origins
+	# are its own.
+	named_as = |name, group, scripts, outputs, choose| Build.target(
+		{ name, group, outputs },
+		Build.all(scripts.map(|item| [item].concat(needed_by(item))).join().map(|item| item.options.inputs)).and_then(|_| installed.and_then(choose)).with_origins([npm].concat(config.origins)),
 	)
+	together = |name, builds| Build.all(builds).and_then(|built| Build.group(name, "pnpm", built))
+	in_root = config.root.map(|item| named_as("//${item.name}", item.name, [item], ["log", "files"], |self| (self.listed)(".", item)))
 	in_packages = config.each_package.map(
-		|item| Build.target(
-			{ name: "//each_package:${item.name}", group: item.name, outputs: [] },
-			installed.and_then(|self| Build.all(self.members.map(|path| (self.listed)(path, item)))).and_then(|built| Build.group("//workspace:every:${item.name}", "pnpm", built)),
-		),
+		|item| named_as("//each_package:${item.name}", item.name, [item], [], |self| together("//workspace:every:${item.name}", self.chosen.map(|path| (self.listed)(path, item)))),
 	)
-	named = in_root.concat(in_packages)
+	by_package = config.only.map(
+		|path| named_as("//package:${path}", path.split_on("/").last() ?? path, config.each_package, [], |self| together("//workspace:package:${path}", config.each_package.map(|item| (self.listed)(path, item)))),
+	)
+	named = in_root.concat(in_packages).concat(by_package)
 	[Build.all(named).and_then(|built| Build.group("//workspace", "runtime", built))].concat(named)
 }
+
+is_script : Pnpm.Script -> Bool
+is_script = |{ name, args, .. }| args == ["run", name]
 
 lists : List(Pnpm.Script), Pnpm.Script -> Bool
 lists = |scripts, wanted| scripts.any(|{ name, .. }| name == wanted.name)
@@ -201,9 +237,6 @@ needed_by = |item| {
 	}
 	$found
 }
-
-## What only install scripts get.
-Given : { env : List(Build.Env), inputs : List(Build.Input) }
 
 under : Str, Str -> Str
 under = |root, path| if (root == "" or root == ".") path else if (path == "." or path == "") root else "${root}/${path}"
@@ -594,7 +627,7 @@ download = |{ id, url, digest, .. }, unpack| Build.fetch({ name: "//npm:${id}", 
 
 ## `registry` is the default one, or empty for npm's. `running` holds the members
 ## that may declare executables.
-describe : Pnpm.Spec, Given, Tasks, Str, Str, Locked, Tool, List(Str) -> Pnpm.Workspace
+describe : Pnpm.Spec, Pnpm.Given, Tasks, Str, Str, Locked, Tool, List(Str) -> Pnpm.Workspace
 describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 	{ importers, tarballs, local } = locked
 	pnpm_tool = download(pinned.tarball, TarGz({ strip: 1 }))
@@ -721,6 +754,8 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 		)
 	}
 
+	chosen = if (tasks.only.is_empty()) members else unique(tasks.only.map(|path| reaches(path).append(path)).join())
+
 	step_name = |{ path, item }| "${spec.name}/${path}:run:${item.name}"
 
 	## What a step wrote, where it wrote it. The root's own directory cannot be
@@ -732,14 +767,16 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 
 	## The steps whose files a step sees.
 	sees = |{ path, item }| if path == "." {
-		needed_by(item).map(|other| if (lists(tasks.root, other)) [{ path, item: other }] else members.map(|member| { path: member, item: other })).join()
+		needed_by(item).map(|other| if (lists(tasks.root, other)) [{ path, item: other }] else chosen.map(|member| { path: member, item: other })).join()
 	} else {
 		reaches(path).drop_if(|other| other == path).map(|used| tasks.each_package.map(|other| { path: used, item: other })).join().concat(needed_by(item).map(|other| { path, item: other }))
 	}
 	run_step = |step| {
 		visible = if (step.path == ".") members else reaches(step.path).drop_if(|other| other == step.path).append(step.path)
-		flag = if (step.path == ".") "" else "--if-present "
-		script(step_name(step), "pnpm", step.path, ["pnpm run ${flag}${Build.quoted(step.item.name)}"], Bool.False, step.item.options.reads, [], step.item.options.writes, visible, sees(step).map(wrote).join())
+		words = Str.join_with(step.item.args.map(Build.quoted), " ")
+		line = if (step.path != "." and is_script(step.item)) "pnpm run --if-present ${Build.quoted(step.item.name)}" else "pnpm ${words}"
+		{ reads, writes, inputs, modules: wanted, .. } = step.item.options
+		inputs.and_then(|others| script(step_name(step), "pnpm", step.path, [line], wanted == Copied, reads, others, writes, visible, sees(step).map(wrote).join()))
 	}
 	listed = |path, item| {
 		allowed = if (path == ".") tasks.root.concat(tasks.each_package) else tasks.each_package
@@ -758,7 +795,7 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 			}
 		}
 	}
-	{ members, build, run, listed }
+	{ members, chosen, build, run, listed }
 }
 
 links_of : List(Importer), Str -> List(Str)

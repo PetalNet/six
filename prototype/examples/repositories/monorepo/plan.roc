@@ -8,32 +8,27 @@ import pf.Pnpm
 
 node = Node.file("pnpm-lock.yaml", Glibc)
 
-petalnet = sqlite.and_then(
-	|built| Pnpm.install_with(
-		{
-			name: "//petalnet",
-			group: "petalnet",
-			root: "",
-			node,
-			pins: "six.pins",
-			config: ["pnpm-workspace.yaml", "patches"],
-			sources: ["tsconfig.json", "tools/verify-grove-production-boundary.ts"],
-			scripts: ["prepare", "build"],
-			outputs: ["build", "dist", "storybook-static"],
-			env: [{ name: "DATABASE_URL", value: "file:/tmp/build.db" }],
-		},
-		{
+prepare = Pnpm.script("prepare", { writes: [".svelte-kit", ".wxt", "src/lib/server/generated"] })
+
+build = Pnpm.script("build", { needs: [prepare], writes: ["build", "dist", "storybook-static"] })
+
+apps = ["astrolabe", "chaos", "clarity-mcp", "collegemap", "github-plantuml", "grove", "label-studio", "numbat-sheet", "petalboard", "slide", "storybook", "tasks", "turbo-cache", "whoami"]
+
+plan = Pnpm.workspace({
+	node,
+	pins: "six.pins",
+	config: ["pnpm-workspace.yaml", "patches"],
+	reads: ["tsconfig.json", "tools/verify-grove-production-boundary.ts"],
+	each_package: [prepare, build],
+	only: apps.map(|name| "apps/${name}"),
+	env: [{ name: "DATABASE_URL", value: "file:/tmp/build.db" }],
+	install_scripts: sqlite.map(
+		|built| {
 			env: [{ name: "npm_config_better_sqlite3_local_prebuilds", value: Build.input_path("prebuilds") }],
 			inputs: [Build.artifact(built, "prebuilds", "prebuilds")],
 		},
 	),
-)
-
-web = |name| Build.target({ name: "//${name}", group: name, outputs: ["files"] }, petalnet.and_then(|workspace| Pnpm.build(workspace, "apps/${name}")))
-
-apps = ["astrolabe", "chaos", "clarity-mcp", "collegemap", "github-plantuml", "grove", "label-studio", "numbat-sheet", "petalboard", "slide", "storybook", "tasks", "turbo-cache", "whoami"].map(web)
-
-plan = [Build.all(apps).and_then(|built| Build.group("//apps", "runtime", built))].concat(apps)
+})
 
 # `better-sqlite3` 12, which Prisma's adapter uses, downloads a binary when it
 # installs. This builds that binary from the package's own sources, as its

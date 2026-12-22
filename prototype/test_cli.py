@@ -1283,6 +1283,32 @@ fi
             (repo / 'plan.roc').write_text(plan.replace(old, new))
             self.assertIn(message, self.cli('build', 'check', cwd=repo, code=1))
 
+        # A command has arguments and files from another build, and `only` leaves out packages that nothing chosen uses.
+        plan = textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Pnpm
+
+            made = Build.task("//made", "x", Run({ toolchain: "node.lock", argv: ["/bin/sh", "-c", "echo made > /tmp/out/text"], env: [], inputs: [], outputs: [Build.output("text", "text")] }))
+
+            typegen = Pnpm.script("typegen", { writes: ["src/kind.txt"] })
+
+            build = Pnpm.script("build", { needs: [typegen], writes: ["dist"] })
+
+            show = Pnpm.command("show", ["run", "print", "it's here"], { needs: [build], inputs: made.map(|built| [Build.artifact(built, "text", "made/text")]) })
+
+            plan = Pnpm.workspace({ node: Build.ready("node.lock"), root: [show], each_package: [typegen, build], only: ["greeting"] })
+            """)
+        scripts('package.json', {'print': "f() { cat made/text; echo \"$1\"; test -f greeting/dist/index.js && test ! -e app/dist; }; f"})
+        (repo / 'plan.roc').write_text(plan)
+        log, ran = build('show')
+        self.assertTrue((repo / log.split('artifact //workspace/.:run:show/log: ')[1].splitlines()[0]).read_text().endswith("made\nit's here\n"))
+        self.assertFalse([name for name in ran if name.startswith('app:run')])
+        self.assertEqual(build('greeting')[1], set())
+        (repo / 'plan.roc').write_text(plan.replace('only: ["greeting"]', 'only: ["greting"]'))
+        self.assertIn('lists greting, which is not a package', self.cli('build', 'show', cwd=repo, code=1))
+
     def test_pnpm_install_scripts(self):
         # Only packages that the workspace lists run install scripts, without a
         # network, but with what the plan gives them.
@@ -1330,12 +1356,11 @@ fi
             import pf.Node
             import pf.Pnpm
 
-            app_ = Pnpm.install_with(
-                { name: "//app", group: "app", root: "", node: Node.release("24.9.0", Musl), pins: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] },
-                { env: [{ name: "npm_config_listed_module", value: Build.input_path("given/module") }], inputs: [Build.text(" with a module", "given/module")] },
-            )
-
-            plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
+            plan = Pnpm.workspace({
+                node: Node.release("24.9.0", Musl),
+                install_scripts: Build.ready({ env: [{ name: "npm_config_listed_module", value: Build.input_path("given/module") }], inputs: [Build.text(" with a module", "given/module")] }),
+                root: [Pnpm.command("ran", ["--silent", "start"], {})],
+            })
             """))
         ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
         listed, everything = 'listed ran offline with a module', 'dangerouslyAllowAllBuilds: true\n'
@@ -1354,7 +1379,7 @@ fi
             if expected is None:
                 self.assertIn('ERR_PNPM_IGNORED_BUILDS', log)
             else:
-                self.assertEqual((repo / log.split('artifact //app:ran/log: ')[1].splitlines()[0]).read_text(), expected)
+                self.assertEqual((repo / log.split('artifact //workspace/.:run:ran/log: ')[1].splitlines()[0]).read_text(), expected)
 
     def test_elm_pins(self):
         # `six pin` records what the plan downloads, and other builds refuse to.

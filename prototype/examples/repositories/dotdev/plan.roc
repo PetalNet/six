@@ -9,19 +9,6 @@ import pf.Pnpm
 
 node = Node.file("pnpm-lock.yaml", Glibc)
 
-dotdev = Pnpm.install({
-	name: "//dotdev",
-	group: "dotdev",
-	root: "",
-	node,
-	pins: "",
-	config: ["pnpm-workspace.yaml", "patches"],
-	sources: [],
-	scripts: [],
-	outputs: [],
-	env: [{ name: "ELM_HOME", value: Build.input_path(".elm-home") }],
-})
-
 elm_packages = Build.target(
 	{ name: "//elm", group: "dotdev", outputs: ["home"] },
 	Elm.home({
@@ -51,10 +38,6 @@ elm_packages = Build.target(
 	}),
 )
 
-script = |name, modules, sources, inputs, outputs| dotdev.and_then(|workspace| Pnpm.run(workspace, { name: "//dotdev:${name}", group: "dotdev", member: ".", args: ["run", name], modules, sources, inputs, outputs }))
-
-check = |name, sources| Build.target({ name: "//check:${name}", group: "runtime", outputs: ["log"] }, script(name, Shared, sources, [], []))
-
 elm = ["elm.json", "app", "review", "script", "src"]
 
 typescript = ["tsconfig.json", "index.ts", "elm-pages.config.mjs"]
@@ -63,13 +46,27 @@ markdown = [".markdownlint-cli2.jsonc", "README.md", "content"]
 
 site = ["codegen", "style.css", "public"]
 
-plan = [
-	Build.target(
-		{ name: "//site", group: "runtime", outputs: ["files"] },
-		elm_packages.and_then(|home| script("build", Copied, elm.concat(typescript).concat(site).append("content"), [Build.artifact(home, "home", ".elm-home")], ["dist"])),
-	),
-	check("typecheck", typescript),
-	check("lint:markdown", markdown),
-	check("format:elm:check", elm),
-	check("format:prettier:check", elm.concat(typescript).concat(markdown).concat(site).concat([".gitignore", ".prettierignore", ".prettierrc.json", ".github", ".vscode", "lychee.toml"])),
-]
+build = Pnpm.script(
+	"build",
+	{
+		reads: elm.concat(typescript).concat(site).append("content"),
+		inputs: elm_packages.map(|home| [Build.artifact(home, "home", ".elm-home")]),
+		writes: ["dist"],
+		modules: Copied,
+	},
+)
+
+check = |name, files| Pnpm.script(name, { reads: files })
+
+plan = Pnpm.workspace({
+	node,
+	config: ["pnpm-workspace.yaml", "patches"],
+	env: [{ name: "ELM_HOME", value: Build.input_path(".elm-home") }],
+	root: [
+		build,
+		check("typecheck", typescript),
+		check("lint:markdown", markdown),
+		check("format:elm:check", elm),
+		check("format:prettier:check", elm.concat(typescript).concat(markdown).concat(site).concat([".gitignore", ".prettierignore", ".prettierrc.json", ".github", ".vscode", "lychee.toml"])),
+	],
+})
