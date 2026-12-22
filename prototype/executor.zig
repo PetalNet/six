@@ -255,7 +255,7 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
     };
     const log_file = try std.Io.Dir.cwd().createFile(io, configure_log_path, .{});
     defer log_file.close(io);
-    var compiler = try std.process.spawn(io, .{
+    var compiler = try engine.spawn(io, .{
         // The default, --opt=speed, spends seconds optimizing milliseconds of work.
         .argv = &.{ roc, "build", "plan.roc", "--opt=dev", "--output=" ++ configurer_path },
         .stdin = .ignore,
@@ -277,7 +277,7 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
     defer if (write_end) |file| file.close(io);
     if (linux.errno(linux.fcntl(fds[1], linux.F.SETFD, 0)) != .SUCCESS) return error.PipeFailed;
     const fd_arg = try std.fmt.allocPrint(allocator, "{d}", .{fds[1]});
-    var configurer = try std.process.spawn(io, .{
+    var configurer = try engine.spawn(io, .{
         .argv = &.{ configurer_path, "--plan-fd", fd_arg },
         .stdin = .ignore,
         .stdout = .{ .file = log_file },

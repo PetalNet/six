@@ -1724,6 +1724,47 @@ fi
         manifest.write_text(manifest.read_text().replace('staticlib', 'rlib'))
         self.assertIn('needs the crate type staticlib', self.cli('build', 'interop', code=1))
 
+    def test_kept_trees(self):
+        # bwrap takes at most 9,000 arguments, so neither thousands of links nor
+        # thousands of overlaid files can each be a mount.
+        (self.work / 'src').mkdir()
+        (self.work / 'src/own').write_text('own')
+        (self.work / 'src/f1').write_text('stale')
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+
+            sh = |name, group, script, inputs, outputs| Build.task(name, group, Run({
+                toolchain: "node.lock",
+                argv: ["/bin/sh", "-ec", script],
+                env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                inputs,
+                outputs,
+            }))
+
+            made = sh("//made", "x", "mkdir tree/pkg /tmp/out/files; echo kept > tree/pkg/file; ln -s ../src tree/out; seq 5000 | while read i; do ln -s pkg/file tree/l\\$i; echo f\\$i > /tmp/out/files/f\\$i; done", [], [Build.tree("tree", "tree"), Build.output("files", "files")])
+
+            use = |name, script, extra| made.and_then(|built| sh("//${name}", name, script, [
+                Build.source("src", "src"),
+                Build.artifact(built, "tree", "tree"),
+                Build.overlay(built, "files", "src"),
+            ].concat(extra(built)), [Build.output("text", "text")]))
+
+            plan = [
+                use("read", "{ ls tree src | wc -l; cat tree/l5000 src/own src/f1; touch tree/new; } > /tmp/out/text", |_| []),
+                use("write", "echo changed > tree/pkg/file", |_| []),
+                use("escape", "true", |built| [Build.overlay(built, "files", "tree/out")]),
+            ]
+            """))
+        log = self.cli('build', 'read')
+        text = (self.work / log.split('artifact //read/text: ')[1].splitlines()[0]).read_text()
+        self.assertEqual(text, '10006\nkept\nownf1\n')
+        self.assertIn('Read-only file system', self.cli('build', 'write', code=1))
+        # An overlay must not write through a link on the host.
+        self.assertIn('NonRegularFile', self.cli('build', 'escape', code=1))
+        self.assertEqual((self.work / 'src/f1').read_text(), 'stale')
+
     def test_pnpm_workspace(self):
         # A repository with only a plan, where Six supplies its platform and locks.
         repo = self.work / 'elsewhere'

@@ -261,13 +261,39 @@ pub fn requireRegular(io: std.Io, path: []const u8) !void {
     if ((try statEntry(io, path)).kind != .file) return error.NonRegularFile;
 }
 
+/// Held shared while writing a file that an action may run, and alone while
+/// starting a process. A forked child holds every open file until it execs, and
+/// Linux refuses to run a file that any process has open for writing.
+pub var forking: std.Io.RwLock = .init;
+
+/// Returns once the child has execed.
+pub fn spawn(io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+    forking.lockUncancelable(io);
+    defer forking.unlock(io);
+    return std.process.spawn(io, options);
+}
+
+fn copyFile(io: std.Io, source: []const u8, dest: []const u8, options: std.Io.Dir.CopyFileOptions) !void {
+    forking.lockSharedUncancelable(io);
+    defer forking.unlockShared(io);
+    const cwd = std.Io.Dir.cwd();
+    try cwd.copyFile(source, cwd, dest, io, options);
+}
+
+fn writeFile(io: std.Io, options: std.Io.Dir.WriteFileOptions) !void {
+    forking.lockSharedUncancelable(io);
+    defer forking.unlockShared(io);
+    try std.Io.Dir.cwd().writeFile(io, options);
+}
+
 /// Stats a path whose parent components are real directories, not links.
-/// Creates a link or script input at host path `place`.
+/// Creates a link, script or copy of a pinned file at host path `place`.
 fn materialize(io: std.Io, place: []const u8, input: Input) !void {
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(place)) |parent| try cwd.createDirPath(io, parent);
     if (input.link) |target| return cwd.symLink(io, target, place, .{});
-    try cwd.writeFile(io, .{ .sub_path = place, .data = input.script.?, .flags = .{ .permissions = .executable_file } });
+    if (input.source) |source| return copyFile(io, source, place, .{});
+    try writeFile(io, .{ .sub_path = place, .data = input.script.?, .flags = .{ .permissions = .executable_file } });
 }
 
 /// Appends one GNU tar entry: a regular file ('0'), symlink ('2'), or the
@@ -310,35 +336,83 @@ fn mountSplit(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const 
     try command.appendSlice(a, &.{ "--dir", dest });
     var dir = try std.Io.Dir.cwd().openDir(io, host, .{ .iterate = true });
     defer dir.close(io);
-    var names: std.ArrayList(struct { []const u8, std.Io.File.Kind }) = .empty;
+    var names: std.ArrayList(struct { []const u8, bool }) = .empty;
     var it = dir.iterate();
-    while (try it.next(io)) |entry| try names.append(a, .{ try a.dupe(u8, entry.name), entry.kind });
+    while (try it.next(io)) |entry| try names.append(a, .{ try a.dupe(u8, entry.name), entry.kind == .directory });
     std.mem.sort(@TypeOf(names.items[0]), names.items, {}, struct {
         fn lessThan(_: void, l: @TypeOf(names.items[0]), r: @TypeOf(names.items[0])) bool {
             return std.mem.lessThan(u8, l[0], r[0]);
         }
     }.lessThan);
     for (names.items) |item| {
-        const name, const kind = item;
+        const name, const is_dir = item;
         const sub = if (rel.len == 0) name else try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, name });
         const from = try std.fmt.allocPrint(a, "{s}/{s}", .{ bound, name });
         const to = try std.fmt.allocPrint(a, "{s}/{s}", .{ dest, name });
         const leads = for (inner) |path| {
             if (nested(sub, path)) break true;
         } else false;
-        if (kind == .sym_link) {
-            var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const length = try dir.readLink(io, name, &target);
-            try command.appendSlice(a, &.{ "--symlink", try a.dupe(u8, target[0..length]), to });
-            continue;
-        }
-        if (leads and kind == .directory) {
+        if (leads and is_dir) {
             try mountSplit(io, a, command, try std.fs.path.join(a, &.{ host, name }), from, to, sub, inner, writable, mounted);
             continue;
         }
         try command.appendSlice(a, &.{ if (writable) "--bind" else "--ro-bind", from, to });
         if (writable) try mounted.append(a, to);
     }
+}
+
+/// Rebuilds the kept tree `host` in the fresh directory `place`, which the
+/// sandbox sees as `dest`. Links are recreated, since bwrap takes too few
+/// arguments to mount thousands. Other entries are mounted read-only and listed
+/// in `mounted`, except directories that hold only links or lead to `inner`.
+fn placeTree(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u8), root: []const u8, host: []const u8, place: []const u8, dest: []const u8, rel: []const u8, inner: []const []const u8, mounted: *std.ArrayList([]const u8)) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, place);
+    var dir = try cwd.openDir(io, host, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const name = try a.dupe(u8, entry.name);
+        const from = try std.fs.path.join(a, &.{ host, name });
+        const at = try std.fs.path.join(a, &.{ place, name });
+        const to = try std.fmt.allocPrint(a, "{s}/{s}", .{ dest, name });
+        if (entry.kind == .sym_link) {
+            var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            try cwd.symLink(io, target[0..try dir.readLink(io, name, &target)], at, .{});
+            continue;
+        }
+        const sub = if (rel.len == 0) name else try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, name });
+        const split = entry.kind == .directory and for (inner) |path| {
+            if (nested(sub, path)) break true;
+        } else entry.kind == .directory and try onlyLinks(io, dir, name);
+        if (split) {
+            try placeTree(io, a, command, root, from, at, to, sub, inner, mounted);
+            continue;
+        }
+        try command.appendSlice(a, &.{ "--ro-bind", try std.fs.path.join(a, &.{ root, from }), to });
+        try mounted.append(a, to);
+    }
+}
+
+fn onlyLinks(io: std.Io, parent: std.Io.Dir, name: []const u8) !bool {
+    var dir = try parent.openDir(io, name, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| if (entry.kind != .sym_link) return false;
+    return true;
+}
+
+/// Where the host keeps sandbox path `path`, relative to /tmp/work: in the
+/// innermost copied directory that holds it, or else in the skeleton.
+fn hostPlace(a: std.mem.Allocator, inputs: []const Input, trees: []const ?Tree, snapshots: []const u8, path: []const u8) ![]const u8 {
+    var found: ?usize = null;
+    for (inputs, trees, 0..) |input, tree, i| {
+        const copy = tree orelse continue;
+        if (input.overlay or !copy.directory or !nested(input.path, path)) continue;
+        if (found == null or inputs[found.?].path.len < input.path.len) found = i;
+    }
+    const i = found orelse return std.fmt.allocPrint(a, "{s}/skeleton/{s}", .{ snapshots, path });
+    return std.fmt.allocPrint(a, "{s}/{d}/{s}", .{ snapshots, i, path[inputs[i].path.len + 1 ..] });
 }
 
 fn statEntry(io: std.Io, path: []const u8) !std.Io.File.Stat {
@@ -648,7 +722,7 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []
         if (tree.directory) try cwd.createDirPath(io, root);
         for (tree.files) |entry| {
             const staged = try tree.join(allocator, root, entry);
-            try cwd.copyFile(try tree.join(allocator, built, entry), cwd, staged, io, .{ .make_path = true });
+            try copyFile(io, try tree.join(allocator, built, entry), staged, .{ .make_path = true });
             const file = try cwd.openFile(io, staged, .{ .mode = if (windows) .read_write else .read_only });
             defer file.close(io);
             try file.sync(io);
@@ -737,7 +811,7 @@ fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer
     const archive = try std.fmt.allocPrint(allocator, "{s}/archive.zip", .{staging});
     try log.print("Provisioning {s} in {s}\n", .{ lock, base });
     try log.flush();
-    var child = try std.process.spawn(io, .{
+    var child = try spawn(io, .{
         .argv = &.{ try systemTool(allocator, "curl"), "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", "900", "-o", archive, "--", url },
         .stdin = .ignore,
     });
@@ -802,7 +876,7 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
     const term = blk: {
         const log_file = try cwd.createFile(io, log_path, .{});
         defer log_file.close(io);
-        var child = std.process.spawn(io, .{
+        var child = spawn(io, .{
             .argv = argv.items,
             .stdin = .ignore,
             .stdout = .{ .file = log_file },
@@ -1081,9 +1155,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     var skeleton_tar: std.Io.Writer.Allocating = .init(allocator);
     if (!windows) try cwd.createDirPath(io, try std.fmt.allocPrint(allocator, "{s}/skeleton", .{snapshots}));
     const containers = try allocator.alloc(?usize, action.inputs.len);
-    for (action.inputs, containers) |input, *slot| {
+    // Inputs that become entries of a private directory, not mounts.
+    const placed = try allocator.alloc(bool, action.inputs.len);
+    for (action.inputs, containers, placed) |input, *slot, *place_it| {
         slot.* = null;
-        if (input.overlay or (input.link == null and input.script == null)) continue;
+        place_it.* = input.link != null or input.script != null or
+            (!windows and input.digest != null and (try statEntry(io, input.source.?)).kind == .file);
+        if (input.overlay or !place_it.*) continue;
         for (action.inputs, trees, 0..) |outer, tree, j| {
             const copy = tree orelse continue;
             if (outer.overlay or !copy.directory or !nested(outer.path, input.path)) continue;
@@ -1115,13 +1193,14 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         }
     }.lessThan);
     // Overlays bind after every input, so their files shadow copied ones.
+    var read_only: std.ArrayList([]const u8) = .empty;
     for ([_]bool{ false, true }) |pass| for (order) |i| {
         const input = action.inputs[i];
         if (input.overlay != pass) continue;
         const entry = trees[i];
         const blobs = contents[i];
         const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
-        if (input.link != null or input.script != null) if (containers[i]) |j| {
+        if (placed[i]) if (containers[i]) |j| {
             // Inside a copied tree: on Linux, write it into that tree's copy.
             if (!windows) {
                 try materialize(io, try std.fmt.allocPrint(allocator, "{s}/{d}/{s}", .{ snapshots, j, input.path[action.inputs[j].path.len + 1 ..] }), input);
@@ -1145,7 +1224,12 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             for (action.inputs) |other| if (!other.overlay and nested(input.path, other.path)) try inner.append(allocator, other.path[input.path.len + 1 ..]);
             // A kept tree's own directory stays writable, so tools can add
             // caches there, such as `node_modules/.cache`.
-            if (inner.items.len > 0 or std.mem.startsWith(u8, input.digest.?, tree_pin)) {
+            if (std.mem.startsWith(u8, input.digest.?, tree_pin)) {
+                try placeTree(io, allocator, &command, root, pinned, try hostPlace(allocator, action.inputs, trees, snapshots, input.path), destination, "", inner.items, &read_only);
+                continue;
+            }
+            try read_only.append(allocator, destination);
+            if (inner.items.len > 0) {
                 var mounted: std.ArrayList([]const u8) = .empty;
                 try mountSplit(io, allocator, &command, pinned, bound, destination, "", inner.items, windows and input.executables.len > 0, &mounted);
                 if (windows and input.executables.len > 0) {
@@ -1163,8 +1247,26 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const snapshot = try tree.join(allocator, source, file);
             if (std.fs.path.dirname(snapshot)) |parent| try cwd.createDirPath(io, parent);
             const permissions: std.Io.File.Permissions = if (file.executable) .executable_file else .default_file;
-            try cwd.writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
+            try writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
+            if (!input.overlay or windows) continue;
+            const inside = if (tree.directory) try std.fmt.allocPrint(allocator, "{s}/{s}", .{ destination, file.path }) else destination;
+            const shadowed = for (read_only.items) |mount| {
+                if (std.mem.eql(u8, mount, inside) or nested(mount, inside)) break true;
+            } else false;
+            if (shadowed) {
+                try command.appendSlice(allocator, &.{ "--bind", try std.fs.path.join(allocator, &.{ root, snapshot }), inside });
+                continue;
+            }
+            // Never write through a link that another input placed there.
+            const place = try hostPlace(allocator, action.inputs, trees, snapshots, inside["/tmp/work/".len..]);
+            if (statEntry(io, place)) |stat| {
+                if (stat.kind == .directory) return error.OverlappingInputPath;
+                try cwd.deleteFile(io, place);
+            } else |err| if (err != error.FileNotFound) return err;
+            try cwd.createDirPath(io, std.fs.path.dirname(place).?);
+            try cwd.rename(snapshot, cwd, place, io);
         }
+        if (input.overlay and !windows) continue;
         const bound = if (windows) source else try std.fs.path.join(allocator, &.{ root, source });
         if (input.overlay) {
             // bwrap in WSL reads these paths, so they use `/` on Windows too.
@@ -1273,7 +1375,7 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats:
             break :out try cwd.createFile(io, captured, .{});
         } else null;
         defer if (stdout_file) |file| file.close(io);
-        var child = std.process.spawn(io, .{
+        var child = spawn(io, .{
             .argv = argv,
             .stdin = .ignore,
             .stdout = .{ .file = stdout_file orelse log_file },
@@ -1373,7 +1475,7 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             for (tree.files, blobs) |file, bytes| {
                 const copy = try tree.join(allocator, destination, file);
                 if (std.fs.path.dirname(copy)) |parent| try cwd.createDirPath(io, parent);
-                try cwd.writeFile(io, .{ .sub_path = copy, .data = bytes });
+                try writeFile(io, .{ .sub_path = copy, .data = bytes });
             }
             continue;
         }
@@ -1383,7 +1485,7 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         for (tree.files) |file| {
             const copy = try tree.join(allocator, destination, file);
             if (std.fs.path.dirname(copy)) |parent| try cwd.createDirPath(io, parent);
-            try cwd.copyFile(try tree.join(allocator, source, file), cwd, copy, io, .{});
+            try copyFile(io, try tree.join(allocator, source, file), copy, .{});
         }
     };
     // An output directory replaces any copied source there, as on Linux.

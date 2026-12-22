@@ -145,6 +145,8 @@ pub const Download = struct {
                     if (entry.size > budget) return error.ArchiveTooLarge;
                     budget -= entry.size;
                     if (std.fs.path.dirname(name)) |parent| try root.createDirPath(io, parent);
+                    engine.forking.lockSharedUncancelable(io);
+                    defer engine.forking.unlockShared(io);
                     const permissions: std.Io.File.Permissions = if (entry.mode & 0o100 != 0) .executable_file else .default_file;
                     if (entry.mode & 0o100 != 0) try exec_list.print(a, "{s}\n", .{name});
                     // As with tar, a repeated entry replaces the earlier file.
@@ -168,6 +170,8 @@ pub const Download = struct {
             }
         }
         if (try self.patchText(io, a)) |text| {
+            engine.forking.lockSharedUncancelable(io);
+            defer engine.forking.unlockShared(io);
             const added = patch.apply(io, a, root, text) catch |err| {
                 try log.print("patch {s} does not apply to {s}\n", .{ self.patch.?, self.path });
                 return err;
@@ -257,7 +261,7 @@ pub const Download = struct {
         }
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
-        var child = try std.process.spawn(io, .{
+        var child = try engine.spawn(io, .{
             .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", if (strict) "0" else "50", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
             .stdin = .ignore,
         });
