@@ -14,7 +14,9 @@ const native = std.meta.stringToEnum(engine.Platform, engine.native).?;
 /// The CPU sandboxes run binaries for: the host's.
 const host_cpu: pnpm.Cpu = if (builtin.cpu.arch == .aarch64) .arm64 else .x64;
 /// On a Windows host, `bootstrap.lock` recipes use this native Zig instead
-/// of WSL2's, when the workspace has it.
+/// of WSL2's, when the workspace has it, unless `SIX_WINDOWS_ACTIONS=wsl`
+/// sets `use_wsl`.
+pub var use_wsl = false;
 const windows_lock = "windows-" ++ @tagName(builtin.cpu.arch) ++ ".lock";
 const bootstrap_lock = switch (native) {
     .@"linux-x86_64" => "bootstrap.lock",
@@ -246,7 +248,7 @@ const Package = struct {
         }
         const toolchain = if (!std.mem.eql(u8, recipe.toolchain, "bootstrap.lock"))
             try hostLock(io, a, recipe.toolchain)
-        else if (builtin.os.tag == .windows and exists(io, windows_lock))
+        else if (builtin.os.tag == .windows and !use_wsl and exists(io, windows_lock))
             windows_lock
         else
             bootstrap_lock;
@@ -449,8 +451,8 @@ const Resolver = struct {
             try self.toolchains.put(self.a, toolchain, {});
         }
         // Dependencies keep their stable `result` name for artifact mounts.
-        if (pkg == root and !scan and !named and (self.target == .@"windows-x86_64" or self.target == .@"windows-aarch64")) {
-            task.action.?.outputs = &.{.{ .name = "result.exe", .path = "result", .mount = recipe.output }};
+        if (pkg == root and !scan and !named and std.mem.startsWith(u8, task.target, "windows-")) {
+            task.action.?.outputs = try self.a.dupe(engine.Output, &.{.{ .name = "result.exe", .path = "result", .mount = recipe.output }});
         }
         try self.tasks.append(self.a, task);
         try self.scheduler.append(self.tasks.items, ids, scan or !self.discovery_only);

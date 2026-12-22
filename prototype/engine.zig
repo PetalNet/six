@@ -568,10 +568,13 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []
             }
         }
     }
-    const receipt = try cwd.createFile(io, pending ++ "/.complete", .{});
-    defer receipt.close(io);
-    try receipt.writeStreamingAll(io, "complete\n");
-    try receipt.sync(io);
+    {
+        // Windows refuses to rename a directory holding an open file.
+        const receipt = try cwd.createFile(io, pending ++ "/.complete", .{});
+        defer receipt.close(io);
+        try receipt.writeStreamingAll(io, "complete\n");
+        try receipt.sync(io);
+    }
     try syncDir(io, pending);
     try cwd.rename(pending, cwd, store, io);
     try syncDir(io, ".out/store");

@@ -263,7 +263,9 @@ fail with `LinkNeedsLinuxSandbox`. Linux refuses these locks with
 
 `six init` writes `windows-x86_64.lock` and `windows-aarch64.lock`. On
 Windows, a recipe naming `bootstrap.lock` uses the host's native Zig lock when
-the workspace has one, and WSL2 otherwise.
+the workspace has one, and WSL2 otherwise. Set `SIX_WINDOWS_ACTIONS=wsl` to
+run those recipes in bubblewrap under WSL2 anyway, for full isolation and the
+same action keys as Linux; `native` is the default.
 
 ## Run the package CLI on Windows with WSL2
 

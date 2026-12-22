@@ -469,6 +469,20 @@ fn jobLimit(env: std.process.Environ) !usize {
     return jobs;
 }
 
+/// `SIX_WINDOWS_ACTIONS` picks where a Windows host runs `bootstrap.lock`
+/// recipes: `native` (the default, when the workspace has the Windows lock)
+/// or `wsl`, in bubblewrap under WSL2.
+fn windowsActions(env: std.process.Environ) !bool {
+    const value = env.getAlloc(std.heap.page_allocator, "SIX_WINDOWS_ACTIONS") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return false,
+        else => return err,
+    };
+    defer std.heap.page_allocator.free(value);
+    if (std.mem.eql(u8, value, "wsl")) return true;
+    if (std.mem.eql(u8, value, "native")) return false;
+    return error.InvalidWindowsActions;
+}
+
 fn exists(io: std.Io, path: []const u8) !bool {
     _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
@@ -604,6 +618,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         try std.Io.sleep(io, .fromMilliseconds(50), .awake);
     };
     defer lock.close(io);
+    packages.use_wsl = try windowsActions(env);
     var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     return @intCast(runLogged(io, gpa, &state, kind, group, &stdout.interface));
