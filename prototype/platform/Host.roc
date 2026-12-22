@@ -11,7 +11,7 @@ Host := [].{
 		deps : List(Str),
 		action : [
 			Run({ toolchain : Str, argv : List(Str), env : List(Build.Env), inputs : List(Build.Input), outputs : List(Build.Output), stdout : Str, directory : Str }),
-			Fetch({ url : Str, sha256 : Str, unpack : Str, strip : U8 }),
+			Fetch({ url : Str, digest : Str, unpack : Str, strip : U8 }),
 			Aggregate,
 		],
 
@@ -109,16 +109,23 @@ lower = |path, task| {
 			run({ toolchain, argv, env, inputs, outputs: [Build.output(output, output)] }, output, ""),
 		)
 		Act(RunIn(spec)) => plain(run({ ..spec, outputs: spec.outputs.append(Build.output(spec.stdout, spec.stdout)) }, spec.stdout, spec.directory))
-		Fetch({ url, sha256, unpack }) => match unpack {
-			File => plain(Fetch({ url, sha256, unpack: "", strip: 0 }))
-			TarGz({ strip }) => plain(Fetch({ url, sha256, unpack: "tar.gz", strip }))
+		Fetch({ url, digest: expected, unpack }) => {
+			digest = match expected {
+				Sha256(hex) => "sha256:${hex}"
+				Sha512(hex) => "sha512:${hex}"
+				Integrity(text) => text
+			}
+			match unpack {
+				File => plain(Fetch({ url, digest, unpack: "", strip: 0 }))
+				TarGz({ strip }) => plain(Fetch({ url, digest, unpack: "tar.gz", strip }))
+			}
 		}
 		Choose({ reads: own, origins, outputs }) => {
 			whole = path.append({ name: task.name, reads: own })
 			reads = whole.map(|step| step.reads).join()
 			data = reads.map_with_index(
 				|read, i| match read {
-					Output({ producer, output }) => Artifact({ producer, output, path: "data/${i.to_str()}" })
+					Output({ producer, output }) => Artifact({ producer, output, path: "data/${i.to_str()}", overlay: Bool.False })
 					Checkout(source) => Build.source(source, "data/${i.to_str()}")
 				},
 			)

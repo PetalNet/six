@@ -212,11 +212,44 @@ fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
     return std.fmt.allocPrint(allocator, ".out/toolchains/{s}/root/roc", .{receipt[0..64]});
 }
 
+/// Writes Six's Roc platform to `.out/platform`, for a plan.roc outside this
+/// checkout that names `.out/platform/main.roc`. Returns the pinned compiler.
+fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
+    const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Host.roc", "Pnpm.roc", "Zig.roc" };
+    const cwd = std.Io.Dir.cwd();
+    const lock = try engine.toolchainLock(io, "bootstrap.lock");
+    try engine.provision(io, a, log, lock, false);
+    const pins = try cwd.readFileAlloc(io, lock, a, .limited(2048));
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(pins);
+    const tools = try std.fmt.allocPrint(a, ".out/toolchains/{s}/root", .{std.fmt.bytesToHex(hash.peek(), .lower)});
+    inline for (files) |name| hash.update(@embedFile("platform/" ++ name));
+    const host = @embedFile("platform/targets/x64musl/libhost.a");
+    hash.update(host);
+    const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
+    const roc = try std.fmt.allocPrint(a, "{s}/roc", .{tools});
+    const receipt = ".out/platform/.complete";
+    if (cwd.readFileAlloc(io, receipt, a, .limited(64 + 1))) |text| {
+        if (std.mem.eql(u8, text, &digest)) return roc;
+    } else |_| {}
+    try cwd.deleteTree(io, ".out/platform");
+    inline for (.{ "x64musl", "x64v1musl" }) |target| {
+        const dir = ".out/platform/targets/" ++ target;
+        try cwd.createDirPath(io, dir);
+        for ([_][]const u8{ "rcrt1.o", "libc.a" }) |name|
+            try cwd.copyFile(try std.fmt.allocPrint(a, "{s}/targets/x64musl/{s}", .{ tools, name }), cwd, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }), io, .{});
+        try cwd.writeFile(io, .{ .sub_path = dir ++ "/libhost.a", .data = host });
+    }
+    inline for (files) |name| try cwd.writeFile(io, .{ .sub_path = ".out/platform/" ++ name, .data = @embedFile("platform/" ++ name) });
+    try cwd.writeFile(io, .{ .sub_path = receipt, .data = &digest });
+    return roc;
+}
+
 /// Compiles plan.roc into the configurer, runs it with the write end of a
 /// pipe, and decodes the plan it sends. Configuration runs on the host like
 /// `roc build` itself; only actions are sandboxed.
 fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]engine.Task {
-    const roc = installedCompiler(io, allocator) catch |err| {
+    const roc = if (!try exists(io, "platform/main.roc")) try installPlatform(io, allocator, log) else installedCompiler(io, allocator) catch |err| {
         try log.print("Invalid bootstrap installation ({s}); stop the server and run bash run.sh\n", .{@errorName(err)});
         return error.IncompleteInstall;
     };

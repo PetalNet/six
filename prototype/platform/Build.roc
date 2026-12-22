@@ -8,10 +8,16 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 
 	## `mount` is empty, or a directory under the inputs where the tool writes
 	## this output, so that later actions can mount it at the same path.
-	Output : { name : Str, path : Str, mount : Str }
+	## `tree` keeps a directory as it is, with its relative links. Actions get
+	## its entries read-only, in a directory where they can add others.
+	Output : { name : Str, path : Str, mount : Str, tree : Bool }
 	Input : [
-		Source({ source : Str, path : Str }),
-		Artifact({ producer : Str, output : Str, path : Str }),
+		## `exclude` lists paths inside a directory that the action must not see.
+		Source({ source : Str, path : Str, exclude : List(Str) }),
+
+		## `overlay` places each file of an output directory among the files that
+		## other inputs put at `path`.
+		Artifact({ producer : Str, output : Str, path : Str, overlay : Bool }),
 		Text({ text : Str, path : Str }),
 	]
 	Action : [
@@ -25,6 +31,9 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		RunIn({ directory : Str, stdout : Str, toolchain : Str, argv : List(Str), env : List(Env), inputs : List(Input), outputs : List(Output) }),
 	]
 	Unpack : [File, TarGz({ strip : U8 })]
+
+	## The expected digest of a download: hexadecimal, or npm's `sha512-` form.
+	Digest : [Sha256(Str), Sha512(Str), Integrity(Str)]
 
 	## A task whose outputs other tasks can use.
 	Built : { producer : Str }
@@ -57,8 +66,8 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	## Downloads `url` once, verifies it, and keeps it as the output `source`,
 	## which actions mount read-only. Redirects fail, so the URL's own origin
 	## must serve the file.
-	fetch : { name : Str, group : Str, url : Str, sha256 : Str, unpack : Unpack } -> Build(Built)
-	fetch = |{ name, group: group_name, url, sha256, unpack }| single(name, group_name, [], Fetch({ url, sha256, unpack }))
+	fetch : { name : Str, group : Str, url : Str, digest : Digest, unpack : Unpack } -> Build(Built)
+	fetch = |{ name, group: group_name, url, digest, unpack }| single(name, group_name, [], Fetch({ url, digest, unpack }))
 
 	## Names several tasks as one.
 	group : Str, Str, List(Built) -> Build(Built)
@@ -120,21 +129,34 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	}
 
 	source : Str, Str -> Input
-	source = |src, path| Source({ source: src, path })
+	source = |src, path| Source({ source: src, path, exclude: [] })
+
+	## A directory without the paths in `exclude`, which are relative to it.
+	source_without : Str, Str, List(Str) -> Input
+	source_without = |src, path, exclude| Source({ source: src, path, exclude })
 
 	artifact : Built, Str, Str -> Input
-	artifact = |built, output_name, path| Artifact({ producer: built.producer, output: output_name, path })
+	artifact = |built, output_name, path| Artifact({ producer: built.producer, output: output_name, path, overlay: Bool.False })
+
+	## Adds the files of an output directory to the directory at `path`.
+	overlay : Built, Str, Str -> Input
+	overlay = |built, output_name, path| Artifact({ producer: built.producer, output: output_name, path, overlay: Bool.True })
 
 	## Writes `text` at `path`, inside another input if need be.
 	text : Str, Str -> Input
 	text = |contents, path| Text({ text: contents, path })
 
 	output : Str, Str -> Output
-	output = |name, path| { name, path, mount: "" }
+	output = |name, path| { name, path, mount: "", tree: Bool.False }
 
 	## A directory that the tool writes at `mount`, under the inputs.
 	mounted : Str, Str -> Output
-	mounted = |name, mount| { name, path: name, mount }
+	mounted = |name, mount| { name, path: name, mount, tree: Bool.False }
+
+	## Like `mounted`, but keeps the directory as it is, such as a
+	## `node_modules` full of links, and later actions share it uncopied.
+	tree : Str, Str -> Output
+	tree = |name, mount| { name, path: name, mount, tree: Bool.True }
 
 	input_path : Str -> Str
 	input_path = |path| "/tmp/work/${path}"
@@ -162,7 +184,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		deps : List(Str),
 		action : [
 			Act(Action),
-			Fetch({ url : Str, sha256 : Str, unpack : Unpack }),
+			Fetch({ url : Str, digest : Digest, unpack : Unpack }),
 			Choose({ reads : List(Data), origins : List(Str), outputs : List(Str) }),
 			Aggregate,
 		],

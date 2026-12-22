@@ -171,7 +171,7 @@ download = |{ member, version, checksum }| Build.fetch({
 	name: download_name(member, version),
 	group: "cargo",
 	url: "${crates_io}/crates/${member}/${member}-${version.replace_each("+", "%2B")}.crate",
-	sha256: checksum,
+	digest: Sha256(checksum),
 	unpack: TarGz({ strip: 1 }),
 })
 
@@ -182,7 +182,7 @@ vendored : Pin -> List(Build.Input)
 vendored = |pin| {
 	directory = "vendor/${pin.member}-${pin.version}"
 	[
-		Artifact({ producer: download_name(pin.member, pin.version), output: "source", path: directory }),
+		Artifact({ producer: download_name(pin.member, pin.version), output: "source", path: directory, overlay: Bool.False }),
 		Build.text("{\"files\":{},\"package\":\"${pin.checksum}\"}", "${directory}/.cargo-checksum.json"),
 	]
 }
@@ -365,7 +365,7 @@ describe = |workspace, unit, package_info, targeted, is_root| {
 	}
 	listed = workspace.sources.keep_if(|path| directory.is_empty() or path.starts_with("${directory}/"))
 	sources = match from {
-		Registry => [Artifact({ producer: download_name(member, version), output: "source", path: directory })]
+		Registry => [Artifact({ producer: download_name(member, version), output: "source", path: directory, overlay: Bool.False })]
 		Checkout => (if (listed.is_empty()) [directory] else listed).map(|path| Build.source("${workspace.root}/${path}", path))
 	}
 	Ok({ member, version, directory, name, from, kind, output, task, sources, unit, package_info })
@@ -528,7 +528,7 @@ run_script = |cfg, crate, program, runs, told| {
 			{ name: "RUSTDOC", value: "rustdoc" },
 			{ name: "CARGO_ENCODED_RUSTFLAGS", value: "-C\u(1f)${linker}" },
 		]).concat(links).concat(cfg).concat(crate.unit.features.map(|feature| { name: "CARGO_FEATURE_${env_name(feature)}", value: "1" })).concat(passed),
-		inputs: crate.sources.append(Artifact({ producer: program.task, output: program.output, path: "build/${program.output}" })).concat(script_outputs(runs)),
+		inputs: crate.sources.append(Artifact({ producer: program.task, output: program.output, path: "build/${program.output}", overlay: Bool.False })).concat(script_outputs(runs)),
 		outputs: [Build.mounted("out", out)],
 	})
 }
@@ -538,7 +538,7 @@ env_name = |name| name.with_ascii_uppercased().replace_each("-", "_")
 
 ## Scripts print absolute paths into OUT_DIR, so it keeps its place.
 script_outputs : List(Crate) -> List(Build.Input)
-script_outputs = |runs| runs.map(|run| Artifact({ producer: run.task, output: "out", path: script_directory(run) }))
+script_outputs = |runs| runs.map(|run| Artifact({ producer: run.task, output: "out", path: script_directory(run), overlay: Bool.False }))
 
 ## What a build script asks of Cargo, in the order it asked.
 Directives : {
@@ -627,7 +627,7 @@ rustc = |crate, externs, linked, runs, inherited, told| {
 		toolchain,
 		argv: [rustc_path, "--crate-name", crate.name, "--edition", unit.target.edition, "--crate-type", crate_type, "--emit=link", "-Ldependency=deps"].concat(codegen.map(|option| "-C${option}")).concat(kind_flags).concat(unit.features.map(|feature| ["--cfg", "feature=\"${feature}\""]).join()).concat(externs.map(|{ name, crate: library }| ["--extern", "${name}=deps/${library.output}"]).join()).concat(own.map(|{ flags, .. }| flags).join()).concat(told.map(|{ searches, .. }| searches).join()).concat(natives).concat(link_args).concat(lints).concat(["-o", Build.output_path(crate.output), unit.target.src_path.drop_prefix(Build.input_path(""))]),
 		env: tool_env.append({ name: "CARGO_CRATE_NAME", value: crate.name }).concat(package_env(crate)).concat(if (crate.kind == Bin) [{ name: "CARGO_BIN_NAME", value: unit.target.name }] else []).concat(out_dir).concat(own.map(|asked| asked.env).join()),
-		inputs: crate.sources.concat(kind_inputs).concat(linked.map(|library| Artifact({ producer: library.task, output: library.output, path: "deps/${library.output}" }))).concat(script_outputs(runs.concat(inherited))),
+		inputs: crate.sources.concat(kind_inputs).concat(linked.map(|library| Artifact({ producer: library.task, output: library.output, path: "deps/${library.output}", overlay: Bool.False }))).concat(script_outputs(runs.concat(inherited))),
 		outputs: [Build.output(crate.output, crate.output)],
 	})
 }

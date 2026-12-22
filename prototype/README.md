@@ -662,19 +662,20 @@ These rules keep chosen graphs small and predictable:
 ### A plan can fetch pinned files
 
 Actions have no network. `Build.fetch` downloads one file on the host instead,
-checks its SHA-256, and gives it to other tasks as the output `source`:
+checks its digest, and gives it to other tasks as the output `source`:
 
 ```roc
 itoa = Build.fetch({
 	name: "//crates.io:itoa@1.0.5",
 	group: "app",
 	url: "https://static.crates.io/crates/itoa/itoa-1.0.5.crate",
-	sha256: "fad582f4b9e86b6caa621cabeb0963332d92eea04729ab12892c2533951e6440",
+	digest: Sha256("fad582f4b9e86b6caa621cabeb0963332d92eea04729ab12892c2533951e6440"),
 	unpack: TarGz({ strip: 1 }),
 })
 ```
 
-It is the same download that package manifests declare, with the same cache in
+The digest is `Sha256` or `Sha512` in hexadecimal, or `Integrity` in npm's
+`sha512-` form. It is the same download that package manifests declare, with the same cache in
 `.out/sources` and the same unpacking rules. A cached file is checked again on
 each build and needs no network, even when the action store is empty. Actions
 mount it read-only and key on its digest, not its URL. It does not count toward
@@ -747,6 +748,60 @@ Rust's standard library calls names such as `open64`, which the newer musl in
 Zig no longer offers. `Cargo.large_file_names` supplies them as an assembly
 file, so a Zig program that links Rust compiles that file and names the system
 libraries `c` and `unwind`. `Zig.roc` knows nothing about Rust.
+
+### A plan can install and build a pnpm workspace
+
+[`Pnpm.workspace`](platform/Pnpm.roc) runs the pnpm that `packageManager` pins.
+Six downloads pnpm and each tarball in `pnpm-lock.yaml`, checks them against
+their hashes, and serves them to `pnpm install --frozen-lockfile
+--ignore-scripts` inside the sandbox, which has no network. pnpm itself lays out
+`node_modules`:
+
+```roc
+report = Pnpm.workspace({
+	name: "//pnpm",
+	group: "pnpm",
+	root: "examples/pnpm",
+	node: "node.lock",
+	integrity: "",
+	config: ["pnpm-workspace.yaml"],
+	sources: [],
+	scripts: ["build"],
+	outputs: ["dist"],
+	env: [],
+}).and_then(|workspace| Pnpm.run(workspace, {
+	name: "//pnpm:start",
+	group: "pnpm",
+	member: ".",
+	args: ["--silent", "start"],
+	sources: [],
+	outputs: [],
+}))
+```
+
+`six build pnpm` builds [examples/pnpm](examples/pnpm). Each member's `scripts`
+run as one cached action, after those of the members it links. An action sees
+only its own member and the ones that it reaches, with their built `outputs`.
+A checkout's `node_modules` and built files never reach it. `Pnpm.run` runs any
+other command the same way, and a command in the root sees every member.
+
+The `sources` of a workspace are visible to all scripts, so changing one reruns
+them all. Give a file that one command reads to that command instead.
+
+It needs a version 9 lockfile, and pnpm 9 or 10 pinned in `packageManager`. If
+the pin has no hash, pass pnpm's npm integrity as `integrity`. Every package must
+be a tarball from npm's registry: `file:` and git dependencies, and other
+registries, are refused. Install scripts do not run.
+
+### Any repository can have a plan
+
+`six` carries its Roc platform and the locks `bootstrap.lock`, `toolchain.lock`,
+`node.lock` and `node-glibc.lock`. A `plan.roc` elsewhere names the platform that
+Six writes to `.out`, and a lock of the same name in the repository wins:
+
+```roc
+app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+```
 
 The custom [`platform/main.roc`](platform/main.roc) requires
 `List(Build(Build.Built))` and hands it to the Zig host through a structured hosted
@@ -858,6 +913,12 @@ directory input only where that directory has no files, such as downloads in an
 ignored `node_modules`. Workspace inputs and outputs must not contain symlinks or
 special files, so neither hashing nor collection follows a link into the host
 filesystem; manifest links exist only inside the sandbox.
+
+`Build.tree` is the exception. It keeps an output directory as the tool wrote it,
+including relative links, which Six records but never follows. Later actions key
+on the tree's digest and mount its entries read-only in place, so it does not
+count toward the 64 MiB limit. They can add entries beside them, such as
+`node_modules/.cache`. Six does not hash a stored tree again on later builds.
 
 ## Trust and limits
 

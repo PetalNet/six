@@ -58,6 +58,21 @@ pub const Output = struct {
     /// A directory under /tmp/work bound to this output, for tools that write
     /// beside their sources, such as a `dist` build.
     mount: ?[]const u8 = null,
+    /// Keep the directory as the tool wrote it, relative links included.
+    /// Actions mount its entries read-only in place, and keys use its digest.
+    tree: bool = false,
+
+    /// Leaves an unused `tree` out, so it is not part of other actions' keys.
+    pub fn jsonStringify(self: Output, w: anytype) !void {
+        try w.beginObject();
+        inline for (@typeInfo(Output).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "tree") or self.tree) {
+                try w.objectField(field);
+                try w.write(@field(self, field));
+            }
+        }
+        try w.endObject();
+    }
 };
 pub const Env = struct { name: []const u8, value: []const u8 };
 pub const Action = struct {
@@ -295,23 +310,29 @@ fn mountSplit(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const 
     try command.appendSlice(a, &.{ "--dir", dest });
     var dir = try std.Io.Dir.cwd().openDir(io, host, .{ .iterate = true });
     defer dir.close(io);
-    var names: std.ArrayList(struct { []const u8, bool }) = .empty;
+    var names: std.ArrayList(struct { []const u8, std.Io.File.Kind }) = .empty;
     var it = dir.iterate();
-    while (try it.next(io)) |entry| try names.append(a, .{ try a.dupe(u8, entry.name), entry.kind == .directory });
+    while (try it.next(io)) |entry| try names.append(a, .{ try a.dupe(u8, entry.name), entry.kind });
     std.mem.sort(@TypeOf(names.items[0]), names.items, {}, struct {
         fn lessThan(_: void, l: @TypeOf(names.items[0]), r: @TypeOf(names.items[0])) bool {
             return std.mem.lessThan(u8, l[0], r[0]);
         }
     }.lessThan);
     for (names.items) |item| {
-        const name, const is_dir = item;
+        const name, const kind = item;
         const sub = if (rel.len == 0) name else try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, name });
         const from = try std.fmt.allocPrint(a, "{s}/{s}", .{ bound, name });
         const to = try std.fmt.allocPrint(a, "{s}/{s}", .{ dest, name });
         const leads = for (inner) |path| {
             if (nested(sub, path)) break true;
         } else false;
-        if (leads and is_dir) {
+        if (kind == .sym_link) {
+            var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const length = try dir.readLink(io, name, &target);
+            try command.appendSlice(a, &.{ "--symlink", try a.dupe(u8, target[0..length]), to });
+            continue;
+        }
+        if (leads and kind == .directory) {
             try mountSplit(io, a, command, try std.fs.path.join(a, &.{ host, name }), from, to, sub, inner, writable, mounted);
             continue;
         }
@@ -541,6 +562,72 @@ const InFlight = struct {
 };
 var in_flight: InFlight = .{};
 
+/// Hashes everything in a kept tree: directories, files with their execute
+/// bit, and links, whose targets are recorded but never followed.
+fn hashTree(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 {
+    if ((try statEntry(io, path)).kind != .directory) return error.TreeIsNotDirectory;
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    const Entry = struct { path: []const u8, kind: std.Io.File.Kind };
+    var entries: std.ArrayList(Entry) = .empty;
+    while (try walker.next(io)) |entry| try entries.append(allocator, .{ .path = try allocator.dupe(u8, entry.path), .kind = entry.kind });
+    std.mem.sort(Entry, entries.items, {}, struct {
+        fn lessThan(_: void, a: Entry, b: Entry) bool {
+            return std.mem.lessThan(u8, a.path, b.path);
+        }
+    }.lessThan);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [64 * 1024]u8 = undefined;
+    for (entries.items) |entry| {
+        hashBytes(&hash, entry.path);
+        switch (entry.kind) {
+            .directory => hashBytes(&hash, "directory"),
+            .sym_link => {
+                const target = buffer[0..try dir.readLink(io, entry.path, &buffer)];
+                if (target.len == 0 or target[0] == '/') return error.InvalidLink;
+                hashBytes(&hash, "link");
+                hashBytes(&hash, target);
+            },
+            .file => {
+                const file = try dir.openFile(io, entry.path, .{});
+                defer file.close(io);
+                const stat = try file.stat(io);
+                hashBytes(&hash, if (executable(stat)) "executable" else "file");
+                var length: [8]u8 = undefined;
+                std.mem.writeInt(u64, &length, stat.size, .little);
+                hash.update(&length);
+                var offset: u64 = 0;
+                while (offset < stat.size) {
+                    const n = try file.readPositionalAll(io, &buffer, offset);
+                    if (n == 0) return error.EndOfStream;
+                    hash.update(buffer[0..n]);
+                    offset += n;
+                }
+            },
+            else => return error.NonRegularFile,
+        }
+    }
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+/// Moves a kept tree into the store and writes its digest beside it. One sync
+/// of the file system is far cheaper than one for each of its files.
+fn publishTree(io: std.Io, allocator: std.mem.Allocator, built: []const u8, pending: []const u8, name: []const u8) !void {
+    if (windows) return error.TreeOutputUnsupported;
+    const cwd = std.Io.Dir.cwd();
+    const digest = try hashTree(io, allocator, built);
+    const root = try std.fs.path.join(allocator, &.{ pending, name });
+    const receipt = try std.fs.path.join(allocator, &.{ pending, tree_digests, name });
+    for ([_][]const u8{ root, receipt }) |path| try cwd.createDirPath(io, std.fs.path.dirname(path).?);
+    try cwd.rename(built, cwd, root, io);
+    try cwd.writeFile(io, .{ .sub_path = receipt, .data = &digest });
+    const dir = try cwd.openDir(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    if (std.os.linux.errno(std.os.linux.syncfs(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
+}
+
 fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []const u8, outputs: []const Output) !void {
     publication.lockUncancelable(io);
     defer publication.unlock(io);
@@ -552,8 +639,12 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []
     var synced: std.StringHashMapUnmanaged(void) = .empty;
     for (outputs) |output| {
         const built = try std.fs.path.join(allocator, &.{ work, output.path });
-        const tree = try Tree.list(io, allocator, built, &.{});
         const root = try std.fs.path.join(allocator, &.{ pending, output.name });
+        if (output.tree) {
+            try publishTree(io, allocator, built, pending, output.name);
+            continue;
+        }
+        const tree = try Tree.list(io, allocator, built, &.{});
         if (tree.directory) try cwd.createDirPath(io, root);
         for (tree.files) |entry| {
             const staged = try tree.join(allocator, root, entry);
@@ -729,6 +820,43 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
     if (!windows) try cwd.access(io, complete, .{});
 }
 
+var provisioning: std.Io.Mutex = .init;
+
+/// The workspace's lock at `path`, or else Six's own lock of that name, so a
+/// plan can use Six's libraries without copying their locks.
+pub fn toolchainLock(io: std.Io, path: []const u8) ![]const u8 {
+    try checkPath(path);
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.access(io, path, .{})) |_| return path else |err| if (err != error.FileNotFound) return err;
+    inline for (.{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock" }) |name| if (std.mem.eql(u8, path, name)) {
+        provisioning.lockUncancelable(io);
+        defer provisioning.unlock(io);
+        const copy = ".out/locks/" ++ name;
+        try cwd.createDirPath(io, ".out/locks");
+        var staged = try cwd.createFileAtomic(io, copy, .{ .replace = true });
+        defer staged.deinit(io);
+        try staged.file.writeStreamingAll(io, @embedFile(name));
+        try staged.replace(io);
+        return copy;
+    };
+    return error.FileNotFound;
+}
+
+const tree_pin = "tree:sha256:";
+/// Where a finished action's store keeps the digest of each kept tree.
+const tree_digests = ".trees";
+
+/// The digest of a kept tree in a finished action's store, or null for an
+/// output that was copied.
+fn keptTree(io: std.Io, allocator: std.mem.Allocator, store: []const u8, output: []const u8) !?[]const u8 {
+    const path = try std.fmt.allocPrint(allocator, "{s}/" ++ tree_digests ++ "/{s}", .{ store, output });
+    const digest = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(65)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    return try std.fmt.allocPrint(allocator, "{s}{s}", .{ tree_pin, digest });
+}
+
 fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, deps: []const u32, results: []const ?Built, task: Task, declared: Action) ![]const u8 {
     // A fetched source is pinned like a package's download: its digest stands
     // for its bytes, and the action mounts it in place.
@@ -736,7 +864,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const inputs_built = try allocator.dupe(Input, declared.inputs);
     for (inputs_built) |*input| {
         if (input.producer == null) continue;
-        const built = results[try Plan.producerOf(tasks, deps, task, input.*)] orelse return error.DependencyNotBuilt;
+        const producer = try Plan.producerOf(tasks, deps, task, input.*);
+        const built = results[producer] orelse return error.DependencyNotBuilt;
+        if (built.digest == null) if (try keptTree(io, allocator, built.path, input.output.?)) |digest| {
+            if (input.overlay) return error.InvalidInput;
+            input.* = .{ .path = input.path, .source = try std.fs.path.join(allocator, &.{ built.path, input.output.? }), .digest = digest };
+            continue;
+        };
         const digest = built.digest orelse continue;
         if (input.overlay) return error.InvalidInput;
         input.* = .{ .path = input.path, .source = built.path, .digest = digest };
@@ -744,8 +878,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     action.inputs = inputs_built;
 
     if (action.argv.len == 0 or action.outputs.len == 0) return error.InvalidAction;
-    try checkPath(action.toolchain);
-    const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, action.toolchain, allocator, .limited(2048));
+    const lock = try toolchainLock(io, action.toolchain);
+    const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, lock, allocator, .limited(2048));
     var toolchain_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(toolchain, &toolchain_digest, .{});
     const base = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}", .{std.fmt.bytesToHex(toolchain_digest, .lower)});
@@ -756,7 +890,12 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     if (!std.mem.eql(u8, task.build, expected) or !std.mem.eql(u8, task.host, expected) or
         std.meta.stringToEnum(Platform, task.target) == null or (lock_host != null and lock_host != default_target))
         return error.UnsupportedPlatform;
-    if (!windows or lock_host != null) _ = try std.Io.Dir.cwd().statFile(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
+    if (!windows or lock_host != null) {
+        // Actions share the provisioner's log and its links in the workspace.
+        provisioning.lockUncancelable(io);
+        defer provisioning.unlock(io);
+        try provision(io, allocator, log, lock, false);
+    }
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashBytes(&hash, "six-action-v5"); // file or tree inputs: writable private copies keeping the execute bit
     // Exclusions only shape the trees hashed below, so leave them out: a
@@ -807,7 +946,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         if (input.digest) |digest| {
             const source = input.source orelse return error.InvalidInput;
             try checkPath(source);
-            if (!std.mem.startsWith(u8, source, ".out/sources/")) return error.InvalidInput;
+            if (!std.mem.startsWith(u8, source, ".out/sources/") and !std.mem.startsWith(u8, digest, tree_pin)) return error.InvalidInput;
             const kind = (try statEntry(io, source)).kind;
             if (kind != .file and kind != .directory) return error.NonRegularFile;
             hashBytes(&hash, "pinned");
@@ -824,7 +963,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const producer = try Plan.producerOf(tasks, deps, task, input);
             break :blk try std.fs.path.join(allocator, &.{ results[producer].?.path, input.output.? });
         };
-        const tree = try Tree.list(io, allocator, path, input.exclude);
+        const tree = Tree.list(io, allocator, path, input.exclude) catch |err| {
+            try log.print("cannot read input {s} of {s}\n", .{ path, task.name });
+            return err;
+        };
         trees[i] = tree;
         const blobs = try allocator.alloc([]const u8, tree.files.len);
         contents[i] = blobs;
@@ -869,8 +1011,9 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try checkPath(output.name);
         try checkPath(output.path);
         if (output.mount) |dir| try checkPath(dir);
-        if (std.mem.eql(u8, output.name, ".complete") or std.mem.startsWith(u8, output.name, ".complete/"))
-            return error.InvalidOutputName;
+        for ([_][]const u8{ ".complete", tree_digests }) |reserved| {
+            if (std.mem.eql(u8, output.name, reserved) or nested(reserved, output.name)) return error.InvalidOutputName;
+        }
         for (action.outputs[0..i]) |previous| {
             if (std.mem.eql(u8, previous.name, output.name)) return error.DuplicateOutputName;
         }
@@ -1000,7 +1143,9 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             const bound = if (windows) pinned else try std.fs.path.join(allocator, &.{ root, pinned });
             var inner: std.ArrayList([]const u8) = .empty;
             for (action.inputs) |other| if (!other.overlay and nested(input.path, other.path)) try inner.append(allocator, other.path[input.path.len + 1 ..]);
-            if (inner.items.len > 0) {
+            // A kept tree's own directory stays writable, so tools can add
+            // caches there, such as `node_modules/.cache`.
+            if (inner.items.len > 0 or std.mem.startsWith(u8, input.digest.?, tree_pin)) {
                 var mounted: std.ArrayList([]const u8) = .empty;
                 try mountSplit(io, allocator, &command, pinned, bound, destination, "", inner.items, windows and input.executables.len > 0, &mounted);
                 if (windows and input.executables.len > 0) {

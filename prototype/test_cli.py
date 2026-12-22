@@ -1724,6 +1724,67 @@ fi
         manifest.write_text(manifest.read_text().replace('staticlib', 'rlib'))
         self.assertIn('needs the crate type staticlib', self.cli('build', 'interop', code=1))
 
+    def test_pnpm_workspace(self):
+        # A repository with only a plan, where Six supplies its platform and locks.
+        repo = self.work / 'elsewhere'
+        shutil.copytree(ROOT / 'examples/pnpm', repo)
+        example = self.plan.read_text().split('pnpm_report = ')[1].split('\n\n')[0]
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Pnpm
+
+            report = EXAMPLE
+
+            plan = [Build.target({ name: "//app", group: "runtime", outputs: ["log", "files"] }, report)]
+            """).replace('EXAMPLE', example.replace('examples/pnpm', '').replace('outputs: [] }', 'outputs: ["node_modules/.cache"] }')))
+
+        def build(code=0):
+            log = self.cli('build', cwd=repo, code=code)
+            return log, re.findall(r'^building //pnpm(\S+)', log, re.M)
+
+        def output(log, name):
+            return (repo / log.split(f'artifact //pnpm:start/{name}: ')[1].splitlines()[0])
+
+        def script(command):
+            path = repo / 'package.json'
+            path.write_text(re.sub(r'"start": ".*"', lambda _: f'"start": {json.dumps(command)}', path.read_text()))
+
+        log, ran = build()
+        self.assertEqual(ran, [':libc', ':install', '/greeting:build', '/app:build', ':start'])
+        self.assertEqual(output(log, 'log').read_text(), 'Hello, pnpm! 3 is odd.\n')
+        self.assertEqual(build()[1], [])
+        # Local installs and builds never reach an action.
+        for stale in ('greeting/dist/index.js', 'greeting/node_modules/x.js', 'app/dist/main.js', 'node_modules/is-odd/index.js'):
+            (repo / stale).parent.mkdir(parents=True, exist_ok=True)
+            (repo / stale).write_text('stale')
+        self.assertEqual(build()[1], [])
+        # A member rebuilds what uses it, and not what it uses.
+        source = repo / 'app/src/build.js'
+        source.write_text(source.read_text().replace('count = 3', 'count = 4'))
+        log, ran = build()
+        self.assertEqual((ran, output(log, 'log').read_text()), (['/app:build', ':start'], 'Hello, pnpm! 4 is even.\n'))
+        source = repo / 'greeting/src/index.js'
+        source.write_text(source.read_text().replace('Hello', 'Bye'))
+        log, ran = build()
+        self.assertEqual((ran, output(log, 'log').read_text()), (['/greeting:build', '/app:build', ':start'], 'Bye, pnpm! 4 is even.\n'))
+        # Scripts can add caches to node_modules, but not change its packages.
+        script('mkdir node_modules/.cache && echo kept > node_modules/.cache/note')
+        self.assertEqual((output(build()[0], 'files') / 'node_modules/.cache/note').read_text(), 'kept\n')
+        script('echo changed > app/node_modules/is-odd/index.js')
+        self.assertIn('Read-only file system', build(1)[0])
+        lock = repo / 'pnpm-lock.yaml'
+        text = lock.read_text()
+        for old, new, reason in [('sha512-CQpnW', 'sha512-DQpnW', 'SourceChecksumMismatch'),
+                                 ('link:../greeting', 'link:../../greeting', 'app links ../greeting, which is not a member of the workspace'),
+                                 ("lockfileVersion: '9.0'", "lockfileVersion: '6.0'", 'does not have version 9.0'),
+                                 ('{integrity: sha512-CQpnW', '{tarball: https://example.com/x.tgz, integrity: sha512-CQpnW',
+                                  "is-odd@3.0.1 is not a tarball from npm's registry")]:
+            self.assertIn(old, text)
+            lock.write_text(text.replace(old, new))
+            self.assertIn(reason, build(1)[0])
+
     def test_fetch(self):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w:gz') as tar:
@@ -1738,7 +1799,7 @@ fi
 
             import pf.Build
 
-            get = |name, path, sha256, unpack| Build.fetch({ name, group: "x", url: "BASE${path}", sha256, unpack })
+            get = |name, path, sha256, unpack| Build.fetch({ name, group: "x", url: "BASE${path}", digest: Sha256(sha256), unpack })
 
             data = |name, path| get(name, path, "DATA", File)
 
@@ -1876,11 +1937,11 @@ exec {shutil.which('bwrap')} "$@"
             grow : Str -> Build(Build.Built)
             grow = |name| choose(name, "deep", |_| grow("${name}+"))
 
-            waits = cat("//waits", "x", [Artifact({ producer: "//cycle", output: "text", path: "text" })])
+            waits = cat("//waits", "x", [Build.artifact({ producer: "//cycle" }, "text", "text")])
 
-            loop = cat("//loop", "x", [Artifact({ producer: "//loop", output: "text", path: "text" })])
+            loop = cat("//loop", "x", [Build.artifact({ producer: "//loop" }, "text", "text")])
 
-            stranger = cat("//stranger", "x", [Artifact({ producer: "//shared", output: "text", path: "text" })])
+            stranger = cat("//stranger", "x", [Build.artifact({ producer: "//shared" }, "text", "text")])
 
             plan = [
                 join("//both", "share", [pick("a"), pick("b")]),
@@ -1924,7 +1985,7 @@ exec {shutil.which('bwrap')} "$@"
         self.assertIn(f'executor pid {server.pid}: building generation 2', log)
         self.assertIn('cache hit //app:generate', log)
         self.assertIn('building //app:server', log)
-        for invalid, reason in [(original.replace('[Build.artifact(message, ', '[Artifact({ producer: "//missing", output: "x", path: "x" }), Build.artifact(message, '), 'UnknownDependency'),
+        for invalid, reason in [(original.replace('[Build.artifact(message, ', '[Build.artifact({ producer: "//missing" }, "x", "x"), Build.artifact(message, '), 'UnknownDependency'),
                                 (original + '\nbroken = 1 + "x"\n', 'ConfigureFailed')]:
             self.plan.write_text(invalid)
             self.assertIn(reason, self.cli('build', code=1))

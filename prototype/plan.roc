@@ -3,6 +3,7 @@ app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Cargo
+import pf.Pnpm
 import pf.Zig
 
 generate = Build.task(
@@ -84,9 +85,24 @@ zig_program = Cargo.library_graph({ name: "//interop:text", root: interop, sourc
 	),
 )
 
+# The pnpm that package.json pins installs from tarballs that Six downloads,
+# then each member's scripts run as cached actions.
+pnpm_report = Pnpm.workspace({
+	name: "//pnpm",
+	group: "pnpm",
+	root: "examples/pnpm",
+	node: "node.lock",
+	integrity: "",
+	config: ["pnpm-workspace.yaml"],
+	sources: [],
+	scripts: ["build"],
+	outputs: ["dist"],
+	env: [],
+}).and_then(|workspace| Pnpm.run(workspace, { name: "//pnpm:start", group: "pnpm", member: ".", args: ["--silent", "start"], sources: [], outputs: [] }))
+
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Host.roc", "platform/Zig.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Host.roc", "platform/Pnpm.roc", "platform/Zig.roc"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",
@@ -123,11 +139,16 @@ host = host_object.and_then(
 	),
 )
 
-executor = bootstrap(
-	"executor",
-	["/zig", "build-exe", "executor.zig", "-femit-bin=/tmp/out/six"].concat(zig_flags),
-	sources(["executor.zig", "engine.zig", "packages.zig", "download.zig", "pnpm.zig", "patch.zig", "packlist.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "bootstrap-riscv64.lock", "windows-x86_64.lock", "windows-aarch64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
-	"six",
+# Six carries its Roc platform, so that it can build a plan in any repository.
+executor = host.and_then(
+	|library| bootstrap(
+		"executor",
+		["/zig", "build-exe", "executor.zig", "-femit-bin=/tmp/out/six"].concat(zig_flags),
+		platform_files.append(Build.artifact(library, "libhost.a", "platform/targets/x64musl/libhost.a")).concat(
+			sources(["executor.zig", "engine.zig", "packages.zig", "download.zig", "pnpm.zig", "patch.zig", "packlist.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "bootstrap-riscv64.lock", "toolchain.lock", "windows-x86_64.lock", "windows-aarch64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
+		),
+		"six",
+	),
 )
 
 link_inputs = |library| ["x64musl", "x64v1musl"].map(
@@ -157,6 +178,7 @@ plan = [
 	Build.target({ name: "//cargo:app", group: "crates", outputs: ["app"] }, crates),
 	Build.target({ name: "//interop:report", group: "interop", outputs: ["report"] }, rust_program),
 	Build.target({ name: "//interop:count", group: "interop", outputs: ["count"] }, zig_program),
+	Build.target({ name: "//pnpm:app", group: "pnpm", outputs: ["log"] }, pnpm_report),
 	demo("//app:probe", "probe", ["probe"]),
 	example("docs", "README.md", []),
 	example("test", "test.txt", [Build.source("demo/src/message.txt", "message.txt")]),

@@ -22,14 +22,29 @@ fn copyStrings(values: abi.RocList(abi.RocStr)) ![]const []const u8 {
     return result;
 }
 
+/// npm's `sha512-<base64>` form of a digest that may be `sha512:<hex>`.
+fn integrity(digest: []const u8) ![]const u8 {
+    const prefix = "sha512:";
+    if (!std.mem.startsWith(u8, digest, prefix)) return digest;
+    var bytes: [64]u8 = undefined;
+    const hex = digest[prefix.len..];
+    if (hex.len != 128) return error.InvalidChecksum;
+    _ = try std.fmt.hexToBytes(&bytes, hex);
+    var text: [std.base64.standard.Encoder.calcSize(64)]u8 = undefined;
+    return std.fmt.allocPrint(context.allocator, "sha512-{s}", .{std.base64.standard.Encoder.encode(&text, &bytes)});
+}
+
 fn copyFetch(value: abi.AggregateOrFetchOrRun) !@FieldType(engine.Task, "fetch") {
     if (value.tag != .Fetch) return null;
     const spec = value.payload_fetch();
     const unpack = try copyString(spec.unpack);
+    const digest = try copyString(spec.digest);
+    const sha256 = std.mem.startsWith(u8, digest, "sha256:");
     return .{
         .path = "source",
         .url = try copyString(spec.url),
-        .sha256 = try copyString(spec.sha256),
+        .sha256 = if (sha256) digest["sha256:".len..] else null,
+        .integrity = if (sha256) null else try integrity(digest),
         .unpack = if (unpack.len > 0) unpack else null,
         .strip = if (unpack.len > 0) spec.strip else null,
     };
@@ -50,6 +65,7 @@ fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
             .name = try copyString(output.name),
             .path = try copyString(output.path),
             .mount = if (mount.len > 0) mount else null,
+            .tree = output.tree,
         };
     }
     const inputs = try context.allocator.alloc(engine.Input, spec.inputs.length);
@@ -57,7 +73,7 @@ fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
         dest.* = switch (input.tag) {
             .Source => blk: {
                 const source = input.payload_source();
-                break :blk .{ .source = try copyString(source.source), .path = try copyString(source.path) };
+                break :blk .{ .source = try copyString(source.source), .path = try copyString(source.path), .exclude = try copyStrings(source.exclude) };
             },
             .Text => blk: {
                 const text = input.payload_text();
@@ -69,6 +85,7 @@ fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
                     .producer = try copyString(artifact.producer),
                     .output = try copyString(artifact.output),
                     .path = try copyString(artifact.path),
+                    .overlay = artifact.overlay,
                 };
             },
         };
