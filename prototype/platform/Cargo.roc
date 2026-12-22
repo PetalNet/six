@@ -33,7 +33,7 @@ Cargo := [].{
 	Unit : {
 		member : Str,
 		version : Str,
-		kind : [Lib, StaticLib, Bin, ProcMacro, BuildScript, BuildScriptRun, Test, Doctest],
+		kind : [Lib, StaticLib, SharedLib, Bin, ProcMacro, BuildScript, BuildScriptRun, Test, Doctest],
 		features : List(Str),
 
 		## What `compile` gives as an output, or a file inside one.
@@ -100,6 +100,17 @@ Cargo := [].{
 	library_graph : { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str) } -> Build(UnitGraph)
 	library_graph = |{ name, root, sources, member, features }| plan_units(whole({ name, root, sources, member, features }), name, ["build", "--release"], ["--lib"]).and_then(only_root)
 
+	## Like `library_graph`, but for the member's shared library on Android,
+	## which must have the crate type `cdylib`. `api` is the oldest Android API
+	## level that it runs on. `ndk` is a release of Google's NDK, such as `r28c`,
+	## with the SHA-256 of its archive for Linux.
+	android : { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str), cpu : [Arm64, X64], api : U16, ndk : { release : Str, sha256 : Str } } -> Build(UnitGraph)
+	android = |{ name, root, sources, member, features, cpu, api, ndk }| {
+		target = Android({ cpu, api, ndk })
+		placed = whole({ name, root, sources, member, features })
+		plan_units({ ..placed, target }, "${name}:${triple_of(target)}", ["build", "--release", "--target", triple_of(target)], ["--lib"]).and_then(only_root)
+	}
+
 	## Performs a unit and what it needs, each as a cached action.
 	compile : Unit -> Build(Build.Built)
 	compile = |unit| unit.build
@@ -115,7 +126,10 @@ under = |root, path| if (root.is_empty()) path else "${root}/${path}"
 
 ## A workspace whose `directory`, under `root`, holds Cargo.toml and
 ## Cargo.lock. It is empty unless some sources lie outside of it.
-Placed : { name : Str, root : Str, directory : Str, sources : List(Str), member : Str, features : List(Str) }
+Placed : { name : Str, root : Str, directory : Str, sources : List(Str), member : Str, features : List(Str), target : Target }
+
+## What the crates run on, unlike the scripts and macros that build them.
+Target : [Host, Android({ cpu : [Arm64, X64], api : U16, ndk : { release : Str, sha256 : Str } })]
 
 whole : Cargo.Member -> Placed
 whole = |{ name, root, sources, member, features }| place({ name, root, sources, member, features, binary: "" })
@@ -134,6 +148,7 @@ place = |{ name, root, sources, member, features, .. }| {
 		sources: sources.map(|path| Str.join_with(below.drop_last(rises(path)).concat(path.split_on("/").drop_first(rises(path))), "/")),
 		member,
 		features,
+		target: Host,
 	}
 }
 
@@ -156,27 +171,38 @@ lockfile = |workspace| under(workspace.root, under(workspace.directory, "Cargo.l
 
 plan_units : Placed, Str, List(Str), List(Str) -> Build(Planning)
 plan_units = |workspace, name, verb, selection| Build.read_source(lockfile(workspace), locked).and_then(
-	|pins| Build.all(pins.map(download)).and_then(
+	|pins| Build.all(pins.map(download).concat(supplies(workspace.target))).and_then(
 		|_| Build.all([
 			Build.task("${name}:plan", "cargo", plan_action(workspace, verb, selection, pins)),
 			Build.task("${workspace.name}:metadata", "cargo", metadata_action(workspace, pins)),
-			Build.task("//cargo:cfg", "cargo", Capture({ toolchain, argv: [rustc_path, "--print", "cfg"], env: tool_env, inputs: [], output: "cfg" })),
+			conditions(Host),
+			conditions(workspace.target),
 		]),
 	),
 ).and_then(
 	|built| match built {
-		[plan, metadata, cfg] => Build.all([contents(plan, "units.json"), contents(metadata, "metadata.json"), contents(cfg, "cfg")])
+		[plan, metadata, own, other] => Build.all([contents(plan, "units.json"), contents(metadata, "metadata.json"), contents(own, "cfg"), contents(other, "cfg")])
 		_ => Build.fail("Cargo's plan is incomplete")
 	},
 ).and_then(
 	|texts| match texts {
-		[units, metadata, cfg] => match parse_units(workspace, !selection.is_empty(), units, metadata, cfg) {
+		[units, metadata, own, other] => match parse_units(workspace, !selection.is_empty(), units, metadata, { host: script_cfg(own), target: script_cfg(other) }) {
 			Ok(graph) => Build.ready(graph)
 			Err(message) => Build.fail(message)
 		}
 		_ => Build.fail("Cargo's plan is incomplete")
 	},
-).with_origins([crates_io])
+).with_origins([crates_io, rust_dist, android_dist])
+
+## The conditions that rustc sets for a target.
+conditions : Target -> Build(Build.Built)
+conditions = |target| {
+	(name, extra) = match target {
+		Host => ("//cargo:cfg", [])
+		Android(_) => ("//cargo:cfg:${triple_of(target)}", ["--target", triple_of(target)])
+	}
+	Build.task(name, "cargo", Capture({ toolchain, argv: [rustc_path, "--print", "cfg"].concat(extra), env: tool_env, inputs: [], output: "cfg" }))
+}
 
 contents : Build.Built, Str -> Build(Str)
 contents = |built, name| Build.read(built, name, |text| Ok(text))
@@ -188,6 +214,121 @@ cargo = "/usr/local/bin/cargo"
 rustc_path = "/usr/local/bin/rustc"
 
 triple = "x86_64-unknown-linux-musl"
+
+triple_of : Target -> Str
+triple_of = |target| match target {
+	Host => triple
+	Android({ cpu, .. }) => "${cpu_name(cpu)}-linux-android"
+}
+
+cpu_name : [Arm64, X64] -> Str
+cpu_name = |cpu| match cpu {
+	Arm64 => "aarch64"
+	X64 => "x86_64"
+}
+
+rust_dist = "https://static.rust-lang.org"
+
+android_dist = "https://dl.google.com"
+
+## Rust's standard library for a target, and the target's C library. The
+## standard library must be of the same release as `toolchain.lock`.
+supplies : Target -> List(Build(Build.Built))
+supplies = |target| match target {
+	Host => []
+	Android({ cpu, ndk, .. }) => [
+		Build.fetch({
+			name: std_name(target),
+			group: "cargo",
+			url: "${rust_dist}/dist/rust-std-1.100.1-${triple_of(target)}.tar.gz",
+			digest: Sha256(
+				match cpu {
+					Arm64 => "15af0b8abb41fdf5cc2a8f6f89fb3360549d8ba67de65a1b696127f9747069ca"
+					X64 => "43f7af28b074aecbd51a43447defd28dc22848937eec22327400c8aeb27807f1"
+				},
+			),
+			unpack: TarGz({ strip: 1 }),
+		}),
+		Build.fetch({
+			name: "//android:ndk-${ndk.release}.zip",
+			group: "cargo",
+			url: "${android_dist}/android/repository/android-ndk-${ndk.release}-linux.zip",
+			digest: Sha256(ndk.sha256),
+			unpack: File,
+		}).and_then(|archive| Build.task(ndk_name(ndk.release), "cargo", unpack_ndk(archive))),
+	]
+}
+
+std_name : Target -> Str
+std_name = |target| "//rust:std:${triple_of(target)}"
+
+ndk_name : Str -> Str
+ndk_name = |release| "//android:ndk-${release}"
+
+ndk_path = ".six/ndk"
+
+std_path = ".six/std"
+
+## Where rustc finds the target's standard library.
+std_libraries : Target -> Str
+std_libraries = |target| Build.input_path("${std_path}/rust-std-${triple_of(target)}/lib/rustlib/${triple_of(target)}/lib")
+
+## The NDK holds a whole compiler. This keeps its C library and what programs
+## link from its compiler's own directory.
+unpack_ndk : Build.Built -> Build.Action
+unpack_ndk = |archive| Run({
+	toolchain,
+	argv: [
+		"/bin/sh",
+		"-ec",
+		Str.join_with(
+			[
+				"unzip -q ndk.zip '*/toolchains/llvm/prebuilt/linux-x86_64/sysroot/*' '*/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/*/lib/linux/*' -d /tmp/ndk",
+				"mkdir -p ${ndk_path}",
+				"cp -R /tmp/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/sysroot ${ndk_path}/sysroot",
+				"cp -R /tmp/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/*/lib/linux ${ndk_path}/clang",
+			],
+			"\n",
+		),
+	],
+	env: [{ name: "PATH", value: "/usr/bin:/bin" }],
+	inputs: [Build.artifact(archive, "source", "ndk.zip")],
+	outputs: [Build.tree("ndk", ndk_path)],
+})
+
+std_input : Target -> List(Build.Input)
+std_input = |target| match target {
+	Host => []
+	Android(_) => [Artifact({ producer: std_name(target), output: "source", path: std_path, overlay: Bool.False })]
+}
+
+ndk_input : Target -> List(Build.Input)
+ndk_input = |target| match target {
+	Host => []
+	Android({ ndk, .. }) => [Artifact({ producer: ndk_name(ndk.release), output: "ndk", path: ndk_path, overlay: Bool.False })]
+}
+
+## What the NDK's own compiler adds when it links a shared library. Devices
+## with pages of 16 KiB need the alignment.
+android_link : Target -> List(Str)
+android_link = |target| match target {
+	Host => []
+	Android({ cpu, api, .. }) => {
+		libraries = Build.input_path("${ndk_path}/sysroot/usr/lib/${triple_of(target)}")
+		own = Build.input_path("${ndk_path}/clang")
+		["-Clinker-flavor=ld.lld"].concat(
+			[
+				"-L${libraries}/${api.to_str()}",
+				"-L${libraries}",
+				"-L${own}/${cpu_name(cpu)}",
+				"${libraries}/${api.to_str()}/crtbegin_so.o",
+				"${libraries}/${api.to_str()}/crtend_so.o",
+				"${own}/libclang_rt.builtins-${cpu_name(cpu)}-android.a",
+				"-zmax-page-size=16384",
+			].map(|arg| "-Clink-arg=${arg}"),
+		)
+	}
+}
 
 tool_env = [{ name: "HOME", value: "/tmp" }, { name: "PATH", value: "/usr/local/bin" }]
 
@@ -386,6 +527,9 @@ metadata_action = |workspace, pins| Capture({
 ## The part of `cargo build --unit-graph` that decides how rustc runs.
 Planned : {
 	pkg_id : Str,
+
+	## The target, or null for what runs during the build.
+	runs_on : Nullable,
 	mode : Str,
 	target : { name : Str, kind : List(Str), src_path : Str, edition : Str },
 	profile : {
@@ -423,7 +567,7 @@ Package : {
 	builds : List({ kind : List(Str) }),
 }
 
-Kind : [Lib, StaticLib, Bin, ProcMacro, BuildScript, BuildScriptRun, Test, Doctest]
+Kind : [Lib, StaticLib, SharedLib, Bin, ProcMacro, BuildScript, BuildScriptRun, Test, Doctest]
 
 Crate : {
 	member : Str,
@@ -437,17 +581,18 @@ Crate : {
 	sources : List(Build.Input),
 	unit : Planned,
 	package_info : Package,
+	target : Target,
 
 	## rustc's options for link-time optimization.
 	lto : List(Str),
 }
 
 ## `artifact` tells whether the plan is for one program or static library.
-parse_units : Placed, Bool, Str, Str, Str -> Try(Planning, Str)
+parse_units : Placed, Bool, Str, Str, Conditions -> Try(Planning, Str)
 parse_units = |workspace, artifact, units_json, metadata_json, cfg| {
 	plan : { units : List(Planned), roots : List(U64) }
-	plan = Json.parse(plain_profiles(units_json)).map_err(|_| "cannot read Cargo's unit graph")?
-	# Roc reserves the names of these two fields.
+	# Roc reserves the names of some fields.
+	plan = Json.parse(plain_profiles(units_json).replace_each("\"platform\":", "\"runs_on\":")).map_err(|_| "cannot read Cargo's unit graph")?
 	metadata : { crates : List(Package), workspace_members : List(Str) }
 	metadata = Json.parse(metadata_json.replace_each("\"packages\":", "\"crates\":").replace_each("\"targets\":", "\"builds\":")).map_err(|_| "cannot read Cargo's metadata")?
 	infos = Dict.from_list(metadata.crates.map(|info| (info.id, info)))
@@ -460,7 +605,7 @@ parse_units = |workspace, artifact, units_json, metadata_json, cfg| {
 			describe(workspace, checkouts, unit, info, targeted.contains(i), on_host.contains(i), artifact and plan.roots.contains(i))
 		},
 	)?
-	context = { crates, cfg: script_cfg(cfg) }
+	context = { crates, cfg }
 	builds = crates.map_with_index(|_, i| i).fold_try(Dict.empty(), |done, i| assemble(context, done, i))?
 	checked = crates.map_with_index(|crate, i| (crate, i)).map_try(
 		|(crate, i)| {
@@ -560,11 +705,21 @@ describe = |workspace, checkouts, unit, package_info, targeted, on_host, is_root
 		}
 	}
 	directory = directory_of(package_info)
-	base = "${if (targeted) "//cargo:" else "//cargo:host:"}${member}@${version}"
+	# A plan may build a crate for several targets.
+	prefix = match workspace.target {
+		Host => "//cargo:"
+		Android(_) => "//cargo:${triple_of(workspace.target)}:"
+	}
+	base = "${prefix}${if (targeted) "" else "host:"}${member}@${version}"
+	target = if (unit.runs_on == Err(Null)) Host else workspace.target
 	(kind, output, task) = match (unit.mode, unit.target.kind) {
 		("run-custom-build", _) => (BuildScriptRun, "out", "${base}/build-script-run")
 		("build", ["custom-build"]) => (BuildScript, "build-script", "${base}/build-script")
 		("build", ["proc-macro"]) => (ProcMacro, "library/lib${name}-${version}.so", base)
+		("build", kinds) if target != Host and is_root and kinds.contains("cdylib") => (SharedLib, "library/lib${name}.so", "${base}/lib${name}.so")
+		("build", _) if target != Host and is_root => {
+			return reject("the library needs the crate type cdylib")
+		}
 		("build", kinds) if kinds.contains("staticlib") and (is_root or !(kinds.contains("lib") or kinds.contains("rlib"))) => (StaticLib, "lib${name}.a", "${base}/lib${name}.a")
 		("build", _) if is_root and unit.target.kind != ["bin"] => {
 			return reject("the library needs the crate type staticlib")
@@ -590,14 +745,17 @@ describe = |workspace, checkouts, unit, package_info, targeted, on_host, is_root
 		Checkout => (if (listed.is_empty()) [directory] else listed).map(|path| Build.source(under(workspace.root, path), path))
 	}
 	lto = link_time(unit.profile.lto, kind, targeted, on_host)
-	Ok({ member, version, directory, name, from, kind, output, task, sources, unit, package_info, lto })
+	Ok({ member, version, directory, name, from, kind, output, task, sources, unit, package_info, target, lto })
 }
 
 ## Whether an integration test could ask for a program of its package.
 has_programs : Planned, Package -> Bool
 has_programs = |unit, package_info| unit.target.kind == ["test"] and package_info.builds.any(|{ kind }| kind == ["bin"])
 
-Context : { crates : List(Crate), cfg : List(Build.Env) }
+Context : { crates : List(Crate), cfg : Conditions }
+
+## The CARGO_CFG_ variables of build scripts.
+Conditions : { host : List(Build.Env), target : List(Build.Env) }
 
 Assembled : { build : Build(Build.Built), link : (List(Cargo.Linked) -> Build(Build.Built)), check : Build(Build.Built), lint : (List(Str) -> Build(Build.Built)) }
 
@@ -641,6 +799,7 @@ assemble = |context, start, i| if start.contains(i) {
 	outputs = match crate.kind {
 		BuildScriptRun => ["out", "directives"]
 		Lib => ["library"]
+		SharedLib => ["library"]
 		ProcMacro => ["library"]
 		_ => [crate.output]
 	}
@@ -673,6 +832,22 @@ compilers = [
 	{ name: "CXXSTDLIB", value: cxx_library },
 ]
 
+## A script for Android may still compile programs that it runs itself.
+compilers_for : Target -> List(Build.Env)
+compilers_for = |target| match target {
+	Host => compilers
+	Android(_) => {
+		named = |tool, other| "${tool}_${triple_of(other).replace_each("-", "_")}"
+		[
+			{ name: named("CC", Host), value: compiler("cc") },
+			{ name: named("CXX", Host), value: compiler("c++") },
+			{ name: named("CC", target), value: compiler("android-cc") },
+			{ name: named("CXX", target), value: compiler("android-c++") },
+			{ name: "AR", value: compiler("ar") },
+		]
+	}
+}
+
 compiler : Str -> Str
 compiler = |name| Build.input_path("build/tools/${name}")
 
@@ -681,25 +856,43 @@ compiler = |name| Build.input_path("build/tools/${name}")
 ## information that nobody asked for, which makes SQLite nine times as large.
 ## Rust links programs that can load anywhere, so their C must allow it.
 compiler_files : List(Build.Input)
-compiler_files = ["cc", "c++"].map(
-	|name| Build.text(
-		Str.join_with(
-			[
-				"#!/bin/sh",
-				"debug=-g0",
-				"for arg do",
-				"  shift",
-				"  case \$arg in --target=*) continue ;; -g*) debug= ;; esac",
-				"  set -- \"\$@\" \"\$arg\"",
-				"done",
-				"exec /zig ${name} -target x86_64-linux-musl -fPIC -fno-sanitize=undefined \$debug \"\$@\"",
-				"",
-			],
-			"\n",
-		),
-		"build/tools/${name}",
-	),
-).append(Build.text("#!/bin/sh\nexec /zig ar \"\$@\"\n", "build/tools/ar"))
+compiler_files = ["cc", "c++"].map(|name| Build.text(compiler_script(name, "x86_64-linux-musl", ""), "build/tools/${name}")).append(Build.text("#!/bin/sh\nexec /zig ar \"\$@\"\n", "build/tools/ar"))
+
+compiler_script : Str, Str, Str -> Str
+compiler_script = |name, zig_target, setting| Str.join_with(
+	[
+		"#!/bin/sh",
+		"debug=-g0",
+		"for arg do",
+		"  shift",
+		"  case \$arg in --target=*) continue ;; -g*) debug= ;; esac",
+		"  set -- \"\$@\" \"\$arg\"",
+		"done",
+		"${setting}exec /zig ${name} -target ${zig_target} -fPIC -fno-sanitize=undefined \$debug \"\$@\"",
+		"",
+	],
+	"\n",
+)
+
+## Zig has no C library for Android, so this points it to the NDK's. Scripts
+## also ask rustc what it can compile for the target, which needs the target's
+## standard library.
+compiler_files_for : Target -> List(Build.Input)
+compiler_files_for = |target| match target {
+	Host => compiler_files
+	Android({ cpu, api, .. }) => {
+		sysroot = Build.input_path("${ndk_path}/sysroot/usr")
+		objects = "${sysroot}/lib/${triple_of(target)}/${api.to_str()}"
+		paths = "include_dir=${sysroot}/include\nsys_include_dir=${sysroot}/include/${triple_of(target)}\ncrt_dir=${objects}\nmsvc_lib_dir=\nkernel32_lib_dir=\ngcc_dir=${objects}\ndarwin_sdk_dir=\n"
+		script = |name| Build.text(compiler_script(name, "${cpu_name(cpu)}-linux-android.${api.to_str()}", "ZIG_LIBC=${compiler("libc.txt")} "), "build/tools/android-${name}")
+		compiler_files.concat([
+			script("cc"),
+			script("c++"),
+			Build.text(paths, "build/tools/libc.txt"),
+			Build.text("#!/bin/sh\nexec ${rustc_path} \"-L${std_libraries(target)}\" \"\$@\"\n", "build/tools/rustc"),
+		]).concat(std_input(target)).concat(ndk_input(target))
+	}
+}
 
 ## The C++ standard library that Zig supplies, with all that it needs in one
 ## archive, for crates whose scripts compile C++.
@@ -813,7 +1006,7 @@ script_cfg = |printed| {
 script_directory : Crate -> Str
 script_directory = |crate| "build/${crate.member}-${crate.version}/out"
 
-run_script : List(Build.Env), Crate, Crate, List(Crate), List(Directives) -> Build.Action
+run_script : Conditions, Crate, Crate, List(Crate), List(Directives) -> Build.Action
 run_script = |cfg, crate, program, runs, told| {
 	profile = crate.unit.profile
 	out = script_directory(crate)
@@ -840,20 +1033,20 @@ run_script = |cfg, crate, program, runs, told| {
 		stdout: "directives",
 		toolchain,
 		argv: ["/bin/sh", "-c", resolving_links, Build.input_path("build/${program.output}")],
-		env: script_env.concat(package_env(crate)).concat(compilers).concat([
+		env: script_env.concat(package_env(crate)).concat(compilers_for(crate.target)).concat([
 			{ name: "OUT_DIR", value: Build.input_path(out) },
-			{ name: "TARGET", value: triple },
+			{ name: "TARGET", value: triple_of(crate.target) },
 			{ name: "HOST", value: triple },
 			{ name: "NUM_JOBS", value: "1" },
 			{ name: "OPT_LEVEL", value: profile.opt_level },
 			{ name: "DEBUG", value: if (profile.debuginfo == "0") "false" else "true" },
 			{ name: "CARGO_CFG_FEATURE", value: Str.join_with(crate.unit.features, ",") },
 			{ name: "PROFILE", value: if (profile.name == "dev" or profile.name == "test") "debug" else "release" },
-			{ name: "RUSTC", value: "rustc" },
+			{ name: "RUSTC", value: if (crate.target == Host) "rustc" else compiler("rustc") },
 			{ name: "RUSTDOC", value: "rustdoc" },
 			{ name: "CARGO_ENCODED_RUSTFLAGS", value: "-C\u(1f)${linker}" },
-		]).concat(links).concat(cfg).concat(crate.unit.features.map(|feature| { name: "CARGO_FEATURE_${env_name(feature)}", value: "1" })).concat(passed),
-		inputs: crate.sources.append(Artifact({ producer: program.task, output: program.output, path: "build/${program.output}", overlay: Bool.False })).concat(named).concat(compiler_files).concat(script_outputs(runs)),
+		]).concat(links).concat(if (crate.target == Host) cfg.host else cfg.target).concat(crate.unit.features.map(|feature| { name: "CARGO_FEATURE_${env_name(feature)}", value: "1" })).concat(passed),
+		inputs: crate.sources.append(Artifact({ producer: program.task, output: program.output, path: "build/${program.output}", overlay: Bool.False })).concat(named).concat(compiler_files_for(crate.target)).concat(script_outputs(runs)),
 		outputs: [Build.mounted("out", out)],
 	})
 }
@@ -890,7 +1083,7 @@ Directives : {
 	checks : List(Str),
 	libraries : List(Str),
 	searches : List(Str),
-	link_args : List({ to : Str, value : Str }),
+	link_args : List({ to : [Every, Programs, SharedLibrary, Program(Str)], value : Str }),
 	env : List(Build.Env),
 	metadata : List(Build.Env),
 }
@@ -911,11 +1104,12 @@ parse_directives = |printed| printed.replace_each("\r\n", "\n").split_on("\n").f
 					Err(_) => Err("a build script printed an invalid ${line}")
 				}
 				"rustc-link-arg-bin" => match value.split_first("=") {
-					Ok({ before, after: arg }) => Ok({ ..told, link_args: told.link_args.append({ to: before, value: arg }) })
+					Ok({ before, after: arg }) => Ok({ ..told, link_args: told.link_args.append({ to: Program(before), value: arg }) })
 					Err(_) => Err("a build script printed an invalid ${line}")
 				}
-				"rustc-link-arg" => Ok({ ..told, link_args: told.link_args.append({ to: "", value }) })
-				"rustc-link-arg-bins" => Ok({ ..told, link_args: told.link_args.append({ to: "", value }) })
+				"rustc-link-arg" => Ok({ ..told, link_args: told.link_args.append({ to: Every, value }) })
+				"rustc-link-arg-bins" => Ok({ ..told, link_args: told.link_args.append({ to: Programs, value }) })
+				"rustc-cdylib-link-arg" => Ok({ ..told, link_args: told.link_args.append({ to: SharedLibrary, value }) })
 				# Six reruns a script when any of its declared inputs change.
 				_ if key.starts_with("rerun-if-") or key == "warning" => Ok(told)
 				"rustc-check-cfg" => Ok({ ..told, checks: told.checks.concat(["--check-cfg", value]) })
@@ -924,7 +1118,7 @@ parse_directives = |printed| printed.replace_each("\r\n", "\n").split_on("\n").f
 					Err(_) => Err("a build script printed an invalid ${line}")
 				}
 				"error" if line.starts_with("cargo::") => Err("a build script failed: ${value}")
-				_ if key.starts_with("rustc-link-arg-") or key == "rustc-cdylib-link-arg" => Ok(told)
+				_ if key.starts_with("rustc-link-arg-") => Ok(told)
 				_ => Ok({ ..told, metadata: told.metadata.append({ name: key, value }) })
 			}
 		}
@@ -992,6 +1186,7 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 	(crate_type, kind_flags, kind_inputs) = match crate.kind {
 		Lib => ("lib", [], [])
 		StaticLib => ("staticlib", [], [])
+		SharedLib => ("cdylib", android_link(crate.target), ndk_input(crate.target))
 		ProcMacro => ("proc-macro", ["-Cprefer-dynamic", "--extern", "proc_macro", "-Lnative=musl"], shared_musl)
 		_ => ("bin", [], [])
 	}
@@ -999,14 +1194,22 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 	has_library = crate.package_info.builds.any(|{ kind }| kind.any(|name| name == "lib" or name == "rlib" or name == "proc-macro"))
 	in_library = unit.target.kind != ["bin"] and unit.target.kind != ["example"] and unit.target.kind != ["test"]
 	natives = if (has_library and !in_library) [] else own.map(|{ libraries, .. }| libraries).join()
-	link_args = if (crate.kind == Lib or crate.kind == StaticLib) [] else own.map(|asked| asked.link_args).join().keep_if(|{ to, .. }| to.is_empty() or to == unit.target.name).map(|{ value, .. }| "-Clink-arg=${value}")
+	link_args = if (crate.kind == Lib or crate.kind == StaticLib) [] else own.map(|asked| asked.link_args).join().keep_if(
+		|{ to, .. }| match to {
+			Every => Bool.True
+			Programs => crate.kind != SharedLib
+			SharedLibrary => crate.kind == SharedLib
+			Program(name) => crate.kind != SharedLib and name == unit.target.name
+		},
+	).map(|{ value, .. }| "-Clink-arg=${value}")
 	common = ["--crate-name", crate.name, "--edition", unit.target.edition].concat(linked.map(|library| "-Ldependency=${library_place(library)}")).concat(unit.features.map(|feature| ["--cfg", "feature=\"${feature}\""]).join()).concat(externs.map(|{ name, crate: library }| ["--extern", "${name}=${library_file(library)}"]).join()).concat(own.map(|{ flags, .. }| flags).join()).concat(told.map(|{ searches, .. }| searches).join())
+	foreign = if (crate.target == Host) [] else ["--target", triple_of(crate.target), "-L${std_libraries(crate.target)}"]
 	# Like Cargo, name a downloaded crate's file in full. A script may use its
 	# `file!()` to find others, and does not run where rustc does.
 	source = if (crate.from == Registry) unit.target.src_path else unit.target.src_path.drop_prefix(Build.input_path(""))
-	compiled = |emit, levels| ["--crate-type", crate_type, "--emit=${emit}"].concat(common).concat(codegen.map(|option| "-C${option}")).concat(kind_flags).concat(if (unit.mode == "test") ["--test"] else []).concat(natives).concat(link_args).concat(levels)
+	compiled = |emit, levels| ["--crate-type", crate_type, "--emit=${emit}"].concat(common).concat(codegen.map(|option| "-C${option}")).concat(kind_flags).concat(if (unit.mode == "test") ["--test"] else []).concat(natives).concat(link_args).concat(foreign).concat(levels)
 	(argv, outputs) = match tool {
-		Rustc if crate.kind == Lib or crate.kind == ProcMacro => ([rustc_path].concat(compiled("link", lints)).concat(["-o", library_file(crate), source]), [Build.tree("library", library_place(crate))])
+		Rustc if crate.kind == Lib or crate.kind == SharedLib or crate.kind == ProcMacro => ([rustc_path].concat(compiled("link", lints)).concat(["-o", library_file(crate), source]), [Build.tree("library", library_place(crate))])
 		Rustc => ([rustc_path].concat(compiled("link", lints)).concat(["-o", Build.output_path(crate.output), source]), [Build.output(crate.output, crate.output)])
 		Clippy(levels) => (logged(["/usr/local/bin/clippy-driver"].concat(compiled("metadata", levels.concat(own.map(|{ checks, .. }| checks).join()))).concat(["--out-dir", "/tmp", source])), [Build.output("log", "log")])
 		Rustdoc => (logged(["/usr/local/bin/rustdoc", "--test", "--crate-type", "lib"].concat(common).concat([linker].concat(crate.lto).map(|option| "-C${option}")).append(source)), [Build.output("log", "log")])
@@ -1015,7 +1218,7 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 		toolchain,
 		argv,
 		env: tool_env.append({ name: "CARGO_CRATE_NAME", value: crate.name }).concat(package_env(crate)).concat(if (crate.kind == Bin) [{ name: "CARGO_BIN_NAME", value: unit.target.name }] else []).concat(out_directory(runs)).concat(own.map(|asked| asked.env).join()),
-		inputs: crate.sources.concat(kind_inputs).concat(linked.map(|library| Artifact({ producer: library.task, output: "library", path: library_place(library), overlay: Bool.False }))).concat(script_outputs(runs.concat(inherited))),
+		inputs: crate.sources.concat(kind_inputs).concat(std_input(crate.target)).concat(linked.map(|library| Artifact({ producer: library.task, output: "library", path: library_place(library), overlay: Bool.False }))).concat(script_outputs(runs.concat(inherited))),
 		outputs,
 	})
 }

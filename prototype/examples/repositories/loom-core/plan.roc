@@ -33,6 +33,21 @@ analyze = dart.and_then(
 	),
 )
 
+# The library that the Android app loads, for the CPUs that CI builds.
+android = |name, cpu| Build.target(
+	{ name: "//android:${name}", group: "android", outputs: ["library"] },
+	Cargo.android({
+		name: bridge.name,
+		root: bridge.root,
+		sources: bridge.sources,
+		member: bridge.member,
+		features: bridge.features,
+		cpu,
+		api: 24,
+		ndk: { release: "r28c", sha256: "dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f" },
+	}).and_then(|graph| Cargo.compile(graph.root)),
+)
+
 check = |name, build| Build.target({ name: "//rust:${name}", group: "rust", outputs: [] }, build)
 
 plan = [
@@ -42,4 +57,6 @@ plan = [
 	check("bridge-format", Cargo.format(bridge)),
 	check("bridge-clippy", Cargo.clippy(bridge)),
 	Build.target({ name: "//lints", group: "dart", outputs: ["log"] }, analyze),
+	android("arm64", Arm64),
+	android("x64", X64),
 ]

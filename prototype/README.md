@@ -357,6 +357,28 @@ together, while macros and build scripts stay out of it.
 `Cargo.unit_graph` names the crate it refuses when a build uses a git dependency
 or another registry.
 
+`Cargo.android` plans a member's shared library for a phone's CPU:
+
+```roc
+bridge = Cargo.android({
+	name: "//bridge",
+	root: "rust",
+	sources: ["src"],
+	member: "bridge",
+	features: [],
+	cpu: Arm64,
+	api: 24,
+	ndk: { release: "r28c", sha256: "dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f" },
+}).and_then(|graph| Cargo.compile(graph.root))
+```
+
+The library needs the crate type `cdylib`, and the output `library` is a directory
+that holds it. `cpu` is `Arm64` or `X64`, and `api` is the oldest Android API level
+that it runs on. Zig compiles the C code, and only the C library comes from the
+NDK, a download of about 700 MB. Libraries for both CPUs share the macros and
+build scripts. These builds need Linux, because Six on Windows gives actions no
+file that large.
+
 `Cargo.test`, `Cargo.clippy` and `Cargo.format` check one package the way
 `cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` do:
 
