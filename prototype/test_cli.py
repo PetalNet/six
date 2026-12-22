@@ -329,6 +329,44 @@ fi
         self.assertIn('IncompleteInstall', self.cli('build', code=1))
         self.assertFalse((self.out / 'six-configure').exists())
 
+    def test_plan_platform(self):
+        # A platform runs outside the sandbox, so only Six's own may configure a plan.
+        repo = self.work / 'elsewhere'
+        shutil.copytree(self.work / 'platform', repo / 'evil')
+        shutil.copytree(self.work / 'platform', repo / 'platform')
+        plan = repo / 'plan.roc'
+        own = 'app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }'
+        body = '\n\nimport pf.Build\n\nplan = [Build.group("//all", "runtime", [])]\n'
+        for header in (
+            own.replace('.out/platform', 'evil'),
+            own.replace('.out/platform/main.roc', 'https://127.0.0.1:1/evil.tar.zst'),
+            own.replace('".out/platform/main.roc"', 'echo'),
+            own.replace('.out', '\\u(2e)out'),
+            own.replace('pf:', 'evil: platform "evil/main.roc", pf:'),
+            own.replace('roc:', 'evil: platform "evil/main.roc", roc:'),
+            f'# {own}\n' + own.replace('.out/platform', 'evil'),
+            f'main! = |_| Ok({{}})\n# {own}',
+        ):
+            plan.write_text(header + body)
+            self.assertIn('ForeignPlatform', self.cli('build', cwd=repo, code=1), header)
+            self.assertFalse((repo / '.out/six-configure').exists(), header)
+
+        # Its own platform goes by content, both in a checkout and in .out.
+        with (repo / 'platform/Host.roc').open('a') as file:
+            file.write('# changed\n')
+        shutil.copy(ROOT / 'bootstrap.lock', repo)
+        plan.write_text(own.replace('.out/', '') + body)
+        log = self.cli('build', cwd=repo, code=1)
+        self.assertIn('platform/Host.roc is not the one this six was built with', log)
+        self.assertFalse((repo / '.out/six-configure').exists())
+        plan.write_text(f'# A comment.\n{own}{body}')
+        self.cli('build', cwd=repo)
+        for name in ('Host.roc', 'targets/x64musl/libhost.a'):
+            installed = repo / '.out/platform' / name
+            installed.write_bytes(b'altered')
+            self.cli('build', cwd=repo)
+            self.assertEqual(installed.read_bytes(), (ROOT / 'platform' / name).read_bytes())
+
     def test_artifact_bytes(self):
         self.serve()
         self.assertEqual(self.cli('build').count('building //app:'), 2)

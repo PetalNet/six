@@ -2,8 +2,11 @@
 
 Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
 The same plan builds [local packages](six.json) that discover dependencies at build time.
-Use a trusted checkout on a local filesystem with Linux user namespaces,
-`flock`, and atomic directory rename. The executor and server share a store.
+Use it on a local filesystem with Linux user namespaces, `flock`, and atomic
+directory rename. The executor and server share a store.
+
+**Build only repositories that you trust.** Actions run in a sandbox, but a
+repository can still [run code on your machine](#trust-and-limits).
 
 Install Bash, bubblewrap (`bwrap`), curl, GNU tar, xz, zstd, coreutils,
 `cmp` and `flock`. No system Zig or Roc is required. The checks also use
@@ -823,8 +826,9 @@ Roc allocator checks for leaks on every configuration.
 
 Following the configurer/maker split from the
 [June 30 Zig devlog](https://ziglang.org/devlog/2026/#2026-06-30), every build
-goes through the [executor](executor.zig). It verifies the installed link inputs,
-runs the pinned `roc build` on `plan.roc`, then runs `.out/six-configure .out/plan.json`.
+goes through the [executor](executor.zig). It checks that the plan uses
+[Six's own platform](#trust-and-limits), runs the pinned `roc build` on
+`plan.roc`, then runs `.out/six-configure .out/plan.json`.
 The configurer writes the host's Zig-owned copies of the plan to that file, copied
 before the Roc values are released; the Roc app never encodes anything, and the
 configurer's stdout and stderr stay human-facing, forwarded with Roc's
@@ -945,6 +949,17 @@ count toward the 64 MiB limit. They can add entries beside them, such as
 `node_modules/.cache`. Six does not hash a stored tree again on later builds.
 
 ## Trust and limits
+
+A Roc platform can do anything on the host, and Six compiles and runs `plan.roc`
+outside the sandbox. So before it runs Roc, Six reads the plan's `app` header and
+refuses every platform but its own, `.out/platform/main.roc`, which it writes again for
+each build. Six's checkout names `platform/main.roc` instead, and each file there must
+match the copy inside `six`. After editing the platform, run `bash run.sh`.
+
+That check does not make an untrusted repository safe to build. A repository can
+supply its own toolchain lock, and Six runs the `install.sh` of a generic `.tar.xz`
+in it outside the sandbox. Six also trusts what it finds in `.out`, including unpacked
+compilers, so a repository must not come with one.
 
 The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and

@@ -175,39 +175,101 @@ fn succeeded(term: std.process.Child.Term) bool {
     return term == .exited and term.exited == 0;
 }
 
-// The installer publishes this receipt last. Check both CPU variants even
-// when the current CPU only selects one, since the self-build consumes both.
-fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
-    const cwd = std.Io.Dir.cwd();
-    const receipt = try cwd.readFileAlloc(io, ".out/link.sha256", allocator, .limited(2048));
-    var lines = std.mem.tokenizeScalar(u8, receipt, '\n');
-    const files = [_][]const u8{
-        "bootstrap.lock",
-        "platform/targets/x64musl/rcrt1.o",
-        "platform/targets/x64musl/libc.a",
-        "platform/targets/x64musl/libhost.a",
-        "platform/targets/x64v1musl/rcrt1.o",
-        "platform/targets/x64v1musl/libc.a",
-        "platform/targets/x64v1musl/libhost.a",
-    };
-    for (files) |path| {
-        const line = lines.next() orelse return error.IncompleteInstall;
-        if (line.len < 66 or !std.mem.eql(u8, line[66..], path)) return error.IncompleteInstall;
-        const bytes = try cwd.readFileAlloc(io, path, std.heap.page_allocator, .limited(16 * 1024 * 1024));
-        defer std.heap.page_allocator.free(bytes);
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-        if (!std.mem.eql(u8, line[0..64], &std.fmt.bytesToHex(digest, .lower))) return error.IncompleteInstall;
+/// The platform path in plan.roc's header, or null for a header in any other
+/// form than Roc's `app [plan] { pf: platform "PATH", name: "PACKAGE" }`. Roc
+/// itself refuses a package whose platform differs from the app's.
+fn planPlatform(source: []const u8) ?[]const u8 {
+    var rest = source;
+    if (!std.mem.eql(u8, headerToken(&rest), "app")) return null;
+    if (!std.mem.eql(u8, headerToken(&rest), "[")) return null;
+    while (true) {
+        const token = headerToken(&rest);
+        if (std.mem.eql(u8, token, "]")) break;
+        if (!std.mem.eql(u8, token, ",") and !isName(token)) return null;
     }
-    return std.fmt.allocPrint(allocator, ".out/toolchains/{s}/root", .{receipt[0..64]});
+    if (!std.mem.eql(u8, headerToken(&rest), "{")) return null;
+    var platform: ?[]const u8 = null;
+    while (true) {
+        const name = headerToken(&rest);
+        if (std.mem.eql(u8, name, "}")) return platform;
+        if (!isName(name) or !std.mem.eql(u8, headerToken(&rest), ":")) return null;
+        var value = headerToken(&rest);
+        const names_platform = std.mem.eql(u8, value, "platform");
+        if (names_platform) value = headerToken(&rest);
+        if (value.len < 2 or value[0] != '"') return null;
+        if (names_platform) {
+            if (platform != null) return null;
+            platform = value[1 .. value.len - 1];
+        }
+        const end = headerToken(&rest);
+        if (std.mem.eql(u8, end, "}")) return platform;
+        if (!std.mem.eql(u8, end, ",")) return null;
+    }
+}
+
+fn isName(token: []const u8) bool {
+    return token.len > 0 and (std.ascii.isAlphanumeric(token[0]) or token[0] == '_');
+}
+
+/// Takes the next name, plain string or punctuation mark, skipping comments.
+/// Empty at the end, and for a string with an escape or a line break.
+fn headerToken(rest: *[]const u8) []const u8 {
+    while (true) {
+        rest.* = std.mem.trimStart(u8, rest.*, " \t\r\n");
+        if (!std.mem.startsWith(u8, rest.*, "#")) break;
+        rest.* = rest.*[std.mem.findScalar(u8, rest.*, '\n') orelse rest.len ..];
+    }
+    const text = rest.*;
+    if (text.len == 0) return "";
+    var len: usize = 1;
+    if (text[0] == '"') {
+        len = 1 + (std.mem.findAny(u8, text[1..], "\"\\\n") orelse return "");
+        if (text[len] != '"') return "";
+        len += 1;
+    } else if (isName(text)) {
+        while (len < text.len and (isName(text[len..]) or text[len] == '!')) len += 1;
+    }
+    rest.* = text[len..];
+    return text[0..len];
+}
+
+const platform_files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc" };
+const musl = if (arm) "arm64musl" else "x64musl";
+const host_library = @embedFile("platform/targets/" ++ musl ++ "/libhost.a");
+
+/// Checks that `platform` is this executor's own platform, for the plan in
+/// Six's checkout. Returns the directory of the pinned compiler. Both CPU
+/// variants count, since the self-build consumes both.
+fn checkoutPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
+    const lock = @embedFile("bootstrap.lock");
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(lock, &digest, .{});
+    const tools = try std.fmt.allocPrint(a, ".out/toolchains/{s}/root", .{std.fmt.bytesToHex(digest, .lower)});
+    try expectOwn(io, a, log, "bootstrap.lock", lock);
+    inline for (platform_files) |name| try expectOwn(io, a, log, "platform/" ++ name, @embedFile("platform/" ++ name));
+    for ([_][]const u8{ "x64musl", "x64v1musl" }) |target| {
+        try expectOwn(io, a, log, try std.fmt.allocPrint(a, "platform/targets/{s}/libhost.a", .{target}), host_library);
+        for ([_][]const u8{ "rcrt1.o", "libc.a" }) |name| {
+            const pinned = std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/targets/x64musl/{s}", .{ tools, name }), a, .limited(16 * 1024 * 1024)) catch "";
+            try expectOwn(io, a, log, try std.fmt.allocPrint(a, "platform/targets/{s}/{s}", .{ target, name }), pinned);
+        }
+    }
+    return tools;
+}
+
+fn expectOwn(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, path: []const u8, own: []const u8) !void {
+    const found = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024)) catch "";
+    if (own.len > 0 and std.mem.eql(u8, found, own)) return;
+    try log.print("{s} is not the one this six was built with, so it will not run plan.roc. In Six's own checkout, stop the server and run bash run.sh.\n", .{path});
+    return error.IncompleteInstall;
 }
 
 /// Writes Six's Roc platform to `.out/platform`, for a plan.roc outside this
-/// checkout that names `.out/platform/main.roc`. Returns the directory of the
+/// checkout that names `.out/platform/main.roc`. Each build replaces whatever
+/// is there, so an altered copy never runs. Returns the directory of the
 /// pinned compiler, which for a Linux lock on Windows is relative to the WSL
 /// user's cache.
 fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
-    const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc" };
     const cwd = std.Io.Dir.cwd();
     const lock = if (windows and !use_wsl) blk: {
         if (arm) {
@@ -220,19 +282,9 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
     } else try engine.toolchainLock(io, a, log, "bootstrap.lock", engine.native);
     try engine.provision(io, a, log, lock);
     const pins = try cwd.readFileAlloc(io, lock, a, .limited(2048));
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(pins);
-    const tools = try std.fmt.allocPrint(a, ".out/toolchains/{s}/root", .{std.fmt.bytesToHex(hash.peek(), .lower)});
-    inline for (files) |name| hash.update(@embedFile("platform/" ++ name));
-    const musl = if (arm) "arm64musl" else "x64musl";
-    const host = @embedFile("platform/targets/" ++ musl ++ "/libhost.a");
-    hash.update(host);
-    if (windows and !arm) inline for (windows_libraries) |name| hash.update(@embedFile("platform/targets/x64mingw/" ++ name));
-    const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    const receipt = ".out/platform/.complete";
-    if (cwd.readFileAlloc(io, receipt, a, .limited(64 + 1))) |text| {
-        if (std.mem.eql(u8, text, &digest)) return tools;
-    } else |_| {}
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(pins, &digest, .{});
+    const tools = try std.fmt.allocPrint(a, ".out/toolchains/{s}/root", .{std.fmt.bytesToHex(digest, .lower)});
     try cwd.deleteTree(io, ".out/platform");
     inline for (if (arm) .{"arm64musl"} else .{ "x64musl", "x64v1musl" }) |target| {
         const dir = ".out/platform/targets/" ++ target;
@@ -240,15 +292,14 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
         // On Windows, `wsl_configure` links these from the toolchain in WSL.
         if (!windows) for ([_][]const u8{ "rcrt1.o", "libc.a" }) |name|
             try cwd.copyFile(try std.fmt.allocPrint(a, "{s}/targets/{s}/{s}", .{ tools, musl, name }), cwd, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }), io, .{});
-        try cwd.writeFile(io, .{ .sub_path = dir ++ "/libhost.a", .data = host });
+        try cwd.writeFile(io, .{ .sub_path = dir ++ "/libhost.a", .data = host_library });
     }
     if (windows and !arm) {
         const dir = ".out/platform/targets/x64mingw";
         try cwd.createDirPath(io, dir);
         inline for (windows_libraries) |name| try cwd.writeFile(io, .{ .sub_path = dir ++ "/" ++ name, .data = @embedFile("platform/targets/x64mingw/" ++ name) });
     }
-    inline for (files) |name| try cwd.writeFile(io, .{ .sub_path = ".out/platform/" ++ name, .data = @embedFile("platform/" ++ name) });
-    try cwd.writeFile(io, .{ .sub_path = receipt, .data = &digest });
+    inline for (platform_files) |name| try cwd.writeFile(io, .{ .sub_path = ".out/platform/" ++ name, .data = @embedFile("platform/" ++ name) });
     return tools;
 }
 
@@ -271,9 +322,18 @@ const wsl_configure =
 /// actions are sandboxed.
 fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]engine.Task {
     const cwd = std.Io.Dir.cwd();
-    const tools = if (!try exists(io, "platform/main.roc")) try installPlatform(io, allocator, log) else installedCompiler(io, allocator) catch |err| {
-        try log.print("Invalid bootstrap installation ({s}); stop the server and run bash run.sh\n", .{@errorName(err)});
-        return error.IncompleteInstall;
+    // Configuring runs the platform's host code outside the sandbox, so only
+    // Six's own platform may take part.
+    const platform = planPlatform(try cwd.readFileAlloc(io, "plan.roc", allocator, .limited(max_plan_bytes))) orelse "";
+    const tools = if (std.mem.eql(u8, platform, ".out/platform/main.roc"))
+        try installPlatform(io, allocator, log)
+    else if (std.mem.eql(u8, platform, "platform/main.roc")) blk: {
+        // This checkout's own plan needs what run.sh installs on x86-64 Linux.
+        if (windows or arm) return error.UnsupportedRocHost;
+        break :blk try checkoutPlatform(io, allocator, log);
+    } else {
+        try log.writeAll("plan.roc must start with Six's own platform, because a platform runs outside the sandbox:\napp [plan] { pf: platform \".out/platform/main.roc\", roc: \"0.1.0\" }\n");
+        return error.ForeignPlatform;
     };
     // The default, --opt=speed, spends seconds optimizing milliseconds of work.
     const compile = [_][]const u8{ try std.fmt.allocPrint(allocator, if (windows) "{s}/roc.exe" else "{s}/roc", .{tools}), "build", "plan.roc", "--opt=dev", "--output=" ++ configurer_path };
@@ -365,11 +425,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build, .pin => {
-            if (windows) {
-                // This checkout's own plan needs what run.sh installs on Linux.
-                if (try exists(io, "platform/main.roc")) return error.UnsupportedRocHost;
-                try engine.loadTracked(io, scratch);
-            }
+            if (windows) try engine.loadTracked(io, scratch);
             // Plans read their pins, so even a first run needs the file.
             if (kind == .pin) {
                 const file = group[0 .. std.mem.findScalar(u8, group, '\n') orelse return error.BadRequest];
