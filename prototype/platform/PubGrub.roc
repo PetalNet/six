@@ -453,6 +453,19 @@ expect solved(
 	["a 1.0.0: b ^1.0.0", "a 1.1.0: b ^2.0.0", "b 1.0.0", "b 1.4.0", "b 2.0.0", "c 1.0.0: b ^1.0.0"],
 ) == Ok(Set.from_list(["a 1.0.0", "b 1.4.0", "c 1.0.0"]))
 
+# The newest that every requirement allows, however releases are listed, and
+# comparing numbers: 1.10.0 is newer than 1.9.0.
+expect solved(
+	"a ^1.0.0, b ^1.0.0, d ^1.0.0",
+	["c 1.9.0", "c 1.10.0", "c 2.0.0", "c 1.2.0", "a 1.0.0", "a 1.2.0: c ^1.0.0", "a 1.1.0", "b 1.0.0: c ^1.3.0", "d 1.0.0: e ^1.0.0", "d 1.3.0: e 1.4.0", "e 1.4.0", "e 1.5.0"],
+) == Ok(Set.from_list(["a 1.2.0", "b 1.0.0", "c 1.10.0", "d 1.3.0", "e 1.4.0"]))
+
+# An older release of `a`, which has to give way, leaves the others at their newest.
+expect solved(
+	"a ^1.0.0, b ^1.0.0, c ^1.0.0",
+	["a 1.0.0: d ^1.0.0", "a 1.1.0: d ^1.0.0", "a 1.2.0: d ^2.0.0", "b 1.0.0", "b 1.1.0: d ^1.1.0", "c 1.0.0: d 1.1.0", "c 1.1.0: d ^1.0.0", "d 1.1.0", "d 1.2.0", "d 2.0.0"],
+) == Ok(Set.from_list(["a 1.1.0", "b 1.1.0", "c 1.1.0", "d 1.2.0"]))
+
 # A package that only a rejected release needs is left out.
 expect solved("a ^1.0.0", ["a 1.0.0", "a 1.1.0: b 1.0.0, c 1.0.0", "b 1.0.0: c 2.0.0", "c 1.0.0", "c 2.0.0"]) == Ok(Set.from_list(["a 1.0.0"]))
 
