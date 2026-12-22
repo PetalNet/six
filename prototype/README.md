@@ -46,7 +46,17 @@ $ six build
 0 run, 2 cached, 0.1 s
 ```
 
-If an action fails, its log follows. `six build GROUP -v` prints everything
+If an action fails, its log follows, and Six still finishes everything that does not
+need its result. The build ends with what failed and what never ran:
+
+```text
+failed app:server: BuildFailed
+skipped app:test: needs app:server
+six: BuildFailed
+```
+
+`six build GROUP --fail-fast` starts nothing more after the first failure instead, and
+only waits for what is already running. `six build GROUP -v` prints everything
 instead: Roc's messages, the build order, cache hits and the log of each action.
 `six` on its own lists the groups that you can build.
 
@@ -991,7 +1001,7 @@ one-shot build waits for it, and `six serve` refuses to start while it is held.
 The kernel releases the lock when its holder dies, so after a crash the next
 `six build` can proceed. `six serve` replaces any stale socket.
 
-The server creates the Unix socket with mode 0600 and checks the `SXR2`
+The server creates the Unix socket with mode 0600 and checks the `SXR5`
 protocol version. Each incoming request and each outgoing frame has a two-second
 transfer deadline. Groups are limited to 4 KiB and plans to 16 MiB. The server
 handles one request at a time. A running compiler or action has no wall-clock
@@ -1024,8 +1034,7 @@ eight by default. Set `SIX_JOBS` to a number from 1 through 256 to override
 that limit. For a persistent executor, set it when starting `six serve` and
 check the limit with `six status`. Each action has separate input snapshots
 and logs. The executor prints each log on completion
-and serializes publication. After a failure it drains active workers without
-starting more actions. For each action, bubblewrap mounts the pinned toolchain tree
+and serializes publication. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
 runs the declared command. Every action sees user and group 1000, the host name

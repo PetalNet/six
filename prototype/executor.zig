@@ -19,11 +19,11 @@ const configurer_path = ".out/six-configure";
 const configure_log_path = ".out/configure.log";
 const plan_path = ".out/plan.json";
 const magic = "SXR";
-const version = "4";
+const version = "5";
 const max_group_bytes = 4096;
 const max_plan_bytes = 16 * 1024 * 1024;
 
-/// Request: magic, ASCII version, kind, whether to send the whole log, u32 group length, group. Response: frames of tag +
+/// Request: magic, ASCII version, kind, options, u32 group length, group. Response: frames of tag +
 /// u32 length + bytes: 'L' log text, then one 'E' frame with the i32 status.
 const Kind = enum(u8) {
     build = 'B',
@@ -36,9 +36,16 @@ const Kind = enum(u8) {
     ci = 'C',
 };
 
+const Options = packed struct(u8) {
+    /// Send the whole log instead of results.
+    verbose: bool = false,
+    fail_fast: bool = false,
+    _: u6 = 0,
+};
+
 /// Sends one request to a server and streams its log to `out`. Returns null
 /// when no server accepts connections (absent or stale socket).
-fn request(io: std.Io, kind: Kind, verbose: bool, group: []const u8, out: *std.Io.Writer) !?i32 {
+fn request(io: std.Io, kind: Kind, options: Options, group: []const u8, out: *std.Io.Writer) !?i32 {
     if (group.len > max_group_bytes) return error.BadRequest;
     const address = try std.Io.net.UnixAddress.init(socket_path);
     const stream = address.connect(io) catch |err| switch (err) {
@@ -50,7 +57,7 @@ fn request(io: std.Io, kind: Kind, verbose: bool, group: []const u8, out: *std.I
     var w = std.Io.Writer.fixed(&write_buffer);
     try w.writeAll(magic ++ version);
     try w.writeByte(@backingInt(kind));
-    try w.writeByte(@intFromBool(verbose));
+    try w.writeByte(@bitCast(options));
     try w.writeInt(u32, @intCast(group.len), .little);
     try w.writeAll(group);
     const tx = Transfer.start(io, stream.socket.handle);
@@ -452,7 +459,7 @@ fn replace(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state
     });
 }
 
-fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, group: []const u8, log: *std.Io.Writer, brief: ?engine.Brief) !void {
+fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer, brief: ?engine.Brief) !void {
     const start = std.Io.Timestamp.now(io, .awake);
     const pid = if (windows) 0 else linux.getpid();
     switch (kind) {
@@ -491,24 +498,24 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
     }
     errdefer state.failed += 1;
     if (kind != .pin) {
-        try engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group, null, brief);
+        try engine.build(io, scratch, log, &stats, &state.plan.?, group, brief, .{ .jobs = state.jobs, .fail_fast = options.fail_fast });
         if (brief) |b| try b.out.print("{d} run, {d} cached, {d:.1} s\n", .{ stats.misses, stats.hits, engine.secondsSince(io, start) });
         return;
     }
     const file, const selected = std.mem.cutScalar(u8, group, '\n') orelse return error.BadRequest;
-    return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, selected, file, null);
+    return engine.build(io, scratch, log, &stats, &state.plan.?, selected, null, .{ .jobs = state.jobs, .pins = file });
 }
 
 /// Runs one request against `state`, logging errors; returns the exit status.
-fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, verbose: bool, group: []const u8, log: *std.Io.Writer) i32 {
+fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer) i32 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     state.requests += 1;
     var code: i32 = 0;
     var detail: std.Io.Writer.Allocating = .init(gpa);
     defer detail.deinit();
-    const brief: ?engine.Brief = if (verbose) null else .{ .out = log, .detail = &detail };
-    run(io, gpa, arena.allocator(), state, kind, group, if (verbose) log else &detail.writer, brief) catch |err| {
+    const brief: ?engine.Brief = if (options.verbose) null else .{ .out = log, .detail = &detail };
+    run(io, gpa, arena.allocator(), state, kind, options, group, if (options.verbose) log else &detail.writer, brief) catch |err| {
         log.writeAll(detail.written()) catch {};
         log.print("six: {s}\n", .{@errorName(err)}) catch {};
         code = 1;
@@ -542,7 +549,7 @@ fn handle(io: std.Io, gpa: std.mem.Allocator, state: *State, stream: std.Io.net.
     if (group_length > group_buffer.len) return error.BadRequest;
     const group = group_buffer[0..group_length];
     try input.all(.receive, group);
-    const code = runLogged(io, gpa, state, kind, header[1] != 0, group, &frames.interface);
+    const code = runLogged(io, gpa, state, kind, @bitCast(header[1]), group, &frames.interface);
     frames.finish(code);
     std.debug.print("six: {s} request{s}{s} -> {d}\n", .{
         @tagName(kind), if (group.len > 0) " " else "", group, code,
@@ -676,8 +683,12 @@ fn isEvent(name: []const u8, values: []const [:0]const u8) bool {
 }
 
 fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env: std.process.Environ) !u8 {
-    const long = given.len > 2 and (std.mem.eql(u8, given[1], "build") or std.mem.eql(u8, given[1], "ci")) and std.mem.eql(u8, given[given.len - 1], "-v");
-    const args = given[0 .. given.len - @intFromBool(long)];
+    var options: Options = .{};
+    var args = given;
+    while (args.len > 2 and (std.mem.eql(u8, args[1], "build") or std.mem.eql(u8, args[1], "ci"))) : (args.len -= 1) {
+        const last = args[args.len - 1];
+        if (std.mem.eql(u8, last, "-v")) options.verbose = true else if (std.mem.eql(u8, last, "--fail-fast")) options.fail_fast = true else break;
+    }
     const name = if (args.len >= 2) args[1] else "";
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
         if (windows) return error.ServerUnavailableOnWindows;
@@ -698,10 +709,10 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     else if (std.mem.eql(u8, name, "ci") and args.len >= 3 and isEvent(args[2], args[3..]))
         .ci
     else {
-        std.debug.print("usage: six | build [GROUP] [-v] | ci push BRANCH|pull_request|schedule CRON [-v] | pin FILE [GROUP] | serve | status | stop\n", .{});
+        std.debug.print("usage: six | build [GROUP] [-v] [--fail-fast] | ci push BRANCH|pull_request|schedule CRON [-v] [--fail-fast] | pin FILE [GROUP] | serve | status | stop\n", .{});
         return 2;
     };
-    const verbose = long or (kind != .build and kind != .ci and kind != .list);
+    if (kind != .build and kind != .ci and kind != .list) options.verbose = true;
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
     var request_buffer: [max_group_bytes]u8 = undefined;
@@ -718,7 +729,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     var waiting = false;
     const lock = while (true) {
         if (!windows) {
-            if (try request(io, kind, verbose, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
+            if (try request(io, kind, options, group, &stdout.interface)) |status| return @intCast(@min(@max(status, 0), 255));
         }
         if (kind == .status or kind == .stop) {
             std.debug.print("six: no executor serving {s}\n", .{socket_path});
@@ -734,7 +745,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     try engine.openCache(io, std.heap.page_allocator, env);
     var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
-    return @intCast(runLogged(io, gpa, &state, kind, verbose, group, &stdout.interface));
+    return @intCast(runLogged(io, gpa, &state, kind, options, group, &stdout.interface));
 }
 
 pub fn main(init: std.process.Init.Minimal) !u8 {

@@ -1980,17 +1980,27 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
     return plan;
 }
 
+pub const Options = struct {
+    jobs: usize,
+    /// Start nothing more after a failure.
+    fail_fast: bool = false,
+    /// The file that gains the pins it lacks.
+    pins: ?[]const u8 = null,
+};
+
 /// Builds the selected group from an analyzed plan. Downloads without a pin
-/// fail, unless they lack one in the file `pins`, which then gains it.
-pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, jobs: usize, plan: *const Plan, group: []const u8, pins: ?[]const u8, brief: ?Brief) !void {
+/// fail, unless they lack one in the file `pins`, which then gains it. After a
+/// failure, tasks that do not need the failed one still run.
+pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8, brief: ?Brief, options: Options) !void {
     const dynamic = for (plan.tasks) |task| {
         if (task.chooses) break true;
     } else false;
     const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
-    var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, jobs);
+    var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, options.jobs);
     defer scheduler.deinit();
+    scheduler.fail_fast = options.fail_fast;
     scheduler.brief = brief;
-    for (scheduler.jobs) |*job| job.pins = pins;
+    for (scheduler.jobs) |*job| job.pins = options.pins;
     var graph: Graph = .{ .a = allocator, .scheduler = &scheduler, .tasks = try .initCapacity(allocator, capacity) };
     graph.tasks.appendSliceAssumeCapacity(plan.tasks);
     for (scheduler.nodes[0..plan.tasks.len], 0..) |*node, i| node.deps = plan.edges[plan.offsets[i]..plan.offsets[i + 1]];
@@ -2014,7 +2024,11 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         return error.UnknownGroup;
     }
     while (try scheduler.next(graph.tasks.items)) |i| {
-        if (graph.tasks.items[i].chooses) try graph.expand(@intCast(i));
+        if (graph.tasks.items[i].chooses) graph.expand(@intCast(i)) catch |err| try scheduler.fail(graph.tasks.items, i, err);
+    }
+    if (scheduler.failed) {
+        try scheduler.reportFailures(if (brief) |b| b.out else log, graph.tasks.items);
+        return error.BuildFailed;
     }
     if (brief) |b| try scheduler.report(b.out, graph.tasks.items, plan.tasks.len, group);
 }
@@ -2210,6 +2224,9 @@ pub const Scheduler = struct {
         deps: []const u32 = &.{},
         active: bool = false,
         done: bool = false,
+        failure: ?anyerror = null,
+        /// A failed task that this one needs, directly or not.
+        blocker: ?usize = null,
         remaining: usize = 0,
         consumers: std.ArrayList(usize) = .empty,
         /// The task whose outputs stand in for this one's, once chosen.
@@ -2228,6 +2245,8 @@ pub const Scheduler = struct {
     head: usize = 0,
     jobs: []Job,
     running: usize = 0,
+    fail_fast: bool = false,
+    failed: bool = false,
 
     pub fn init(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, capacity: usize, limit: usize) !Scheduler {
         const results = try a.alloc(?Built, capacity);
@@ -2251,12 +2270,7 @@ pub const Scheduler = struct {
     }
 
     pub fn deinit(self: *Scheduler) void {
-        // The log ends with the step that failed, not those still running.
-        const brief = self.brief;
-        self.brief = null;
-        const kept = if (brief) |b| b.detail.written().len else 0;
-        defer if (brief) |b| b.detail.shrinkRetainingCapacity(kept);
-        while (self.running != 0) _ = self.finish(&.{}) catch continue;
+        while (self.running != 0) : (self.running -= 1) _ = self.workers.await() catch unreachable;
         self.workers.group.await(self.io) catch unreachable;
         for (self.jobs) |*job| job.arena.deinit();
     }
@@ -2280,6 +2294,7 @@ pub const Scheduler = struct {
             try self.activate(tasks, dep);
             try child.consumers.append(self.allocator, i);
             node.remaining += 1;
+            if (node.blocker == null) node.blocker = if (child.failure != null) dep else child.blocker;
         }
         if (node.remaining == 0) self.ready.appendAssumeCapacity(i);
         const w = self.log;
@@ -2338,6 +2353,8 @@ pub const Scheduler = struct {
         if (target.done) return self.ready.appendAssumeCapacity(i);
         try target.consumers.append(self.allocator, i);
         node.remaining = 1;
+        node.blocker = if (target.failure != null) result else target.blocker;
+        if (node.blocker) |failure| try self.skip(i, failure);
     }
 
     fn complete(self: *Scheduler, i: usize) void {
@@ -2351,27 +2368,70 @@ pub const Scheduler = struct {
 
     pub fn next(self: *Scheduler, tasks: []const Task) !?usize {
         try self.log.flush();
-        while (self.head < self.ready.items.len and self.running < self.jobs.len) {
-            const i = self.ready.items[self.head];
-            self.head += 1;
-            if (self.nodes[i].result) |result| self.results[i] = self.results[result];
-            if ((tasks[i].action == null and tasks[i].fetch == null) or self.nodes[i].result != null) {
-                self.complete(i);
-                continue;
+        while (true) {
+            while (!(self.failed and self.fail_fast) and self.head < self.ready.items.len and self.running < self.jobs.len) {
+                const i = self.ready.items[self.head];
+                self.head += 1;
+                if (self.nodes[i].result) |result| self.results[i] = self.results[result];
+                if ((tasks[i].action == null and tasks[i].fetch == null) or self.nodes[i].result != null) {
+                    self.complete(i);
+                    continue;
+                }
+                const job = for (self.jobs) |*slot| {
+                    if (!slot.busy) break slot;
+                } else unreachable;
+                job.index = i;
+                try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, self.nodes[i].deps, self.results });
+                job.busy = true;
+                self.running += 1;
             }
-            const job = for (self.jobs) |*slot| {
-                if (!slot.busy) break slot;
-            } else unreachable;
-            job.index = i;
-            try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, self.nodes[i].deps, self.results });
-            job.busy = true;
-            self.running += 1;
+            // A failed task completes nothing, so wait for another.
+            if (self.running == 0) return null;
+            if (try self.finish(tasks)) |i| return i;
         }
-        if (self.running == 0) return null;
-        return try self.finish(tasks);
     }
 
-    fn finish(self: *Scheduler, tasks: []const Task) !usize {
+    /// Records that a task failed. Tasks that need it never become ready.
+    fn fail(self: *Scheduler, tasks: []const Task, i: usize, err: anyerror) !void {
+        self.failed = true;
+        self.nodes[i].failure = err;
+        try self.skip(i, i);
+        try self.log.print("{s} failed: {s}\n", .{ tasks[i].name, @errorName(err) });
+        if (self.brief) |b| {
+            try b.out.writeAll(b.detail.written());
+            try b.out.flush();
+            b.detail.clearRetainingCapacity();
+        }
+    }
+
+    /// Marks what waits for `i`, which `failure` keeps from finishing.
+    fn skip(self: *Scheduler, i: usize, failure: usize) !void {
+        for (self.nodes[i].consumers.items) |consumer| {
+            const node = &self.nodes[consumer];
+            if (node.blocker != null) continue;
+            node.blocker = failure;
+            try self.skip(consumer, failure);
+        }
+    }
+
+    /// Lists the failed tasks, then those that never ran because of them.
+    fn reportFailures(self: *Scheduler, out: *std.Io.Writer, tasks: []const Task) !void {
+        for (self.nodes[0..tasks.len], tasks) |node, task| {
+            if (node.failure) |err| try out.print("failed {s}: {s}\n", .{ std.mem.trimStart(u8, task.name, "/"), @errorName(err) });
+        }
+        var unstarted: usize = 0;
+        for (self.nodes[0..tasks.len], tasks) |node, task| {
+            // A group does no work, and a task with a result has already chosen it.
+            if (!node.active or node.done or node.failure != null or node.result != null) continue;
+            if (task.action == null and task.fetch == null) continue;
+            if (node.blocker) |failure| {
+                try out.print("skipped {s}: needs {s}\n", .{ std.mem.trimStart(u8, task.name, "/"), std.mem.trimStart(u8, tasks[failure].name, "/") });
+            } else unstarted += 1;
+        }
+        if (unstarted > 0) try out.print("{d} more did not start\n", .{unstarted});
+    }
+
+    fn finish(self: *Scheduler, tasks: []const Task) !?usize {
         const job = (try self.workers.await()).finished;
         self.running -= 1;
         job.busy = false;
@@ -2381,7 +2441,10 @@ pub const Scheduler = struct {
         if (self.brief) |b| b.detail.clearRetainingCapacity();
         try self.log.writeAll(job.output.written());
         try self.log.flush();
-        const built = try job.result;
+        const built = job.result catch |err| {
+            try self.fail(tasks, job.index, err);
+            return null;
+        };
         if (self.brief) |b| if (job.stats.misses > 0) {
             const task = tasks[job.index];
             if (task.fetch != null) {

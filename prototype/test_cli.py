@@ -327,6 +327,61 @@ fi
         env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='3')
         self.assertEqual(self.cli('build', 'all', env=env).count('building //t'), 8)
 
+    def test_failures(self):
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            sh = |name, group, script, inputs| Build.task(name, group, Run({
+                toolchain: "node.lock",
+                argv: ["/bin/sh", "-c", script],
+                env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                inputs,
+                outputs: [Build.output("text", "text")],
+            }))
+
+            ok = |name, inputs| sh(name, "x", "echo ${name} >/tmp/out/text", inputs)
+
+            after = |name, build| build.and_then(|built| ok(name, [Build.artifact(built, "text", "in")]))
+
+            broken = sh("//broken", "x", "echo first reason >&2; exit 1", [])
+
+            choose = |name, group, next| Build.target({ name, group, outputs: ["text"] }, ok("//data", []).and_then(|data| Build.read(data, "text", |text| Ok(text))).and_then(next))
+
+            plan : Plan
+            plan = {
+                outputs: [
+                    after("//top", after("//user", broken)).and_then(|top| Build.group("//all", "all", [top])),
+                    sh("//also-broken", "all", "echo second reason >&2; exit 1", []),
+                    choose("//refused", "all", |_| Build.fail("third reason")),
+                    after("//chosen-user", choose("//chosen", "x", |_| sh("//part", "x", "echo fourth reason >&2; exit 1", []))).and_then(|built| Build.group("//choices", "all", [built])),
+                    after("//fine-user", ok("//fine", [])).and_then(|built| Build.group("//last", "all", [built])),
+                ],
+            }
+            """))
+        env = dict(os.environ, SIX_JOBS='1')
+        for brief in (True, False):
+            shutil.rmtree(self.out / 'actions', ignore_errors=True)
+            log = self.cli('build', 'all', env=env, code=1, brief=brief)
+            for number in ('first', 'second', 'third', 'fourth'):
+                self.assertEqual(len(re.findall(f'^.*{number} reason$', log, re.M)), 1, log)
+            self.assertRegex(log, r'(?m)^  fine-user  \d' if brief else r'(?m)^building //fine-user ')
+            summary = log[log.index('\nfailed ') + 1:].splitlines()
+            refused = [line for line in summary if 'refused' in line]
+            self.assertEqual(len(refused), 1, log)
+            self.assertCountEqual([line for line in summary if line not in refused], [
+                'failed broken: BuildFailed', 'failed also-broken: BuildFailed', 'failed part: BuildFailed',
+                'skipped user: needs broken', 'skipped top: needs broken', 'skipped chosen-user: needs part', 'six: BuildFailed'])
+        # With one slot, nothing starts after the first failure.
+        for path in (self.out / 'actions').iterdir():
+            path.unlink()
+        log = self.cli('build', 'all', '--fail-fast', env=env, code=1)
+        self.assertIn('first reason', log)
+        self.assertNotIn('second reason', log)
+        self.assertTrue(log.endswith('did not start\nsix: BuildFailed\n'), log)
+
     def test_self_build(self):
         # Start with just the source and the user cache. run.sh
         # builds stage one in a disposable workspace, then stage two here.
