@@ -797,8 +797,9 @@ refused. Install scripts do not run.
 Six gives pnpm the directories and tarballs that `file:` and `link:` dependencies
 name, and pnpm packs or checks them itself. Editing one repeats the install, and
 then the scripts whose packages changed. A script also sees the directories that
-its member reaches through `link:`. Paths outside the workspace are refused, and
-so are symlinks inside those directories. List patch files in `config`.
+its member reaches through `link:`. Paths outside the workspace are refused.
+pnpm leaves symlinks out of the `file:` directories that it packs. List patch
+files in `config`.
 
 ### Any repository can have a plan
 
@@ -923,9 +924,11 @@ and outputs are regular files or directories of them, with at most 64 MiB of
 workspace and artifact input per action. Keys cover each file's relative path, bytes and owner
 execute bit; empty directories are dropped. An input may nest inside a
 directory input only where that directory has no files, such as downloads in an
-ignored `node_modules`. Workspace inputs and outputs must not contain symlinks or
-special files, so neither hashing nor collection follows a link into the host
-filesystem; manifest links exist only inside the sandbox.
+ignored `node_modules`. A symlink inside a source directory reaches the sandbox
+as the same symlink, and its key covers the link's text. Six never follows one:
+a link that leads outside the action's inputs dangles in the sandbox, and no
+input or output may sit beneath a link. A source that is itself a symlink, a
+special file, and on Windows any symlink, is an error.
 
 `Build.source_without` leaves out some of a directory's paths, and
 `Build.overlay` adds the files of an output directory among those that other
@@ -933,8 +936,8 @@ inputs put at the same path. Prefer these helpers to writing `Source`, `Artifact
 and `Output` records, which must state every field: `exclude`, `overlay`, and
 `tree`.
 
-`Build.tree` is the exception to the rule on symlinks. It keeps an output directory as the tool wrote it,
-including relative links, which Six records but never follows. Later actions key
+Outputs must not contain symlinks, except in `Build.tree`. It keeps an output
+directory as the tool wrote it, including relative links. Later actions key
 on the tree's digest and mount its entries read-only in place, so it does not
 count toward the 64 MiB limit. They can add entries beside them, such as
 `node_modules/.cache`. Six does not hash a stored tree again on later builds.

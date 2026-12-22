@@ -544,10 +544,10 @@ pub const Tree = struct {
     /// In byte order, with `/` separators. A file root has one empty path.
     files: []const File,
 
-    pub const File = struct { path: []const u8, executable: bool };
+    /// A symlink has its text in `link`, and nothing ever follows it.
+    pub const File = struct { path: []const u8, executable: bool, link: ?[]const u8 = null };
 
-    /// Symlinks and special files fail, so neither hashing, snapshots nor
-    /// publication follows a link out of the tree.
+    /// Special files fail, and so does a symlink as the root or on Windows.
     pub fn list(io: std.Io, allocator: std.mem.Allocator, path: []const u8, exclude: []const []const u8) !Tree {
         const stat = try statEntry(io, path);
         switch (stat.kind) {
@@ -573,6 +573,12 @@ pub const Tree = struct {
                     const exec = if (windows) windowsExecutable(io, entry.dir, entry.basename, try std.fmt.allocPrint(allocator, "{s}/{s}", .{ path, name })) else executable(info);
                     try files.append(allocator, .{ .path = name, .executable = exec });
                 },
+                .sym_link => {
+                    if (windows) return error.NonRegularFile;
+                    var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                    const length = try entry.dir.readLink(io, entry.basename, &target);
+                    try files.append(allocator, .{ .path = name, .executable = false, .link = try allocator.dupe(u8, target[0..length]) });
+                },
                 else => return error.NonRegularFile,
             }
         }
@@ -594,6 +600,14 @@ pub const Tree = struct {
         if (i == self.files.len) return false;
         const path = self.files[i].path;
         return std.mem.startsWith(u8, path, sub) and (path.len == sub.len or path[sub.len] == '/');
+    }
+
+    /// Whether `sub`, a path relative to the root, is a link or lies beneath one.
+    fn linked(self: Tree, sub: []const u8) bool {
+        for (self.files) |file| {
+            if (file.link != null and (std.mem.eql(u8, file.path, sub) or nested(file.path, sub))) return true;
+        }
+        return false;
     }
 
     pub fn join(self: Tree, allocator: std.mem.Allocator, root: []const u8, file: File) ![]const u8 {
@@ -721,6 +735,7 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []
         const tree = try Tree.list(io, allocator, built, &.{});
         if (tree.directory) try cwd.createDirPath(io, root);
         for (tree.files) |entry| {
+            if (entry.link != null) return error.NonRegularFile;
             const staged = try tree.join(allocator, root, entry);
             try copyFile(io, try tree.join(allocator, built, entry), staged, .{ .make_path = true });
             const file = try cwd.openFile(io, staged, .{ .mode = if (windows) .read_write else .read_only });
@@ -1071,6 +1086,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         hashBytes(&hash, if (tree.directory) "tree" else "file");
         hashBytes(&hash, &count);
         for (tree.files, blobs) |file, *blob| {
+            if (file.link) |target| {
+                blob.* = "";
+                hashBytes(&hash, file.path);
+                hashBytes(&hash, "link");
+                hashBytes(&hash, target);
+                continue;
+            }
             blob.* = try cwd.readFileAlloc(io, try tree.join(allocator, path, file), inputs.allocator(), .limited(remaining));
             remaining -= blob.len;
             hashBytes(&hash, file.path);
@@ -1101,12 +1123,18 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             }
             continue;
         };
-        if (!copy.directory or copy.holds(sub)) return error.OverlappingInputPath;
+        if (!copy.directory or copy.holds(sub) or copy.linked(sub)) return error.OverlappingInputPath;
     };
     for (action.outputs, 0..) |output, i| {
         try checkPath(output.name);
         try checkPath(output.path);
-        if (output.mount) |dir| try checkPath(dir);
+        if (output.mount) |dir| {
+            try checkPath(dir);
+            // Never create the output's directory through a source's link.
+            for (action.inputs, trees) |input, tree| if (tree) |copy| {
+                if (nested(input.path, dir) and copy.linked(dir[input.path.len + 1 ..])) return error.OverlappingInputPath;
+            };
+        }
         for ([_][]const u8{ ".complete", tree_digests }) |reserved| {
             if (std.mem.eql(u8, output.name, reserved) or nested(reserved, output.name)) return error.InvalidOutputName;
         }
@@ -1268,6 +1296,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         for (tree.files, blobs) |file, bytes| {
             const snapshot = try tree.join(allocator, source, file);
             if (std.fs.path.dirname(snapshot)) |parent| try cwd.createDirPath(io, parent);
+            if (file.link) |target| {
+                try cwd.symLink(io, target, snapshot, .{});
+                continue;
+            }
             const permissions: std.Io.File.Permissions = if (file.executable) .executable_file else .default_file;
             try writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
             if (!input.overlay or windows) continue;

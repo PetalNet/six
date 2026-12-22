@@ -465,7 +465,7 @@ bin_script = Str.join_with(
 		"mkdirSync(\"/tmp/out/files\");",
 		"for (const file of [...(typeof bin === \"string\" ? [bin] : Object.values(bin ?? {})), directories?.bin ?? []].flat().map(normalize)) {",
 		"  if (file.startsWith(\"..\") || !existsSync(join(member, file))) continue;",
-		"  cpSync(join(member, file), join(\"/tmp/out/files\", file), { recursive: true });",
+		"  cpSync(join(member, file), join(\"/tmp/out/files\", file), { recursive: true, dereference: true });",
 		"}",
 	],
 	"\n",

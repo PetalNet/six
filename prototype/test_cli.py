@@ -248,9 +248,6 @@ class Six(unittest.TestCase):
         self.assertIn('building app@1.0.0', self.cli('package', '--frozen', cwd=project))
         self.assertEqual(self.cli('package', '--frozen', cwd=project).count('cache hit '), 2)
 
-        (project / 'app/data/link').symlink_to('a.txt')
-        self.assertIn('NonRegularFile', self.cli('package', '--frozen', cwd=project, code=1))
-        (project / 'app/data/link').unlink()
         app['build']['sources'] = ['data', 'data/a.txt']
         (project / 'app/six.json').write_text(json.dumps(app))
         self.assertIn('OverlappingInputPath', self.cli('package', '--frozen', cwd=project, code=1))
@@ -1774,6 +1771,58 @@ fi
         self.assertIn('NonRegularFile', self.cli('build', 'escape', code=1))
         self.assertEqual((self.work / 'src/f1').read_text(), 'stale')
 
+    def test_source_links(self):
+        # A source's links reach the sandbox as links. Nothing on the host follows one.
+        host = self.work / 'host'
+        host.mkdir()
+        (host / 'secret').write_text('secret')
+        src = self.work / 'src'
+        (src / 'real').mkdir(parents=True)
+        (src / 'real/file').write_text('file')
+        links = {'in': 'real/file', 'dir': 'real', 'up': '../host', 'abs': str(host / 'secret'), 'gone': 'missing'}
+        for name, target in links.items():
+            (src / name).symlink_to(target)
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+
+            sh = |name, script, inputs, outputs| Build.task("//${name}", name, Run({
+                toolchain: "node.lock",
+                argv: ["/bin/sh", "-ec", script],
+                env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                inputs: [Build.source("src", "src")].concat(inputs),
+                outputs,
+            }))
+
+            text = [Build.output("text", "text")]
+
+            plan = [
+                sh("read", "cd src; { for l in in dir up abs gone; do readlink \\$l; done; cat in dir/file; cat up/secret abs gone 2>/dev/null || echo; } > /tmp/out/text", [], text),
+                sh("input", "touch /tmp/out/text", [Build.text("x", "src/up/written")], text),
+                sh("beside", "touch /tmp/out/text", [Build.source("plan.roc", "src/up/written")], text),
+                sh("output", "true", [], [Build.tree("tree", "src/up/tree")]),
+                sh("publish", "cp -r src /tmp/out/text", [], text),
+            ]
+            """))
+
+        def read():
+            log = self.cli('build', 'read')
+            return re.findall(r'^building (\S+)', log, re.M), (self.work / re.search(r'^(?:artifact|cache hit) //read(?:/text)?: (\S{75})', log, re.M)[1] / 'text').read_text()
+
+        self.assertEqual(read(), (['//read'], '\n'.join(links.values()) + '\nfilefile\n'))
+        # What a link names on the host is no input, but the link itself is.
+        (host / 'secret').write_text('edited')
+        self.assertEqual(read()[0], [])
+        (src / 'gone').unlink()
+        (src / 'gone').symlink_to('other')
+        ran, text = read()
+        self.assertEqual((ran, 'other' in text), (['//read'], True))
+        for group in ('input', 'beside', 'output'):
+            self.assertIn('OverlappingInputPath', self.cli('build', group, code=1))
+        self.assertIn('NonRegularFile', self.cli('build', 'publish', code=1))
+        self.assertEqual([path.name for path in host.iterdir()], ['secret'])
+
     def test_pnpm_workspace(self):
         # A repository with only a plan, where Six supplies its platform and locks.
         repo = self.work / 'elsewhere'
@@ -1868,7 +1917,7 @@ fi
             '.': {'name': 'root', 'packageManager': json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager'],
                   'scripts': {'all': 'cat packages/*/dist/out.txt'}},
             'packages/app': {'name': 'app', 'version': '1.0.0', 'dependencies': {'dir': 'file:../../vendor/dir', 'tool': 'workspace:*'},
-                             'scripts': {'build': 'mkdir dist && { tool; cat node_modules/dir/lib/a.txt $(realpath node_modules/dir)/../linked/note.txt; ls node_modules/dir; } > dist/out.txt'}},
+                             'scripts': {'build': 'mkdir dist && { tool; cat node_modules/dir/lib/a.txt $(realpath node_modules/dir)/../linked/alias.txt; ls node_modules/dir/lib; } > dist/out.txt'}},
             'packages/other': {'name': 'other', 'version': '1.0.0', 'dependencies': {'tar': 'file:../../vendor/tar.tgz', 'is-number': '6.0.0'},
                                'scripts': {'build': 'mkdir dist && { cat node_modules/tar/c.txt; head -1 node_modules/is-number/index.js; } > dist/out.txt'}},
             'packages/tool': {'name': 'tool', 'version': '1.0.0', 'bin': 'bin/tool.sh'},
@@ -1894,6 +1943,12 @@ fi
                 info = tarfile.TarInfo('package/' + name)
                 info.size = len(body)
                 tar.addfile(info, io.BytesIO(body))
+        # pnpm drops every link in a `file:` directory. A member keeps its own.
+        for name, target in {'in': 'a.txt', 'out': '../../linked/note.txt', 'abs': '/etc/passwd', 'gone': 'missing'}.items():
+            (repo / 'vendor/dir/lib' / name).symlink_to(target)
+        (repo / 'packages/tool/bin/tool.sh').rename(repo / 'packages/tool/tool.sh')
+        (repo / 'packages/tool/bin/tool.sh').symlink_to('../tool.sh')
+        (repo / 'vendor/linked/alias.txt').symlink_to('note.txt')
         (repo / 'vendor/tar.tgz').write_bytes(data.getvalue())
         sri = 'sha512-' + base64.b64encode(hashlib.sha512(data.getvalue()).digest()).decode()
         number = re.search(r'is-number@6.0.0:\n    resolution: (.*)', (ROOT / 'examples/pnpm/pnpm-lock.yaml').read_text())[1]
@@ -1984,7 +2039,7 @@ fi
             text = (repo / re.search(r'^(?:artifact|cache hit) //local:all(?:/log)?: (\S{75})', log, re.M)[1] / 'log').read_text()
             return set(re.findall(r'^building //local(\S+)', log, re.M)), text
 
-        self.assertEqual(build()[1], 'tool ran\na1\nl1\nlib\npackage.json\nc1\n// patched\n')
+        self.assertEqual(build()[1], 'tool ran\na1\nl1\na.txt\nc1\n// patched\n')
         # An edit that pnpm would not pack changes nothing after the install.
         (repo / 'vendor/dir/notes.txt').write_text('still not packed\n')
         self.assertEqual(build()[0], {':install'})
