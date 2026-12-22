@@ -65,20 +65,6 @@ Cargo := [].{
 	## Like `compile`, but also links `libraries` into the unit itself.
 	link : Unit, List(Linked) -> Build(Build.Built)
 	link = |unit, libraries| (unit.link)(libraries)
-
-	## Assembly that a program must include, as `path`, when its own C library is
-	## a newer musl and it links a Rust static library. Rust's standard library
-	## calls these names, which musl 1.2.4 stopped offering to linkers.
-	large_file_names : Str -> Build.Input
-	large_file_names = |path| Build.text(
-		Str.join_with(
-			["fstat", "fstatat", "ftruncate", "lseek", "lstat", "open", "pread", "pwrite", "readdir", "stat"].map(
-				|name| ".section .text.${name}64,\"ax\",@progbits\n.weak ${name}64\n.type ${name}64,@function\n${name}64:\n jmp ${name}\n",
-			).append(".section .note.GNU-stack,\"\",@progbits\n"),
-			"",
-		),
-		path,
-	)
 }
 
 plan_units : Cargo.Workspace, List(Str) -> Build(Cargo.UnitGraph)
@@ -221,7 +207,7 @@ Planned : {
 		opt_level : Str,
 		lto : Str,
 		codegen_units : Try(U32, [Null]),
-		debuginfo : Try(U32, [Null]),
+		debuginfo : Str,
 		debug_assertions : Bool,
 		overflow_checks : Bool,
 		panic : Str,
@@ -235,6 +221,11 @@ Nullable : Try(Str, [Null])
 
 Package : {
 	id : Str,
+	name : Str,
+	version : Str,
+	manifest_path : Str,
+	source : Nullable,
+	readme : Nullable,
 	authors : List(Str),
 	description : Nullable,
 	homepage : Nullable,
@@ -265,7 +256,7 @@ Crate : {
 parse_units : Cargo.Workspace, Str, Str, Str -> Try(Cargo.UnitGraph, Str)
 parse_units = |workspace, units_json, metadata_json, cfg| {
 	plan : { units : List(Planned), roots : List(U64) }
-	plan = Json.parse(units_json).map_err(|_| "cannot read Cargo's unit graph")?
+	plan = Json.parse(plain_profiles(units_json)).map_err(|_| "cannot read Cargo's unit graph")?
 	# Roc reserves the names of these two fields.
 	metadata : { crates : List(Package) }
 	metadata = Json.parse(metadata_json.replace_each("\"packages\":", "\"crates\":").replace_each("\"targets\":", "\"builds\":")).map_err(|_| "cannot read Cargo's metadata")?
@@ -299,6 +290,14 @@ parse_units = |workspace, units_json, metadata_json, cfg| {
 	Ok({ units, root: at(units, root)? })
 }
 
+## Cargo writes these two settings as numbers, names or objects. rustc takes them
+## all as text.
+plain_profiles : Str -> Str
+plain_profiles = |json| ["0", "1", "2"].fold(
+	json.replace_each("\"strip\":{\"deferred\":\"None\"}", "\"strip\":\"none\"").replace_each("\"strip\":{\"resolved\":\"None\"}", "\"strip\":\"none\""),
+	|text, level| text.replace_each("\"debuginfo\":${level},", "\"debuginfo\":\"${level}\","),
+).replace_each("\"strip\":{\"resolved\":{\"Named\":\"debuginfo\"}}", "\"strip\":\"debuginfo\"").replace_each("\"strip\":{\"resolved\":{\"Named\":\"symbols\"}}", "\"strip\":\"symbols\"")
+
 at_build : Builds, U64 -> Try(Assembled, Str)
 at_build = |builds, i| builds.get(i).map_err(|_| "Cargo's unit graph names a missing unit")
 
@@ -330,25 +329,19 @@ for_target = |units, seen, i| if seen.contains(i) {
 describe : Cargo.Workspace, Planned, Package, Bool, Bool -> Try(Crate, Str)
 describe = |workspace, unit, package_info, targeted, is_root| {
 	name = unit.target.name.replace_each("-", "_")
-	reject = |reason| Err("${unit.pkg_id}: ${reason}")
-	local = "(path+file:///tmp/work"
-	(member, version, location) = match unit.pkg_id.split_on(" ") {
-		[first, second, third] => (first, second, third)
-		_ => {
-			return reject("unknown package ID")
+	{ name: member, version, manifest_path, source, .. } = package_info
+	reject = |reason| Err("${member} ${version}: ${reason}")
+	from = match source {
+		Err(_) => Checkout
+		Ok(url) if url == registry => Registry
+		Ok(_) => {
+			return reject("only workspace and crates.io crates are supported")
 		}
-	}
-	if !location.starts_with(local) and location != "(${registry})" {
-		return reject("only workspace and crates.io crates are supported")
 	}
 	if unit.profile.lto != "false" {
 		return reject("link-time optimization is not supported")
 	}
-	(from, directory) = if location.starts_with(local) {
-		(Checkout, location.drop_prefix(local).drop_prefix("/").drop_suffix(")"))
-	} else {
-		(Registry, "vendor/${member}-${version}")
-	}
+	directory = manifest_path.drop_prefix(Build.input_path("")).drop_suffix("Cargo.toml").drop_suffix("/")
 	base = "${if (targeted) "//cargo:" else "//cargo:host:"}${member}@${version}"
 	(kind, output, task) = match (unit.mode, unit.target.kind) {
 		("run-custom-build", _) => (BuildScriptRun, "out", "${base}/build-script-run")
@@ -540,6 +533,7 @@ package_env = |crate| {
 	[
 		{ name: "CARGO", value: cargo },
 		{ name: "CARGO_MANIFEST_DIR", value: Build.input_path(crate.directory).drop_suffix("/") },
+		{ name: "CARGO_MANIFEST_PATH", value: info.manifest_path },
 		{ name: "CARGO_PKG_NAME", value: crate.member },
 		{ name: "CARGO_PKG_VERSION", value: crate.version },
 		{ name: "CARGO_PKG_VERSION_MAJOR", value: number_at(0) },
@@ -553,6 +547,7 @@ package_env = |crate| {
 		{ name: "CARGO_PKG_LICENSE", value: info.license ?? "" },
 		{ name: "CARGO_PKG_LICENSE_FILE", value: info.license_file ?? "" },
 		{ name: "CARGO_PKG_RUST_VERSION", value: info.rust_version ?? "" },
+		{ name: "CARGO_PKG_README", value: info.readme ?? "" },
 	]
 }
 
@@ -609,7 +604,8 @@ run_script = |cfg, crate, program, runs, told| {
 			{ name: "HOST", value: triple },
 			{ name: "NUM_JOBS", value: "1" },
 			{ name: "OPT_LEVEL", value: profile.opt_level },
-			{ name: "DEBUG", value: if ((profile.debuginfo ?? 0) > 0) "true" else "false" },
+			{ name: "DEBUG", value: if (profile.debuginfo == "0") "false" else "true" },
+			{ name: "CARGO_CFG_FEATURE", value: Str.join_with(crate.unit.features, ",") },
 			{ name: "PROFILE", value: "release" },
 			{ name: "RUSTC", value: "rustc" },
 			{ name: "RUSTDOC", value: "rustdoc" },
@@ -657,7 +653,7 @@ Directives : {
 parse_directives : Str -> Try(Directives, Str)
 parse_directives = |printed| printed.replace_each("\r\n", "\n").split_on("\n").fold_try(
 	{ flags: [], libraries: [], searches: [], link_args: [], env: [], metadata: [] },
-	|told, line| match (line.starts_with("cargo:"), line.drop_prefix("cargo:").split_first("=")) {
+	|told, line| match (line.starts_with("cargo:"), line.drop_prefix("cargo:").drop_prefix(":").split_first("=")) {
 		(True, Ok({ before: key, after })) => {
 			value = after.trim()
 			match key {
@@ -676,7 +672,12 @@ parse_directives = |printed| printed.replace_each("\r\n", "\n").split_on("\n").f
 				"rustc-link-arg" => Ok({ ..told, link_args: told.link_args.append({ to: "", value }) })
 				"rustc-link-arg-bins" => Ok({ ..told, link_args: told.link_args.append({ to: "", value }) })
 				# Six reruns a script when any of its declared inputs change.
-				_ if key.starts_with("rerun-if-") or key == "warning" => Ok(told)
+				_ if key.starts_with("rerun-if-") or key == "warning" or key == "rustc-check-cfg" => Ok(told)
+				"metadata" if line.starts_with("cargo::") => match value.split_first("=") {
+					Ok({ before, after: given }) => Ok({ ..told, metadata: told.metadata.append({ name: before, value: given }) })
+					Err(_) => Err("a build script printed an invalid ${line}")
+				}
+				"error" if line.starts_with("cargo::") => Err("a build script failed: ${value}")
 				_ if key.starts_with("rustc-link-arg-") or key == "rustc-cdylib-link-arg" => Ok(told)
 				_ => Ok({ ..told, metadata: told.metadata.append({ name: key, value }) })
 			}
@@ -701,8 +702,9 @@ rustc : Crate, List({ name : Str, crate : Crate }), List(Crate), List(Crate), Li
 rustc = |crate, externs, linked, runs, inherited, told| {
 	unit = crate.unit
 	own = told.take_first(runs.len())
-	# Like Cargo, do not let a dependency's lints fail or clutter the build.
-	lints = if (crate.from == Registry) ["--cap-lints", "allow"] else []
+	# Like Cargo, do not let a dependency's lints fail or clutter the build. Only
+	# Cargo knows which conditions a crate declares, so rustc cannot check them.
+	lints = if (crate.from == Registry) ["--cap-lints", "allow"] else ["--allow", "unexpected_cfgs"]
 	profile = unit.profile
 	codegen = [
 		linker,
@@ -712,7 +714,7 @@ rustc = |crate, externs, linked, runs, inherited, told| {
 		"overflow-checks=${switch(profile.overflow_checks)}",
 		"panic=${profile.panic}",
 		"strip=${profile.strip}",
-	].concat(number("codegen-units", profile.codegen_units)).concat(number("debuginfo", profile.debuginfo))
+	].append("debuginfo=${profile.debuginfo}").concat(number("codegen-units", profile.codegen_units))
 	(crate_type, kind_flags, kind_inputs) = match crate.kind {
 		Lib => ("lib", [], [])
 		StaticLib => ("staticlib", [], [])

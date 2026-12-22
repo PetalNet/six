@@ -519,7 +519,7 @@ planning, because the plan it writes is the same.
 
 Build scripts and procedural macros work too. Cargo plans them as units of
 their own: Six compiles a script, runs it in its package's directory with the
-environment Cargo would give it, and reads the `cargo:` lines it prints before
+environment Cargo would give it, and reads the `cargo::` lines it prints before
 it chooses the `rustc` command. `OUT_DIR` has the same path in every action
 that uses it. If an edited script prints and writes the same as before, the
 crates after it stay cached. A crate that both the binary and a macro use, with
@@ -652,10 +652,8 @@ rust_program = checksum.and_then(
 `Zig.executable` links the result. An edit to either library rebuilds the
 program in the other language that links it.
 
-Rust's standard library calls names such as `open64`, which the newer musl in
-Zig no longer offers. `Cargo.large_file_names` supplies them as an assembly
-file, so a Zig program that links Rust compiles that file and names the system
-libraries `c` and `unwind`. `Zig.roc` knows nothing about Rust.
+A Zig program that links a Rust library names the system libraries `c` and
+`unwind`, which Rust's standard library needs. `Zig.roc` knows nothing about Rust.
 
 ### A plan can install and build a pnpm workspace
 

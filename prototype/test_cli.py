@@ -1067,7 +1067,7 @@ fi
                 (root / path).write_text(textwrap.dedent(text))
 
         # `level` is built twice: for app, and unoptimized for the macro.
-        crate('level', {'build.rs': 'fn main() { println!("cargo:rustc-env=LEVEL={}", std::env::var("OPT_LEVEL").unwrap()); }',
+        crate('level', {'build.rs': 'fn main() { println!("cargo::rustc-env=LEVEL={}", std::env::var("OPT_LEVEL").unwrap()); }',
                         'src/lib.rs': 'pub const LEVEL: &str = env!("LEVEL");'}, 'description = "says \\"level\\""\n')
         crate('shout', {'src/lib.rs': """
             use proc_macro::TokenStream;
@@ -1098,7 +1098,7 @@ fi
                 run("AR", &["crs", &format!("{out}/libloud.a"), &format!("{out}/twice.o"), &format!("{out}/loud.o")]);
                 println!("cargo:rustc-link-search=native={out}\\ncargo:rustc-link-lib=static=triple\\ncargo:include-dir={out}/include");
                 println!("cargo:rustc-link-lib=static=loud\\ncargo:rustc-link-lib={}", env::var("CXXSTDLIB").unwrap());
-                println!("cargo:header={}/native.h", env::var("CARGO_MANIFEST_DIR").unwrap());
+                println!("cargo::metadata=header={}/native.h", env::var("CARGO_MANIFEST_DIR").unwrap());
             }
             """, 'src/lib.rs': """
             extern "C" { fn triple(x: i32) -> i32; fn loud(x: i32) -> i32; }
@@ -1112,7 +1112,7 @@ fi
                 let out = env::var("OUT_DIR").unwrap();
                 fs::write(format!("{out}/note.rs"), note).unwrap();
                 std::os::unix::fs::symlink(env::var("DEP_SIX_NATIVE_HEADER").unwrap(), format!("{out}/native.h")).unwrap();
-                println!("cargo:rustc-cfg=told");
+                println!("cargo::rustc-check-cfg=cfg(told)\\ncargo::rustc-cfg=told");
             }
             """, 'src/main.rs': """
             include!(concat!(env!("OUT_DIR"), "/note.rs"));

@@ -78,8 +78,6 @@ zig_program = Cargo.library_graph({ name: "//interop:text", root: interop, sourc
 	|graph| Cargo.compile(graph.root).and_then(
 		|built| Zig.executable({
 			..zig_spec("//interop:count/link", "main.zig", "count"),
-			inputs: [Cargo.large_file_names("large_file.s")],
-			extra: ["large_file.s"],
 			link: [{ built, output: graph.root.output }],
 			system: ["c", "unwind"],
 		}),
