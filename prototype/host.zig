@@ -118,6 +118,7 @@ fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]const engine.Ta
         .expands = try copyStrings(value.expands),
         .origins = try copyStrings(value.origins),
         .fetch = try copyFetch(value.action),
+        .from = try copyStrings(value.from),
     };
     return tasks;
 }

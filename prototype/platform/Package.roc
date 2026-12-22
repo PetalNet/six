@@ -81,7 +81,7 @@ Package := [].{
 }
 
 ## Where a package's own files are.
-Files : [Checkout(Str), Archive({ built : Build.Built, directory : Str })]
+Files : [Checkout(Str), Archive({ built : Build.Built, url : Str, directory : Str })]
 
 ## `needs` has whole names. Commands find each of them at `deps/PLAIN`, by the
 ## name that the recipe uses.
@@ -132,7 +132,7 @@ load = |spec, i, source, pins| match source {
 		|built| evaluate("${spec.name}:recipes-${i.to_str()}", spec.target, Build.artifact(built, under("source", directory), "project")).and_then(
 			|text| from_try(
 				match read_recipes("the recipes of ${url}", text) {
-					Ok(recipes) => recipes.map_try(|recipe| release(namespace, recipe, Archive({ built, directory: under(directory, recipe.directory) })))
+					Ok(recipes) => recipes.map_try(|recipe| release(namespace, recipe, Archive({ built, url, directory: under(directory, recipe.directory) })))
 					Err(message) => Err(message)
 				},
 			),
@@ -363,7 +363,7 @@ run = |spec, { release: { id, recipe: { downloads, ignore, .. }, files, .. }, us
 			} else {
 				match files {
 					Checkout(directory) => Ok([Build.source_without(under(directory, path), path, skipped)])
-					Archive({ built, directory }) if skipped.is_empty() => Ok([Build.artifact(built, under("source", under(directory, path)), path)])
+					Archive({ built, directory, .. }) if skipped.is_empty() => Ok([Build.artifact(built, under("source", under(directory, path)), path)])
 					Archive(_) => Err("${id} ignores part of ${path}, which only a package of this repository can")
 				}
 			}
@@ -377,10 +377,18 @@ run = |spec, { release: { id, recipe: { downloads, ignore, .. }, files, .. }, us
 		(Ok(own), Ok(toolchain)) => Build.all(read.map(|one| fetch("${task_name(spec, id)}/${one.path}", one))).and_then(
 			|fetched| {
 				all = own.concat(fetched.map_with_index(|built, i| Build.artifact(built, "source", read.get(i).map_ok(|one| one.path) ?? ""))).concat(used)
-				Build.task(
+				made = Build.task(
 					name,
 					"package",
 					if (stdout) Capture({ toolchain, argv, env, inputs: all, output: result }) else Run({ toolchain, argv, env, inputs: all, outputs: [{ name: result, path: result, mount: output, tree: Bool.False }] }),
+				)
+				# A recipe can build somebody else's archive, whoever wrote it.
+				urls = read.map(|one| one.url).fold([], |all_urls, url| if (all_urls.contains(url)) all_urls else all_urls.append(url))
+				made.from(
+					match files {
+						Checkout(_) => urls
+						Archive({ url, .. }) => [url].concat(urls)
+					},
 				)
 			},
 		)

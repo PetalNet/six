@@ -100,6 +100,8 @@ pub const Task = struct {
     origins: []const []const u8 = &.{},
     /// In place of an action, a pinned download that becomes output `source`.
     fetch: ?download.Download = null,
+    /// URLs that serve the code which the action compiles, if it is not the user's own.
+    from: []const []const u8 = &.{},
 
     /// Leaves unused later fields out, so they are not part of other tasks' keys.
     pub fn jsonStringify(self: Task, w: anytype) !void {
@@ -111,6 +113,8 @@ pub const Task = struct {
                 self.expands.len == 0
             else if (std.mem.eql(u8, field, "origins"))
                 self.origins.len == 0
+            else if (std.mem.eql(u8, field, "from"))
+                self.from.len == 0
             else
                 std.mem.eql(u8, field, "fetch") and self.fetch == null;
             if (!unused) {
@@ -214,6 +218,16 @@ pub const Stats = struct { hits: u32 = 0, misses: u32 = 0 };
 /// Events in place of the log, which then goes to `detail`. That holds only the
 /// latest step, so that a failure can show it.
 pub const Report = struct { sink: events.Sink, detail: *std.Io.Writer.Allocating };
+
+/// Prints `github.com/OWNER/NAME` for one of GitHub's archives, or else the URL.
+fn printRepository(out: *std.Io.Writer, url: []const u8) !void {
+    if (std.mem.cutPrefix(u8, url, "https://codeload.github.com/")) |path| {
+        if (std.mem.findScalar(u8, path, '/')) |owner| {
+            if (std.mem.findScalarPos(u8, path, owner + 1, '/')) |name| return out.print("github.com/{s}", .{path[0..name]});
+        }
+    }
+    try out.writeAll(url);
+}
 
 fn graphFromPlan(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, tasks: []const Task, digest: [32]u8) !Plan {
     const path = ".out/graph.bin";
@@ -1476,6 +1490,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         job.stats.hits += 1;
         return made;
     }
+    if (task.from.len > 0) try job.compiling(io, task.name, task.from);
 
     const work = try std.fmt.allocPrint(allocator, ".out/work/{s}", .{key});
     // A miss gets fresh scratch space, including after an interrupted failure.
@@ -2016,6 +2031,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     scheduler.report = report;
     for (scheduler.jobs) |*job| {
         job.pins = options.pins;
+        job.notices = &scheduler.workers.queue;
         if (report != null) job.messages = &scheduler.workers.queue;
     }
     var graph: Graph = .{ .a = allocator, .scheduler = &scheduler, .tasks = try .initCapacity(allocator, capacity) };
@@ -2249,6 +2265,8 @@ pub const Scheduler = struct {
         started: u32,
         /// The coordinator frees the text.
         output: struct { id: u32, text: []u8 },
+        /// The same goes for this one.
+        notice: []u8,
     };
     const Node = struct {
         deps: []const u32 = &.{},
@@ -2316,6 +2334,7 @@ pub const Scheduler = struct {
             .finished => self.running -= 1,
             .started => {},
             .output => |output| message_allocator.free(output.text),
+            .notice => |text| message_allocator.free(text),
         };
         self.workers.group.await(self.io) catch unreachable;
         for (self.jobs) |*job| job.arena.deinit();
@@ -2464,6 +2483,13 @@ pub const Scheduler = struct {
                 .output => |output| {
                     defer message_allocator.free(output.text);
                     try self.emit(.{ .output = .{ .id = output.id, .text = output.text } });
+                },
+                .notice => |text| {
+                    defer message_allocator.free(text);
+                    if (self.report != null) try self.emit(.{ .notice = .{ .text = text } }) else {
+                        try self.log.writeAll(text);
+                        try self.log.flush();
+                    }
                 },
             }
         }
@@ -2614,6 +2640,8 @@ pub const Job = struct {
     pins: ?[]const u8 = null,
     /// Set if anyone wants events.
     messages: ?*std.Io.Queue(Scheduler.Message) = null,
+    /// Takes what the user must see at once, with events or without.
+    notices: *std.Io.Queue(Scheduler.Message) = undefined,
     begun: ?std.Io.Timestamp = null,
     duration_ms: u64 = 0,
     bytes: ?u64 = null,
@@ -2624,6 +2652,20 @@ pub const Job = struct {
         job.begun = .now(io, .awake);
         job.stats.misses += 1;
         if (job.messages) |queue| queue.putOneUncancelable(io, .{ .started = @intCast(job.index) }) catch {};
+    }
+
+    /// Names other people's code before a tool compiles it.
+    fn compiling(job: *Job, io: std.Io, name: []const u8, from: []const []const u8) !void {
+        var text: std.Io.Writer.Allocating = .init(message_allocator);
+        defer text.deinit();
+        try text.writer.print("  compiling {s} from ", .{std.mem.trimStart(u8, name, "/")});
+        for (from, 0..) |url, i| {
+            if (i > 0) try text.writer.writeAll(", ");
+            try printRepository(&text.writer, url);
+        }
+        try text.writer.writeAll("\n");
+        const cleaned = try events.clean(message_allocator, text.written());
+        job.notices.putOneUncancelable(io, .{ .notice = cleaned }) catch message_allocator.free(cleaned);
     }
 
     fn say(job: *Job, io: std.Io, text: []const u8) !void {

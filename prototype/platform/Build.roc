@@ -138,6 +138,11 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		}
 	}
 
+	## Says that the tasks of a build compile code from other people, which these
+	## URLs serve. Six then tells the user before it runs them.
+	from : Build(a), List(Str) -> Build(a)
+	from = |build, urls| { work: build.work.map(|one| { ..one, from: urls }), state: build.state }
+
 	source : Str, Str -> Input
 	source = |src, path| Source({ source: src, path, exclude: [] })
 
@@ -220,6 +225,9 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 			Aggregate,
 		],
 		later : [Never, Later(Choice, Step)],
+
+		## What `Build.from` says.
+		from : List(Str),
 	}
 
 	## The task that waits for a step's data, after one for each part.
@@ -238,12 +246,13 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 			deps: [],
 			action: Choose({ reads, origins, outputs: choice.outputs }),
 			later: Later(choice, step),
+			from: [],
 		})
 	}
 }
 
 single : Str, Str, List(Str), _ -> Build(Build.Built)
-single = |name, group, deps, action| { work: [{ name, group, deps, action, later: Never }], state: Ready({ producer: name }) }
+single = |name, group, deps, action| { work: [{ name, group, deps, action, later: Never, from: [] }], state: Ready({ producer: name }) }
 
 waiting : Build.Data, (Str -> Try(a, Str)) -> Build(a)
 waiting = |data, decode| {
@@ -338,7 +347,7 @@ merge = |lists| match lists.drop_if(|list| list.is_empty()) {
 	several => several.join().fold(
 		{ tasks: [], names: Dict.empty() },
 		|{ tasks, names }, new| match names.get(new.name) {
-			Ok(old) if old.group == new.group and old.deps == new.deps and old.action == new.action => { tasks, names }
+			Ok(old) if old.group == new.group and old.deps == new.deps and old.action == new.action and old.from == new.from => { tasks, names }
 			_ => { tasks: tasks.append(new), names: names.insert(new.name, new) }
 		},
 	).tasks

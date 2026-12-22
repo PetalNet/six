@@ -183,6 +183,7 @@ class Six(unittest.TestCase):
         write('Here(Recipes.all)', 'welcome', '^1.0.0')
         log, ran = build()
         self.assertEqual(ran, ['config@1.0.0', 'welcome@1.0.0:discover', 'hello@1.2.0:discover', 'world@0.2.3', 'hello@1.2.0', 'welcome@1.0.0'])
+        self.assertNotIn('compiling', log)
         self.assertEqual(subprocess.check_output([result(log, 'welcome@1.0.0')], text=True), 'Hello, world!\n')
         self.assertEqual(build()[1], [])
         # Another target builds the same graph, and reuses what does not depend on it.
@@ -257,6 +258,21 @@ class Six(unittest.TestCase):
         write(', '.join(['Here(Recipes.all)', source('/old'), source('/next')]), 'acme/tools/hello', '^1.0.0', 'six.pins')
         self.assertIn('/next in six.pins', self.cli('pin', 'six.pins', env=env))
         self.assertEqual(build(env=env)[1], [])
+        # Six names another project's packages before it compiles them, and only then.
+        told = lambda **options: re.findall(r'^  compiling (.*)$', self.cli('build', env=env, **options), re.M)
+        self.assertEqual(told(brief=True), [])
+        shutil.rmtree(self.out / 'actions')
+        both = [f'p:acme/tools/{id} from {origin}/{path}' for id, path in [('world@0.2.2', 'next'), ('hello@1.0.0', 'old')]]
+        self.assertEqual(told(brief=True), both)
+        shutil.rmtree(self.out / 'actions')
+        self.assertEqual(told(), both)
+        # GitHub's archives go by the repository's name. This one is already cached.
+        github = 'https://codeload.github.com/acme/tools/tar.gz/0123456789abcdef0123456789abcdef01234567'
+        digest = hashlib.sha256(files['/old']).hexdigest()
+        (self.out / 'sources' / digest).write_bytes(files['/old'])
+        (self.work / 'github.pins').write_text(f'{digest} {github}\n')
+        write(f'Project({{ namespace: "acme/tools", url: "{github}", directory: "sub" }})', 'acme/tools/world', '^0.2.0', 'github.pins')
+        self.assertEqual(told(brief=True), ['p:acme/tools/world@0.2.1 from github.com/acme/tools'])
         write(source('/evil'), 'acme/tools/hello', '^1.0.0', 'six.pins')
         self.assertIn('its toolchain must be one that Six carries, not evil.lock', self.cli('pin', 'six.pins', code=1, env=env))
         write(source('/thief'), 'acme/tools/hello', '^1.0.0', 'six.pins')
@@ -266,6 +282,9 @@ class Six(unittest.TestCase):
         write(source('/listed'), 'acme/tools/listed', '1.0.0', 'six.pins')
         self.cli('pin', 'six.pins', env=env)
         self.assertEqual(result(build(env=env)[0], 'acme/tools/listed@1.0.0').read_text(), 'listed')
+        # Its recipe is one project's, and what it compiles is another's.
+        shutil.rmtree(self.out / 'actions')
+        self.assertEqual(told(), [f'p:acme/tools/listed@1.0.0 from {origin}/listed, {origin}/file'])
 
         def local(*members):
             shutil.rmtree(self.work / 'local', ignore_errors=True)
@@ -273,6 +292,19 @@ class Six(unittest.TestCase):
                 path = self.work / name if name == 'Recipes.roc' else self.work / 'local' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
+
+        # A recipe of one's own can compile somebody else's code too.
+        files |= {'/one': b'1', '/two': b'2'}
+        fetched = ', '.join(f'Recipe.download({{ path: "{path}", url: "{origin}/{path}", digest: Sha256("{hashlib.sha256(files.get(f"/{path}", b"")).hexdigest()}") }})' for path in ('one', 'two', 'unread'))
+        local((f'name: "wrapped", version: "1.0.0", downloads: [{fetched}], build: {{ toolchain: "node.lock", argv: ["/bin/cat", "one", "two"], sources: ["one", "two"], stdout: Bool.True }}', {}))
+        write('Here(Recipes.all)', 'wrapped', '1.0.0')
+        self.plan.write_text(self.plan.read_text().replace('Package.build(all, "wrapped"))', f'Package.build(all, "wrapped")).with_origins(["{origin}"])'))
+        self.assertEqual(told(), [f'p:wrapped@1.0.0 from {origin}/one, {origin}/two'])
+        shutil.rmtree(self.out / 'actions')
+        events = [json.loads(line) for line in self.cli('build', '--json', env=env, brief=True).splitlines()]
+        wrapped, = (e['id'] for e in events if e.get('name') == '//p:wrapped@1.0.0')
+        self.assertEqual([e.get('text') for e in events if e['event'] == 'notice' or e['event'] == 'started' and e['id'] == wrapped],
+                         [f'  compiling p:wrapped@1.0.0 from {origin}/one, {origin}/two\n', None])
 
         # What `b` finds rules out the newest `c`, which `a` alone would take.
         write('Here(Recipes.all)', 'a', '1.0.0')

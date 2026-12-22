@@ -866,6 +866,14 @@ it, and chooses again, until nothing is left to discover. Only then do the other
 packages build, since a later discovery could change which release they use. A chain
 of packages in which each is discovered by the last can be about 60 long.
 
+Six builds other people's packages from source, and names each one before it
+compiles it, with the project of its recipe and any `downloads` that it reads. That
+includes downloads in your own recipes. A cached result needs no notice:
+
+```text
+  compiling packages:acme/tools/parser@2.1.4 from github.com/acme/tools
+```
+
 A package from another project must use a toolchain that Six carries. The plan lists
 the servers that its `downloads` come from in `with_origins`.
 

@@ -37,7 +37,7 @@ pub const Result = struct { id: u32, parts: []const u32 };
 
 pub const Event = union(enum) {
     begin: struct { version: u32 = version, group: []const u8 },
-    /// Text for people that belongs to no task, such as Roc's warnings.
+    /// Text for people, such as Roc's warnings, or whose code Six will compile.
     notice: struct { text: []const u8 },
     /// `jobs` actions and `downloads` downloads can run at once.
     ready: struct { jobs: usize, downloads: usize },
