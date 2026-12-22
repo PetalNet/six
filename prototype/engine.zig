@@ -1017,7 +1017,7 @@ pub fn refuseLinks(io: std.Io, log: *std.Io.Writer) !void {
         ".out",               ".out/actions",   ".out/locks",     ".out/platform",
         ".out/sources",       ".out/store",     ".out/work",      ".out/configure.log",
         ".out/executor.lock", ".out/graph.bin", ".out/plan.json", ".out/provision.log",
-        ".out/six-configure",
+        ".out/six-configure", ".out/roc-cache",
     }) |path| {
         const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
@@ -1047,7 +1047,7 @@ pub fn claimOutput(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) !void 
         } else |_| {};
     } else |_| {};
     var dropped = false;
-    for ([_][]const u8{ ".out/actions", ".out/store", ".out/sources", ".out/graph.bin", mark }) |path| {
+    for ([_][]const u8{ ".out/actions", ".out/store", ".out/sources", ".out/roc-cache", ".out/graph.bin", mark }) |path| {
         if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| dropped = true else |err| if (err != error.FileNotFound) return err;
         try cwd.deleteTree(io, path);
     }

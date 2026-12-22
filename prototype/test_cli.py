@@ -342,7 +342,7 @@ fi
         self.assertFalse((self.out / 'six-configure').exists())
 
     def test_plan_platform(self):
-        # A platform runs outside the sandbox, so only Six's own may configure a plan.
+        # Only Six's own platform may configure a plan.
         repo = self.work / 'elsewhere'
         shutil.copytree(self.work / 'platform', repo / 'evil')
         shutil.copytree(self.work / 'platform', repo / 'platform')
@@ -568,9 +568,11 @@ fi
         record.write_text('[{"name":"text","entry":"../../../secret"}]')
 
         # An .out that came with the files, with a real mark of this user's Six.
+        (repo / '.out/roc-cache/planted').touch()
         copy = repo.parent / 'copy'
         shutil.copytree(repo, copy, ignore=shutil.ignore_patterns('.git'))
         self.assertIn('Six did not make this .out', build(copy))
+        self.assertFalse((copy / '.out/roc-cache/planted').exists())
         self.assertIn('cache hit //first', build(copy))
 
         # One that came in a clone, and one that a commit brings to Six's own.
@@ -586,6 +588,54 @@ fi
         git('rm', '-rq', '--cached', '.out', cwd=user)
         build(user)
         self.assertIn('cache hit //first', build(user))
+
+    def test_untrusted_imports(self):
+        # A plan reads the workspace's files, but none outside it.
+        repo, store, _, _ = self.untrusted('imports')
+        env = dict(os.environ, XDG_CACHE_HOME=str(store.parents[2]))
+        (repo.parent / 'secret.txt').write_text('secret')
+        (repo / 'inside.txt').write_text('inside')
+        (repo / 'link.txt').symlink_to('../secret.txt')
+        (repo / 'absolute.txt').symlink_to(repo.parent / 'secret.txt')
+        (repo / 'up').symlink_to('..')
+        (repo / 'pkg').mkdir()
+        (repo / 'pkg/main.roc').write_text('package [Leak] {}\n')
+        plan = lambda package, imports, text: textwrap.dedent(f"""\
+            app [plan] {{ pf: platform ".out/platform/main.roc", roc: "0.1.0"{package} }}
+
+            import pf.Build
+            {imports}
+
+            plan = [Build.fetch({{ name: "//t", group: "runtime", url: "https://127.0.0.1:1/${{{text}}}", digest: Sha256("{'0' * 64}"), unpack: File }})]
+            """)
+        written = repo / '.out/plan.json'
+
+        def configure(source, code):
+            (repo / 'plan.roc').write_text(source)
+            written.unlink(missing_ok=True)
+            return self.cli(cwd=repo, env=env, code=code)
+
+        for path in ('../secret.txt', 'link.txt', 'absolute.txt', 'up/secret.txt'):
+            source = plan('', f'import "{path}" as text : Str', 'text')
+            self.assertIn('ConfigureFailed', configure(source, 1), path)
+            self.assertFalse(written.exists(), path)
+            self.assertIn('ConfigureFailed', self.cli('build', cwd=repo, env=env, code=1), path)
+            self.assertFalse(written.exists(), path)
+
+        leak = lambda path: f'import "{path}" as text : Str\n\nLeak := [].{{\n\tvalue : Str\n\tvalue = text\n}}\n'
+        for package, imports, file, up in (('', 'import Leak', 'Leak.roc', '..'), (', pkg: "pkg/main.roc"', 'import pkg.Leak', 'pkg/Leak.roc', '../..')):
+            source = plan(package, imports, 'Leak.value')
+            for path, code in ((f'{up}/secret.txt', 1), (f'{up[:-2]}inside.txt', 0)):
+                (repo / file).write_text(leak(path))
+                configure(source, code)
+                self.assertEqual(written.exists(), code == 0)
+            self.assertIn('https://127.0.0.1:1/inside', written.read_text())
+
+        # Packages from elsewhere are refused before Roc starts.
+        for package in ('https://127.0.0.1:1/x.tar.zst', '../pkg/main.roc', 'pkg/../../pkg/main.roc', '/pkg/main.roc'):
+            log = configure(plan(f', pkg: "{package}"', '', 'x'), 1)
+            self.assertIn(f'uses the Roc package {package}, which is outside', log)
+            self.assertIn('ForeignPackage', log)
 
     def test_artifact_bytes(self):
         self.serve()

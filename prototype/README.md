@@ -5,10 +5,10 @@ The same plan builds [local packages](Recipes.roc) that discover dependencies at
 Use it on a local filesystem with Linux user namespaces, `flock`, and atomic
 directory rename. The executor and server share a store.
 
-**Run Six only in repositories that you trust.** A `plan.roc` can read any file that
-you can, and may be able to send it to a server, even if you only run `six` to list the
-groups. On Linux and in WSL2, a repository's tools run only in a sandbox. [What Six
-trusts](#trust-and-limits) has the details.
+**On Linux and in WSL2, a repository's plan and tools run only in a sandbox.** Windows
+itself has none, so there a plan can read any file that you can and send it to a server.
+Build only repositories that you trust there. [What Six trusts](#trust-and-limits) has
+the details.
 
 Install Bash, bubblewrap (`bwrap`), curl, GNU tar, xz, zstd, coreutils,
 `cmp` and `flock`. No system Zig or Roc is required. The checks also use
@@ -909,8 +909,8 @@ goes through the [executor](executor.zig). It checks that the plan uses
 The configurer writes the host's Zig-owned copies of the plan to that file, copied
 before the Roc values are released; the Roc app never encodes anything, and the
 configurer's stdout and stderr stay human-facing, forwarded with Roc's
-diagnostics from `.out/configure.log`. Configuration runs on the host with the
-executor's environment, like running `roc` directly; only actions are sandboxed.
+diagnostics from `.out/configure.log`. Both steps run in a sandbox with a
+clean environment, except on Windows itself.
 There is no in-process build path: the linked Roc executable cannot run
 actions.
 
@@ -1027,13 +1027,21 @@ count toward the 64 MiB limit. They can add entries beside them, such as
 
 ## Trust and limits
 
-A Roc platform can do anything on the host, and Six compiles and runs `plan.roc`
-outside the sandbox. So before it runs Roc, Six reads the plan's `app` header and
-refuses every platform but its own, `.out/platform/main.roc`, which it writes again for
-each build. Six's checkout names `platform/main.roc` instead, and each file there must
+Six compiles `plan.roc` and runs the result in a bubblewrap sandbox. It has no network,
+sees no files but the workspace and Roc, and can write only to `.out`. So a file import,
+as in `import "../notes.txt" as notes : Str`, fails if it leads out of the workspace
+through `..` or a link, in the plan, its modules or a package. The workspace is the
+directory that holds `plan.roc`. Six refuses Roc packages from a URL or from outside the
+workspace with `ForeignPackage`, so copy a package into the workspace to use it. Roc's
+cache is in `.out/roc-cache`, so no repository can change what Six compiles for another,
+and the first build in each workspace takes about a second longer.
+
+A Roc platform brings its own machine code. So before it runs Roc, Six reads the plan's
+`app` header and refuses every platform but its own, `.out/platform/main.roc`, which it
+writes again for each build. Six's checkout names `platform/main.roc` instead, and each file there must
 match the copy inside `six`. After editing the platform, run `bash run.sh`.
 
-Six chooses the Roc that it runs outside the sandbox by a lock that it carries, and
+Six chooses the Roc that compiles the plan by a lock that it carries, and
 runs only toolchains that it unpacked itself in the user cache. It ignores any in the
 workspace. A repository can supply locks for its tasks. Six downloads their archives
 on the host, checks them, and unpacks each in a bubblewrap sandbox, where the
@@ -1048,7 +1056,7 @@ Six reuses results only from an `.out` that it made itself, because a repository
 forge them and so show its actions files from outside the workspace. It marks its own
 `.out` with the file `owner`, and records that file's inode and change time in the user
 cache, which no copy of the file shares. In any other `.out` it deletes `actions`,
-`store`, `sources` and `graph.bin`, says so, and builds everything again. This happens
+`store`, `sources`, `roc-cache` and `graph.bin`, says so, and builds everything again. This happens
 once if an `.out` has no mark, if you copy or restore a workspace, or if you clear the
 user cache. Moving a workspace within a file system keeps its results.
 
@@ -1056,12 +1064,10 @@ A commit could also change an `.out` that Six made. So while Git tracks any file
 each build starts over. Six cannot notice other programs that change `.out`, so do not
 unpack an archive from someone else over a workspace.
 
-Roc compiles the plan with your rights. A file import, as in `import "../notes.txt" as
-notes : Str`, can lead out of the workspace through `..` or a link, in `plan.roc`, its
-modules or an imported package. The plan can then put the text in a download's URL.
-
-Native Windows actions have no sandbox, so a plan there can run any program that its
-lock pins, with your rights.
+Native Windows has no sandbox. A plan there can run any program that its lock pins, with
+your rights. A file import can also read any file that you can, and the plan can put the
+text in a download's URL. This happens even if you only run `six` to list the groups.
+Set `SIX_WINDOWS_ACTIONS=wsl` to compile the plan and run its actions in WSL2's sandbox.
 
 The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and

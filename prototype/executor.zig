@@ -179,8 +179,9 @@ fn succeeded(term: std.process.Child.Term) bool {
 
 /// The platform path in plan.roc's header, or null for a header in any other
 /// form than Roc's `app [plan] { pf: platform "PATH", name: "PACKAGE" }`. Roc
-/// itself refuses a package whose platform differs from the app's.
-fn planPlatform(source: []const u8) ?[]const u8 {
+/// itself refuses a package whose platform differs from the app's. Sets
+/// `foreign` to a package that lies outside the workspace, if there is one.
+fn planPlatform(source: []const u8, foreign: *?[]const u8) ?[]const u8 {
     var rest = source;
     if (!std.mem.eql(u8, headerToken(&rest), "app")) return null;
     if (!std.mem.eql(u8, headerToken(&rest), "[")) return null;
@@ -202,11 +203,25 @@ fn planPlatform(source: []const u8) ?[]const u8 {
         if (names_platform) {
             if (platform != null) return null;
             platform = value[1 .. value.len - 1];
-        }
+        } else if (leaves(value[1 .. value.len - 1])) foreign.* = value[1 .. value.len - 1];
         const end = headerToken(&rest);
         if (std.mem.eql(u8, end, "}")) return platform;
         if (!std.mem.eql(u8, end, ",")) return null;
     }
+}
+
+/// Whether a package is a URL or a path that leads out of the workspace.
+fn leaves(package: []const u8) bool {
+    if (std.fs.path.isAbsolute(package) or std.mem.find(u8, package, "://") != null) return true;
+    var depth: usize = 0;
+    var parts = std.mem.tokenizeAny(u8, package, if (windows) "/\\" else "/");
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (!std.mem.eql(u8, part, "..")) {
+            depth += 1;
+        } else if (depth == 0) return true else depth -= 1;
+    }
+    return false;
 }
 
 fn isName(token: []const u8) bool {
@@ -275,7 +290,7 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
         try log.writeAll("Roc has no compiler for ARM64 Windows; set SIX_WINDOWS_ACTIONS=wsl to run this plan in WSL2\n");
         return error.UnsupportedRocHost;
     }
-    // Roc runs outside the sandbox, so the repository's own locks cannot choose it.
+    // The repository's own locks cannot choose the Roc that compiles its plan.
     const lock = if (windows and !use_wsl) @embedFile("windows-roc-x86_64.lock") else if (arm) @embedFile("bootstrap-aarch64.lock") else @embedFile("bootstrap.lock");
     try engine.provision(io, a, log, try engine.keepLock(io, a, "roc", lock));
     const tools = try std.fmt.allocPrint(a, "{s}/root", .{try engine.toolchainPath(a, lock)});
@@ -307,18 +322,31 @@ const wsl_configure =
     \\  case $target in *arm64*) from=arm64musl ;; *) from=x64musl ;; esac
     \\  cp -- "$tools/targets/$from/rcrt1.o" "$tools/targets/$from/libc.a" "$target/"
     \\done
-    \\"$tools/roc" build plan.roc --opt=dev "--output=$2"
-    \\exec "./$2" "$3"
+    \\mkdir -p .out/roc-cache
+    \\sandboxed() {
+    \\  /usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$tools" / --proc /proc --dev /dev --tmpfs /tmp \
+    \\    --ro-bind "$PWD" /tmp/work --bind "$PWD/.out" /tmp/work/.out --chdir /tmp/work \
+    \\    --clearenv --setenv ROC_CACHE_DIR /tmp/work/.out/roc-cache -- "$@"
+    \\}
+    \\sandboxed /roc build plan.roc --opt=dev "--output=$2"
+    \\sandboxed "$2" "$3"
 ;
 
 /// Compiles plan.roc into the configurer, runs it, and decodes the plan it
-/// writes. Configuration runs on the host like `roc build` itself; only
-/// actions are sandboxed.
+/// writes. Both run in a sandbox that sees only the workspace and can write only
+/// to `.out`, since a Roc file import can follow `..` or a link anywhere. Roc's
+/// cache is the workspace's own, so no repository can fill another's. Windows
+/// itself has no sandbox.
 fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]engine.Task {
     const cwd = std.Io.Dir.cwd();
-    // Configuring runs the platform's host code outside the sandbox, so only
-    // Six's own platform may take part.
-    const platform = planPlatform(try cwd.readFileAlloc(io, "plan.roc", allocator, .limited(max_plan_bytes))) orelse "";
+    // Configuring runs the platform's host code, so only Six's own platform may
+    // take part.
+    var foreign: ?[]const u8 = null;
+    const platform = planPlatform(try cwd.readFileAlloc(io, "plan.roc", allocator, .limited(max_plan_bytes)), &foreign) orelse "";
+    if (foreign) |package| {
+        try log.print("plan.roc uses the Roc package {s}, which is outside the workspace. Six compiles a plan without a network or other files, so copy the package into the workspace.\n", .{package});
+        return error.ForeignPackage;
+    }
     const tools = if (std.mem.eql(u8, platform, ".out/platform/main.roc"))
         try installPlatform(io, allocator, log)
     else if (std.mem.eql(u8, platform, "platform/main.roc")) blk: {
@@ -326,16 +354,29 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
         if (windows or arm) return error.UnsupportedRocHost;
         break :blk try checkoutPlatform(io, allocator, log);
     } else {
-        try log.writeAll("plan.roc must start with Six's own platform, because a platform runs outside the sandbox:\napp [plan] { pf: platform \".out/platform/main.roc\", roc: \"0.1.0\" }\n");
+        try log.writeAll("plan.roc must start with Six's own platform, because Six runs a platform's own code:\napp [plan] { pf: platform \".out/platform/main.roc\", roc: \"0.1.0\" }\n");
         return error.ForeignPlatform;
     };
     // The default, --opt=speed, spends seconds optimizing milliseconds of work.
-    const compile = [_][]const u8{ try std.fmt.allocPrint(allocator, if (windows) "{s}/roc.exe" else "{s}/roc", .{tools}), "build", "plan.roc", "--opt=dev", "--output=" ++ configurer_path };
+    const compile = [_][]const u8{ if (windows) try std.fmt.allocPrint(allocator, "{s}/roc.exe", .{tools}) else "/roc", "build", "plan.roc", "--opt=dev", "--output=" ++ configurer_path };
     const commands: []const []const []const u8 = if (windows and use_wsl) &.{&.{
         try engine.systemTool(allocator, "wsl"), "--cd",          try std.process.currentPathAlloc(io, allocator), "--exec",
         "/bin/sh",                               "-c",            wsl_configure,                                   "six",
         tools,                                   configurer_path, plan_path,
-    }} else &.{ if (windows) &(compile ++ .{"--target=x64mingw"}) else &compile, &.{ configurer_path, plan_path } };
+    }} else if (windows) &.{ &(compile ++ .{"--target=x64mingw"}), &.{ configurer_path, plan_path } } else blk: {
+        const root = try std.process.currentPathAlloc(io, allocator);
+        const sandbox = [_][]const u8{
+            "bwrap",     "--die-with-parent", "--unshare-all", "--ro-bind", tools,                                               "/",
+            "--proc",    "/proc",             "--dev",         "/dev",      "--tmpfs",                                           "/tmp",
+            "--ro-bind", root,                "/tmp/work",     "--bind",    try std.fs.path.join(allocator, &.{ root, ".out" }), "/tmp/work/.out",
+            "--chdir",   "/tmp/work",         "--clearenv",    "--setenv",  "ROC_CACHE_DIR",                                     "/tmp/work/.out/roc-cache",
+            "--",
+        };
+        break :blk try allocator.dupe([]const []const u8, &.{
+            try std.mem.concat(allocator, []const u8, &.{ &sandbox, &compile }),
+            try std.mem.concat(allocator, []const u8, &.{ &sandbox, &.{ configurer_path, plan_path } }),
+        });
+    };
     {
         const log_file = try cwd.createFile(io, configure_log_path, .{});
         defer log_file.close(io);
