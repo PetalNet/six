@@ -16,28 +16,46 @@ generate = Build.task(
 	}),
 )
 
-server_action = |features| Cargo.binary({
-	root: "demo",
-	binary: "six-demo",
-	sources: ["build.rs", "src/main.rs"],
-	inputs: [Build.artifact(generate, "message", "generated/message.txt")],
-	env: [{ name: "SIX_GENERATED_MESSAGE", value: Build.input_path("generated/message.txt") }],
-	features,
-})
-
-server = Build.task("//app:server", "runtime", server_action([]))
-
-example = |group, report, inputs| Build.task(
-	"//app:${group}",
-	group,
-	Cargo.run({
-		root: "generator",
-		sources: [],
-		inputs: [Build.source("demo/example.rs", "src/main.rs"), Build.artifact(server, "six-demo", "six-demo")].concat(inputs),
-		args: [group, Build.output_path(report)],
-		outputs: [Build.output(report, report)],
-	}),
+demo = |name, group, features| generate.and_then(
+	|message| Build.task(
+		name,
+		group,
+		Cargo.binary({
+			root: "demo",
+			binary: "six-demo",
+			sources: ["build.rs", "src/main.rs"],
+			inputs: [Build.artifact(message, "message", "generated/message.txt")],
+			env: [{ name: "SIX_GENERATED_MESSAGE", value: Build.input_path("generated/message.txt") }],
+			features,
+		}),
+	),
 )
+
+server = demo("//app:server", "runtime", [])
+
+example = |group, report, inputs| server.and_then(
+	|built| Build.task(
+		"//app:${group}",
+		group,
+		Cargo.run({
+			root: "generator",
+			sources: [],
+			inputs: [Build.source("demo/example.rs", "src/main.rs"), Build.artifact(built, "six-demo", "six-demo")].concat(inputs),
+			args: [group, Build.output_path(report)],
+			outputs: [Build.output(report, report)],
+		}),
+	),
+)
+
+# Cargo's own plan decides which crates to compile, each as a cached action.
+crates = Cargo.unit_graph({
+	name: "//cargo:app",
+	root: "examples/cargo",
+	sources: ["app", "casual", "formal", "words"],
+	member: "app",
+	binary: "app",
+	features: [],
+}).and_then(|graph| Cargo.compile(graph.root))
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
@@ -60,18 +78,22 @@ glue = bootstrap("glue", ["/roc", "glue", "/ZigGlue.roc", "/tmp/out", "platform/
 zig_flags = ["-target", "x86_64-linux-musl", "-mcpu=baseline", "-O", "ReleaseSafe", "-fstrip"]
 
 # build-lib embeds a random temporary path in the member name.
-host_object = bootstrap(
-	"host-object",
-	["/zig", "build-obj", "host.zig", "-fPIC", "-fcompiler-rt", "-femit-bin=/tmp/out/host.o"].concat(zig_flags),
-	sources(["host.zig", "engine.zig"]).concat([Build.artifact(glue, "roc_platform_abi.zig", ".out/roc_platform_abi.zig")]),
-	"host.o",
+host_object = glue.and_then(
+	|abi| bootstrap(
+		"host-object",
+		["/zig", "build-obj", "host.zig", "-fPIC", "-fcompiler-rt", "-femit-bin=/tmp/out/host.o"].concat(zig_flags),
+		sources(["host.zig", "engine.zig", "download.zig", "patch.zig"]).concat([Build.artifact(abi, "roc_platform_abi.zig", ".out/roc_platform_abi.zig")]),
+		"host.o",
+	),
 )
 
-host = bootstrap(
-	"host",
-	["/zig", "ar", "rcsD", "/tmp/out/libhost.a", "host.o"],
-	[Build.artifact(host_object, "host.o", "host.o")],
-	"libhost.a",
+host = host_object.and_then(
+	|object| bootstrap(
+		"host",
+		["/zig", "ar", "rcsD", "/tmp/out/libhost.a", "host.o"],
+		[Build.artifact(object, "host.o", "host.o")],
+		"libhost.a",
+	),
 )
 
 executor = bootstrap(
@@ -81,18 +103,20 @@ executor = bootstrap(
 	"six",
 )
 
-link_inputs = ["x64musl", "x64v1musl"].map(
+link_inputs = |library| ["x64musl", "x64v1musl"].map(
 	|target| {
 		dir = "platform/targets/${target}"
-		[Build.artifact(host, "libhost.a", "${dir}/libhost.a"), Build.source("${dir}/rcrt1.o", "${dir}/rcrt1.o"), Build.source("${dir}/libc.a", "${dir}/libc.a")]
+		[Build.artifact(library, "libhost.a", "${dir}/libhost.a"), Build.source("${dir}/rcrt1.o", "${dir}/rcrt1.o"), Build.source("${dir}/libc.a", "${dir}/libc.a")]
 	},
 ).join()
 
-configurer = bootstrap(
-	"configurer",
-	["/roc", "build", "plan.roc", "--output=/tmp/out/six-configure"],
-	platform_files.concat(sources(["plan.roc"])).concat(link_inputs),
-	"six-configure",
+configurer = host.and_then(
+	|library| bootstrap(
+		"configurer",
+		["/roc", "build", "plan.roc", "--opt=dev", "--output=/tmp/out/six-configure"],
+		platform_files.concat(sources(["plan.roc"])).concat(link_inputs(library)),
+		"six-configure",
+	),
 )
 
 plan = [
@@ -103,7 +127,8 @@ plan = [
 	configurer,
 	generate,
 	server,
-	Build.task("//app:probe", "probe", server_action(["probe"])),
+	Build.target({ name: "//cargo:app", group: "crates", outputs: ["app"] }, crates),
+	demo("//app:probe", "probe", ["probe"]),
 	example("docs", "README.md", []),
 	example("test", "test.txt", [Build.source("demo/src/message.txt", "message.txt")]),
 ]

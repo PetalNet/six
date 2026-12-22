@@ -7,6 +7,17 @@ const patch = @import("patch.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
+/// Whether `url` lies under `origin`, which is exactly `https://` and an
+/// authority, such as `https://static.crates.io`.
+pub fn within(origin: Str, url: Str) bool {
+    if (!std.mem.startsWith(u8, origin, "https://") or origin.len == "https://".len) return false;
+    if (std.mem.findAny(u8, origin["https://".len..], "/?#@\\") != null) return false;
+    return url.len > origin.len and std.mem.startsWith(u8, url, origin) and url[origin.len] == '/';
+}
+
+/// Unpacking shares one staging directory, and pins may share an archive.
+var unpacking: std.Io.Mutex = .init;
+
 pub const Download = struct {
     path: Str,
     url: Str,
@@ -88,6 +99,8 @@ pub const Download = struct {
     /// place. Only directories and regular files with checked relative paths
     /// are created; links and special entries fail.
     fn extract(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
+        unpacking.lockUncancelable(io);
+        defer unpacking.unlock(io);
         const cwd = std.Io.Dir.cwd();
         const tree = try self.sourcePath(a);
         // `<tree>.exec` lists the entries that had the execute bit, which a
@@ -196,13 +209,16 @@ pub const Download = struct {
         }
     }
 
-    pub fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool, registry: bool) !void {
+    /// Makes the verified source available at `sourcePath`. Returns whether it
+    /// had to be copied or downloaded. `strict` allows neither redirects nor
+    /// workspace files, so only the URL's own origin can answer.
+    pub fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool, strict: bool) !bool {
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(self.path);
         // `file:` names an archive in the workspace, such as a pnpm `file:` tarball.
         const local = if (std.mem.startsWith(u8, self.url, "file:")) self.url[5..] else null;
         if (local) |path| {
-            if (registry) return error.InvalidSourceUrl;
+            if (strict) return error.InvalidSourceUrl;
             try engine.checkPath(path);
         } else if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
         _ = try self.key(a);
@@ -216,10 +232,10 @@ pub const Download = struct {
         const dest = try self.cachePath(a);
         if (self.verify(io, dest)) |_| {
             if (self.unpack != null) try self.extract(io, a, log);
-            return;
+            return false;
         } else |err| switch (err) {
             error.FileNotFound => {},
-            error.SourceChecksumMismatch, error.StreamTooLong => if (offline) return err else try cwd.deleteFile(io, dest),
+            error.SourceChecksumMismatch, error.StreamTooLong => if (offline) return err, // else replaced below
             else => return err,
         }
         if (offline and local == null) {
@@ -227,7 +243,9 @@ pub const Download = struct {
             return error.OfflineCacheMiss;
         }
         try cwd.createDirPath(io, ".out/sources");
-        const tmp = ".out/sources/.partial";
+        // Different downloads may run at once, even of the same bytes.
+        const id = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, self.url), try self.sourcePath(a));
+        const tmp = try std.fmt.allocPrint(a, ".out/sources/.partial-{x}", .{id});
         try cwd.deleteTree(io, tmp);
         defer cwd.deleteFile(io, tmp) catch {};
         if (local) |path| {
@@ -235,12 +253,12 @@ pub const Download = struct {
             try self.verify(io, tmp);
             try cwd.rename(tmp, cwd, dest, io);
             if (self.unpack != null) try self.extract(io, a, log);
-            return;
+            return true;
         }
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
         var child = try std.process.spawn(io, .{
-            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", if (registry) "0" else "50", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
+            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", if (strict) "0" else "50", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
             .stdin = .ignore,
         });
         const term = try child.wait(io);
@@ -248,5 +266,6 @@ pub const Download = struct {
         try self.verify(io, tmp);
         try cwd.rename(tmp, cwd, dest, io);
         if (self.unpack != null) try self.extract(io, a, log);
+        return true;
     }
 };

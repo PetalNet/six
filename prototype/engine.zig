@@ -1,6 +1,7 @@
 // Generic action executor for the pure Roc plan.
 const std = @import("std");
 const builtin = @import("builtin");
+const download = @import("download.zig");
 
 const windows = builtin.os.tag == .windows;
 // Windows orchestrates Linux actions through WSL2, targeting Windows by default.
@@ -76,7 +77,53 @@ pub const Task = struct {
     target: []const u8,
     deps: []const []const u8,
     action: ?Action,
+    /// Whether the action writes `Fragment` JSON to its output `graph.json`.
+    chooses: bool = false,
+    /// What the fragment's result supplies in the choosing task's place.
+    expands: []const []const u8 = &.{},
+    /// Origins, such as `https://static.crates.io`, that tasks in the chosen
+    /// graph may fetch from. Only a chooser in the plan can introduce one.
+    origins: []const []const u8 = &.{},
+    /// In place of an action, a pinned download that becomes output `source`.
+    fetch: ?download.Download = null,
+
+    /// Leaves unused later fields out, so they are not part of other tasks' keys.
+    pub fn jsonStringify(self: Task, w: anytype) !void {
+        try w.beginObject();
+        inline for (@typeInfo(Task).@"struct".field_names) |field| {
+            const unused = if (std.mem.eql(u8, field, "chooses"))
+                !self.chooses
+            else if (std.mem.eql(u8, field, "expands"))
+                self.expands.len == 0
+            else if (std.mem.eql(u8, field, "origins"))
+                self.origins.len == 0
+            else
+                std.mem.eql(u8, field, "fetch") and self.fetch == null;
+            if (!unused) {
+                try w.objectField(field);
+                try w.write(@field(self, field));
+            }
+        }
+        try w.endObject();
+    }
+
+    fn provides(self: Task, name: []const u8) !void {
+        if (self.fetch != null) return if (std.mem.eql(u8, name, "source")) {} else error.UnknownOutput;
+        const action = self.action orelse return error.NoDependencyOutput;
+        if (self.chooses) {
+            for (self.expands) |output| if (std.mem.eql(u8, output, name)) return;
+        } else for (action.outputs) |output| if (std.mem.eql(u8, output.name, name)) return;
+        return error.UnknownOutput;
+    }
 };
+
+/// A graph chosen by an action at build time. All its tasks run. They may
+/// depend on each other and on any task their chooser can see. `result` names
+/// one of those, unless nothing uses the graph's outputs.
+pub const Fragment = struct { tasks: []const Task, result: ?[]const u8 };
+/// Limits on chosen graphs, which could otherwise grow without end.
+const max_tasks = 16384;
+const max_depth = 64;
 
 /// An analyzed plan: the declared tasks plus dense dependency rows. A
 /// persistent executor retains one of these between builds and replacements.
@@ -86,13 +133,6 @@ pub const Plan = struct {
     offsets: []u32,
     edges: []u32,
     digest: [32]u8,
-
-    fn find(tasks: []const Task, name: []const u8) ?usize {
-        for (tasks, 0..) |task, i| {
-            if (std.mem.eql(u8, task.name, name)) return i;
-        }
-        return null;
-    }
 
     fn visit(self: *const Plan, states: []u8, order: *std.ArrayList(usize), allocator: std.mem.Allocator, i: usize) !void {
         if (states[i] == 1) return error.DependencyCycle;
@@ -105,20 +145,21 @@ pub const Plan = struct {
         try order.append(allocator, i);
     }
 
-    /// Resolves an artifact input to its producer's task ID.
-    fn producerOf(tasks: []const Task, task: Task, input: Input) !usize {
-        const producer = find(tasks, input.producer orelse return error.InvalidInput) orelse return error.UnknownDependency;
-        var declared = false;
-        for (task.deps) |dep| declared = declared or std.mem.eql(u8, dep, tasks[producer].name);
-        if (!declared) return error.UndeclaredDependency;
-        const output_name = input.output orelse return error.InvalidInput;
-        const producer_action = tasks[producer].action orelse return error.NoDependencyOutput;
-        var found = false;
-        for (producer_action.outputs) |output| found = found or std.mem.eql(u8, output.name, output_name);
-        if (!found) return error.UnknownOutput;
+    /// Resolves an artifact input to its producer's task ID. `ids` holds the
+    /// task's dependencies, in the order of `task.deps`.
+    fn producerOf(tasks: []const Task, ids: []const u32, task: Task, input: Input) !usize {
+        const name = input.producer orelse return error.InvalidInput;
+        const producer = for (task.deps, ids) |dep, id| {
+            if (std.mem.eql(u8, dep, name)) break id;
+        } else return error.UndeclaredDependency;
+        try tasks[producer].provides(input.output orelse return error.InvalidInput);
         return producer;
     }
 };
+
+/// A finished task's outputs: a directory in the store that holds each by
+/// name, or, with a digest, one verified source to mount in place.
+pub const Built = struct { path: []const u8, digest: ?[]const u8 = null };
 
 pub const Stats = struct { hits: u32 = 0, misses: u32 = 0 };
 
@@ -462,6 +503,30 @@ fn syncDir(io: std.Io, path: []const u8) !void {
 // Serialize publication, not sandbox execution.
 var publication: std.Io.Mutex = .init;
 
+/// The actions now running. Several graphs can choose one action, in which
+/// case the first runs it and the others find its result in the store.
+const InFlight = struct {
+    const a = std.heap.page_allocator;
+    mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
+    keys: std.AutoHashMapUnmanaged([64]u8, void) = .empty,
+
+    fn claim(self: *InFlight, io: std.Io, key: [64]u8) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.keys.contains(key)) self.changed.waitUncancelable(io, &self.mutex);
+        try self.keys.put(a, key, {});
+    }
+
+    fn release(self: *InFlight, io: std.Io, key: [64]u8) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        _ = self.keys.remove(key);
+        self.changed.broadcast(io);
+    }
+};
+var in_flight: InFlight = .{};
+
 fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []const u8, outputs: []const Output) !void {
     publication.lockUncancelable(io);
     defer publication.unlock(io);
@@ -560,10 +625,23 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
     if (!windows) try cwd.access(io, complete, .{});
 }
 
-fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, results: []const ?[]const u8, task: Task, action: Action) ![]const u8 {
+fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, deps: []const u32, results: []const ?Built, task: Task, declared: Action) ![]const u8 {
     if (!std.mem.eql(u8, task.build, native) or
         !std.mem.eql(u8, task.host, native) or std.meta.stringToEnum(Platform, task.target) == null)
         return error.UnsupportedPlatform;
+
+    // A fetched source is pinned like a package's download: its digest stands
+    // for its bytes, and the action mounts it in place.
+    var action = declared;
+    const inputs_built = try allocator.dupe(Input, declared.inputs);
+    for (inputs_built) |*input| {
+        if (input.producer == null) continue;
+        const built = results[try Plan.producerOf(tasks, deps, task, input.*)] orelse return error.DependencyNotBuilt;
+        const digest = built.digest orelse continue;
+        if (input.overlay) return error.InvalidInput;
+        input.* = .{ .path = input.path, .source = built.path, .digest = digest };
+    }
+    action.inputs = inputs_built;
 
     if (action.argv.len == 0 or action.outputs.len == 0) return error.InvalidAction;
     try checkPath(action.toolchain);
@@ -636,8 +714,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             try checkPath(source);
             break :blk source;
         } else blk: {
-            const producer = try Plan.producerOf(tasks, task, input);
-            break :blk try std.fs.path.join(allocator, &.{ results[producer] orelse return error.DependencyNotBuilt, input.output.? });
+            const producer = try Plan.producerOf(tasks, deps, task, input);
+            break :blk try std.fs.path.join(allocator, &.{ results[producer].?.path, input.output.? });
         };
         const tree = try Tree.list(io, allocator, path, input.exclude);
         trees[i] = tree;
@@ -695,6 +773,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const key = std.fmt.bytesToHex(digest, .lower);
     const store = try std.fmt.allocPrint(allocator, ".out/store/{s}", .{key});
     const complete = try std.fmt.allocPrint(allocator, "{s}/.complete", .{store});
+    try in_flight.claim(io, key);
+    defer in_flight.release(io, key);
     if (cwd.access(io, complete, .{})) |_| {
         for (action.outputs) |output| {
             const kind = (try statEntry(io, try std.fs.path.join(allocator, &.{ store, output.name }))).kind;
@@ -942,7 +1022,7 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
         try plan.visit(states, &order, allocator, i);
         const action = task.action orelse continue;
         for (action.inputs) |input| {
-            if (input.source == null) _ = try Plan.producerOf(tasks, task, input);
+            if (input.source == null and input.script == null) _ = try Plan.producerOf(tasks, plan.edges[plan.offsets[i]..plan.offsets[i + 1]], task, input);
         }
     }
     return plan;
@@ -950,16 +1030,184 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
 
 /// Builds the selected group from an analyzed plan.
 pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, jobs: usize, plan: *const Plan, group: []const u8) !void {
-    var scheduler = try Scheduler.init(io, allocator, log, stats, plan.tasks.len, jobs);
+    const dynamic = for (plan.tasks) |task| {
+        if (task.chooses) break true;
+    } else false;
+    const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
+    var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, jobs);
     defer scheduler.deinit();
-    for (scheduler.nodes, 0..) |*node, i| node.deps = plan.edges[plan.offsets[i]..plan.offsets[i + 1]];
+    var graph: Graph = .{ .a = allocator, .scheduler = &scheduler, .tasks = try .initCapacity(allocator, capacity) };
+    graph.tasks.appendSliceAssumeCapacity(plan.tasks);
+    for (scheduler.nodes[0..plan.tasks.len], 0..) |*node, i| node.deps = plan.edges[plan.offsets[i]..plan.offsets[i + 1]];
+    if (dynamic) {
+        const root = try allocator.create(Graph.Scope);
+        root.* = .{ .parent = null, .depth = 0 };
+        for (plan.tasks, 0..) |task, i| {
+            try root.names.put(allocator, task.name, @intCast(i));
+            try graph.known.put(allocator, try graph.identity(task, scheduler.nodes[i].deps), @intCast(i));
+            if (task.chooses) try graph.scopes.put(allocator, @intCast(i), root);
+        }
+    }
     try log.print("Selected group: {s}\nBuild order:\n", .{group});
     for (plan.tasks, 0..) |task, i| {
         if (std.mem.eql(u8, task.group, group)) try scheduler.activate(plan.tasks, i);
     }
     if (scheduler.ready.items.len == 0) return error.UnknownGroup;
-    while (try scheduler.next(plan.tasks)) |_| {}
+    while (try scheduler.next(graph.tasks.items)) |i| {
+        if (graph.tasks.items[i].chooses) try graph.expand(@intCast(i));
+    }
 }
+
+/// Grows a plan with the fragments its actions choose. Names are scoped to
+/// their fragment, while identical tasks with identical dependencies are one
+/// node, whichever fragment chose them.
+const Graph = struct {
+    const Scope = struct { names: std.StringHashMapUnmanaged(u32) = .empty, parent: ?*const Scope, depth: usize, origins: []const []const u8 = &.{} };
+    a: std.mem.Allocator,
+    scheduler: *Scheduler,
+    /// Never reallocated: workers hold prefixes of it.
+    tasks: std.ArrayList(Task),
+    known: std.AutoHashMapUnmanaged([32]u8, u32) = .empty,
+    /// The names each choosing task can see.
+    scopes: std.AutoHashMapUnmanaged(u32, *const Scope) = .empty,
+
+    fn identity(self: *Graph, task: Task, deps: []const u32) ![32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        const spec = try std.json.Stringify.valueAlloc(self.a, task, .{});
+        defer self.a.free(spec);
+        hashBytes(&hash, spec);
+        hashBytes(&hash, std.mem.sliceAsBytes(deps));
+        return hash.finalResult();
+    }
+
+    fn visible(scope: *const Scope, name: []const u8) ?u32 {
+        var at: ?*const Scope = scope;
+        while (at) |s| : (at = s.parent) if (s.names.get(name)) |id| return id;
+        return null;
+    }
+
+    fn expand(self: *Graph, chooser: u32) !void {
+        const scheduler = self.scheduler;
+        const task = self.tasks.items[chooser];
+        errdefer scheduler.log.print("in the graph chosen by {s}\n", .{task.name}) catch {};
+        const path = try std.fs.path.join(self.a, &.{ scheduler.results[chooser].?.path, "graph.json" });
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(scheduler.io, path, self.a, .limited(16 * 1024 * 1024));
+        const fragment = try std.json.parseFromSliceLeaky(Fragment, self.a, bytes, .{});
+
+        const outer = self.scopes.get(chooser).?;
+        if (outer.depth == max_depth) return error.GraphTooDeep;
+        const scope = try self.a.create(Scope);
+        scope.* = .{ .parent = outer, .depth = outer.depth + 1, .origins = task.origins };
+        var local: std.StringHashMapUnmanaged(usize) = .empty;
+        for (fragment.tasks, 0..) |chosen, i| {
+            if (try local.fetchPut(self.a, chosen.name, i) != null) return error.DuplicateTaskName;
+        }
+        // Dependencies join the graph first.
+        const visiting = try self.a.alloc(bool, fragment.tasks.len);
+        @memset(visiting, false);
+        var stack: std.ArrayList(usize) = .empty;
+        for (0..fragment.tasks.len) |i| try stack.append(self.a, i);
+        while (stack.getLastOrNull()) |i| {
+            const chosen = fragment.tasks[i];
+            if (scope.names.contains(chosen.name)) {
+                _ = stack.pop();
+                continue;
+            }
+            const height = stack.items.len;
+            for (chosen.deps) |name| {
+                const j = local.get(name) orelse continue;
+                if (scope.names.contains(name)) continue;
+                if (visiting[j] or i == j) return error.DependencyCycle;
+                try stack.append(self.a, j);
+            }
+            if (stack.items.len > height) {
+                visiting[i] = true;
+                continue;
+            }
+            const deps = try self.a.alloc(u32, chosen.deps.len);
+            for (chosen.deps, deps) |name, *dep| {
+                dep.* = scope.names.get(name) orelse visible(outer, name) orelse {
+                    try scheduler.log.print("{s} needs unknown task {s}\n", .{ chosen.name, name });
+                    return error.UnknownDependency;
+                };
+            }
+            _ = stack.pop();
+            try scope.names.put(self.a, chosen.name, try self.intern(chosen, deps, scope));
+        }
+        if (fragment.result) |name| {
+            const result = scope.names.get(name) orelse visible(outer, name) orelse return error.UnknownDependency;
+            for (task.expands) |output| try self.tasks.items[result].provides(output);
+            try self.rejectCycle(chooser, result);
+            try scheduler.redirect(self.tasks.items, chooser, result);
+        } else {
+            if (task.expands.len > 0) return error.NoDependencyOutput;
+            scheduler.complete(chooser);
+        }
+        for (fragment.tasks) |chosen| try scheduler.activate(self.tasks.items, scope.names.get(chosen.name).?);
+    }
+
+    fn intern(self: *Graph, task: Task, deps: []const u32, scope: *const Scope) !u32 {
+        const id = try self.identity(task, deps);
+        // A graph may repeat a task it can already see, whose origin was
+        // checked there.
+        const outer = visible(scope.parent.?, task.name);
+        const repeated = if (outer) |known| self.known.get(id) == known else false;
+        if (!repeated) try self.checkOrigins(task, scope);
+        if (task.action) |action| for (action.inputs) |input| {
+            // A digest skips hashing the file, so only Six itself may claim one.
+            if (input.digest != null) return error.InvalidInput;
+            if (input.producer != null) _ = try Plan.producerOf(self.tasks.items, deps, task, input);
+        };
+        const entry = try self.known.getOrPut(self.a, id);
+        if (!entry.found_existing) {
+            if (self.tasks.items.len >= max_tasks) return error.GraphTooLarge;
+            const new: u32 = @intCast(self.tasks.items.len);
+            entry.value_ptr.* = new;
+            self.tasks.appendAssumeCapacity(task);
+            self.scheduler.nodes[new].deps = deps;
+            if (task.chooses) try self.scopes.put(self.a, new, scope);
+        }
+        // One name must not mean two tasks in nested scopes.
+        if (outer) |known| if (known != entry.value_ptr.*) {
+            try self.scheduler.log.print("{s} already names a different task\n", .{task.name});
+            return error.DuplicateTaskName;
+        };
+        return entry.value_ptr.*;
+    }
+
+    fn checkOrigins(self: *Graph, task: Task, scope: *const Scope) !void {
+        if (task.fetch) |source| for (scope.origins) |origin| {
+            if (download.within(origin, source.url)) break;
+        } else {
+            try self.scheduler.log.print("{s} fetches from an undeclared origin: {s}\n", .{ task.name, source.url });
+            return error.UndeclaredOrigin;
+        };
+        for (task.origins) |wanted| for (scope.origins) |origin| {
+            if (std.mem.eql(u8, origin, wanted)) break;
+        } else {
+            try self.scheduler.log.print("{s} allows an undeclared origin: {s}\n", .{ task.name, wanted });
+            return error.UndeclaredOrigin;
+        };
+    }
+
+    /// The chooser waits for its result, which must not wait for the chooser,
+    /// directly or through tasks from an enclosing graph.
+    fn rejectCycle(self: *Graph, chooser: u32, result: u32) !void {
+        const a = std.heap.page_allocator;
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen.deinit(a);
+        var stack: std.ArrayList(u32) = .empty;
+        defer stack.deinit(a);
+        try stack.append(a, result);
+        while (stack.pop()) |id| {
+            if (id == chooser) return error.DependencyCycle;
+            const node = self.scheduler.nodes[id];
+            if (node.done or (try seen.getOrPut(a, id)).found_existing) continue;
+            try stack.appendSlice(a, node.deps);
+            if (node.result) |target| try stack.append(a, target);
+        }
+    }
+};
 
 /// A request may extend its plan between completions. Workers retain only
 /// immutable task prefixes and completed inputs; graph rows stay on the coordinator.
@@ -971,13 +1219,15 @@ pub const Scheduler = struct {
         done: bool = false,
         remaining: usize = 0,
         consumers: std.ArrayList(usize) = .empty,
+        /// The task whose outputs stand in for this one's, once chosen.
+        result: ?u32 = null,
     };
     io: std.Io,
     allocator: std.mem.Allocator,
     log: *std.Io.Writer,
     stats: *Stats,
     workers: std.Io.Select(Event),
-    results: []?[]const u8,
+    results: []?Built,
     nodes: []Node,
     ready: std.ArrayList(usize),
     head: usize = 0,
@@ -985,7 +1235,7 @@ pub const Scheduler = struct {
     running: usize = 0,
 
     pub fn init(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, capacity: usize, limit: usize) !Scheduler {
-        const results = try a.alloc(?[]const u8, capacity);
+        const results = try a.alloc(?Built, capacity);
         @memset(results, null);
         const nodes = try a.alloc(Node, capacity);
         @memset(nodes, .{});
@@ -998,14 +1248,15 @@ pub const Scheduler = struct {
             .stats = stats,
             .results = results,
             .nodes = nodes,
-            .ready = try .initCapacity(a, capacity),
+            // A choosing task is ready twice: to choose, then to take its result.
+            .ready = try .initCapacity(a, capacity * 2),
             .jobs = jobs,
             .workers = .init(io, try a.alloc(Event, jobs.len)),
         };
     }
 
     pub fn deinit(self: *Scheduler) void {
-        while (self.running != 0) _ = self.finish() catch continue;
+        while (self.running != 0) _ = self.finish(&.{}) catch continue;
         self.workers.group.await(self.io) catch unreachable;
         for (self.jobs) |*job| job.arena.deinit();
     }
@@ -1034,7 +1285,7 @@ pub const Scheduler = struct {
         const w = self.log;
         const task = tasks[i];
         try w.print("  {s} [{s}:{s}] build={s} host={s} target={s}", .{
-            task.name, task.group, if (task.action != null) "action" else "aggregate", task.build, task.host, task.target,
+            task.name, task.group, if (task.fetch != null) "fetch" else if (task.action != null) "action" else "aggregate", task.build, task.host, task.target,
         });
         if (task.deps.len > 0) {
             try w.writeAll(" after ");
@@ -1044,6 +1295,18 @@ pub const Scheduler = struct {
             }
         }
         try w.writeAll("\n");
+    }
+
+    /// Completes a finished choosing task once `result` does.
+    fn redirect(self: *Scheduler, tasks: []const Task, i: u32, result: u32) !void {
+        const node = &self.nodes[i];
+        node.result = result;
+        try self.log.print("{s} chose {s}\n", .{ tasks[i].name, tasks[result].name });
+        try self.activate(tasks, result);
+        const target = &self.nodes[result];
+        if (target.done) return self.ready.appendAssumeCapacity(i);
+        try target.consumers.append(self.allocator, i);
+        node.remaining = 1;
     }
 
     fn complete(self: *Scheduler, i: usize) void {
@@ -1060,7 +1323,8 @@ pub const Scheduler = struct {
         while (self.head < self.ready.items.len and self.running < self.jobs.len) {
             const i = self.ready.items[self.head];
             self.head += 1;
-            if (tasks[i].action == null) {
+            if (self.nodes[i].result) |result| self.results[i] = self.results[result];
+            if ((tasks[i].action == null and tasks[i].fetch == null) or self.nodes[i].result != null) {
                 self.complete(i);
                 continue;
             }
@@ -1068,15 +1332,15 @@ pub const Scheduler = struct {
                 if (!slot.busy) break slot;
             } else unreachable;
             job.index = i;
-            try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, self.results });
+            try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, self.nodes[i].deps, self.results });
             job.busy = true;
             self.running += 1;
         }
         if (self.running == 0) return null;
-        return try self.finish();
+        return try self.finish(tasks);
     }
 
-    fn finish(self: *Scheduler) !usize {
+    fn finish(self: *Scheduler, tasks: []const Task) !usize {
         const job = (try self.workers.await()).finished;
         self.running -= 1;
         job.busy = false;
@@ -1085,8 +1349,13 @@ pub const Scheduler = struct {
         self.stats.misses += job.stats.misses;
         try self.log.writeAll(job.output.written());
         try self.log.flush();
-        self.results[job.index] = try self.allocator.dupe(u8, try job.result);
-        self.complete(job.index);
+        const built = try job.result;
+        self.results[job.index] = .{
+            .path = try self.allocator.dupe(u8, built.path),
+            .digest = if (built.digest) |digest| try self.allocator.dupe(u8, digest) else null,
+        };
+        // A choosing task stays incomplete until its chosen result is built.
+        if (job.index >= tasks.len or !tasks[job.index].chooses) self.complete(job.index);
         return job.index;
     }
 };
@@ -1097,14 +1366,29 @@ const Job = struct {
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     stats: Stats = .{},
     output: std.Io.Writer.Allocating = undefined,
-    result: anyerror![]const u8 = undefined,
+    result: anyerror!Built = undefined,
 
-    fn run(job: *Job, io: std.Io, tasks: []const Task, results: []const ?[]const u8) *Job {
+    fn run(job: *Job, io: std.Io, tasks: []const Task, deps: []const u32, results: []const ?Built) *Job {
         const task = tasks[job.index];
         const a = job.arena.allocator();
         job.stats = .{};
         job.output = .init(a);
-        job.result = runAction(io, a, &job.output.writer, &job.stats, tasks, results, task, task.action.?);
+        job.result = if (task.fetch) |source|
+            runFetch(io, a, &job.output.writer, &job.stats, task.name, source)
+        else if (runAction(io, a, &job.output.writer, &job.stats, tasks, deps, results, task, task.action.?)) |store|
+            .{ .path = store }
+        else |err|
+            err;
         return job;
+    }
+
+    /// Runs on the host, outside the sandbox, because it needs the network.
+    fn runFetch(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, name: []const u8, source: download.Download) !Built {
+        errdefer log.print("cannot fetch {s} from {s}\n", .{ name, source.url }) catch {};
+        const fetched = try source.fetch(io, a, log, false, true);
+        const path = try source.sourcePath(a);
+        try log.print("{s} {s}: {s}\n", .{ if (fetched) "fetched" else "cache hit", name, path });
+        if (fetched) stats.misses += 1 else stats.hits += 1;
+        return .{ .path = path, .digest = try source.identity(a) };
     }
 };

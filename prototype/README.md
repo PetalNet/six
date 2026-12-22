@@ -22,6 +22,7 @@ bash prototype/check.sh        # verify bootstrap, CLI contracts and native Carg
 bash prototype/run.sh internal # run just the generator
 bash prototype/run.sh test     # run the demo and verify its output
 bash prototype/run.sh docs     # generate a Markdown usage example from the demo
+bash prototype/run.sh crates   # compile a Cargo workspace, one cached action per crate
 bash prototype/run.sh probe    # expected failure: undeclared private.txt
 cargo install --path prototype/demo --root /tmp/six-demo-install --offline
 # After building, build again without rebuilding the platform or executor:
@@ -531,12 +532,126 @@ To reinstall after changing the self-build recipe inside that plan, remove
 platform's [`Build`](platform/Build.roc) and [`Cargo`](platform/Cargo.roc)
 modules and exports a `plan` value—no `main!`, command-line plumbing, JSON
 encoder, or stdout handoff. `Cargo.run` and `Cargo.binary` supply Cargo's
-command, environment, manifest inputs, and output conventions. `Build.artifact`
-refers to a producer's named output; `Build.task` derives prerequisite edges
-from those references, so the app does not repeat dependency lists.
+command, environment, manifest inputs, and output conventions.
+
+A `Build(a)` is a pure description of work that ends in a value of type `a`.
+`Build.task` ends in a `Built`, whose named outputs other tasks can use.
+`Build.and_then` passes a build's value on, `Build.map` changes it, and
+`Build.all` joins independent builds. `Build.artifact` refers to an output, and
+tasks derive their prerequisite edges from those references.
+
+### A plan can choose tasks from built data
+
+`Build.read` ends in whatever a decoder finds in a task's output, so the next
+step can depend on data that does not exist yet:
+
+```roc
+picked = Build.target(
+	{ name: "//app:picked", group: "app", outputs: ["report"] },
+	scan.and_then(|built| Build.read(built, "choice", parse_choice)).and_then(
+		|choice| match choice {
+			Fast => fast
+			Full => compile.and_then(link)
+		},
+	),
+)
+```
+
+Libraries own the decoding, so an app sees typed values.
+[`Cargo.unit_graph`](platform/Cargo.roc) runs `cargo build --unit-graph` in the
+sandbox and ends in a `UnitGraph`. `Cargo.compile` turns one of its units into
+a `rustc` task for that crate and each library it links:
+
+```roc
+crates = Cargo.unit_graph(workspace).and_then(|graph| Cargo.compile(graph.root))
+```
+
+To compile every unit, pass `graph.units.map(Cargo.compile)` to `Build.all`.
+
+`Build.target` names a build. A group can then select it, and tasks can use its
+`outputs` before the data that decides it exists. The plan accepts only builds
+whose value is known without reading data, so a build that reads needs a
+target.
+
+In [examples/cargo](examples/cargo), `app` depends on `formal`, which depends on
+`words`, which depends on `itoa` from crates.io. Point `app` at `casual` in
+`app/Cargo.toml` and `Cargo.lock`, and `six build crates` compiles `casual` and
+`app`, reuses `words` and `itoa`, and never mentions `formal`. Changing it back
+compiles nothing. An edit to a crate outside the graph reruns only Cargo's
+planning, because the plan it writes is the same. `Cargo.unit_graph` handles
+workspace and crates.io crates without build scripts, procedural macros or
+link-time optimization, and names the crate it refuses.
+
+A function cannot leave the program that defines it, so each choice becomes an
+ordinary action that runs the configurer itself in the sandbox, as
+`six-configure --expand NAME...`, with the data mounted as inputs. It replays
+only the choices that lead to NAME and writes the chosen graph as `graph.json`.
+A target that reads again after its first choice continues as `NAME#2`. The
+action's key covers the configurer and the data. Editing `plan.roc` therefore
+repeats the choices, which take milliseconds, while the tasks they choose keep
+their own keys. The executor knows nothing of Roc functions or Cargo here: it
+adds the tasks in `graph.json` to the running build and starts them.
+
+These rules keep chosen graphs small and predictable:
+
+- Names are local to a chosen graph. A task sees its siblings and the graphs
+  around it, but not a graph chosen elsewhere, whatever order builds finish in.
+- Identical tasks with identical dependencies are one node, whichever graph
+  chose them, so two binaries share the crates they have in common.
+- Every task a chosen build mentions runs, even if nothing uses its value.
+- Builds in `Build.all` that read data proceed independently, each choosing its
+  next tasks as soon as its own data is ready.
+- Repeating a target shares its choices. Repeating an unnamed build that reads
+  shares its tasks but makes each choice again, so name a build before reusing
+  it. One join waits for at most 16,384 reads.
+- A result that waits for the task that chose it fails with `DependencyCycle`.
+- A build holds at most 16,384 tasks and 64 nested choices. Beyond that it
+  fails with `GraphTooLarge` or `GraphTooDeep`. One `graph.json` is limited to
+  16 MiB.
+- Chosen tasks have the same power as `plan.roc`: they can read any file in
+  the workspace. Treat the data that `next` reads as untrusted, and put only
+  checked values into source paths.
+
+### A plan can fetch pinned files
+
+Actions have no network. `Build.fetch` downloads one file on the host instead,
+checks its SHA-256, and gives it to other tasks as the output `source`:
+
+```roc
+itoa = Build.fetch({
+	name: "//crates.io:itoa@1.0.5",
+	group: "app",
+	url: "https://static.crates.io/crates/itoa/itoa-1.0.5.crate",
+	sha256: "fad582f4b9e86b6caa621cabeb0963332d92eea04729ab12892c2533951e6440",
+	unpack: TarGz({ strip: 1 }),
+})
+```
+
+It is the same download that package manifests declare, with the same cache in
+`.out/sources` and the same unpacking rules. A cached file is checked again on
+each build and needs no network, even when the action store is empty. Actions
+mount it read-only and key on its digest, not its URL. It does not count toward
+the 64 MiB input limit. A wrong digest fails with `SourceChecksumMismatch`.
+Redirects fail, so use the URL that serves the file.
+
+A task in `plan.roc` may fetch any URL it states. A chosen graph may fetch only
+from the origins declared where data is read, and a choice inside it cannot add
+more. A library can declare them, as `Cargo.unit_graph` does:
+
+```roc
+crates = choosing.with_origins(["https://static.crates.io"])
+```
+
+Any other URL fails with `UndeclaredOrigin` before a request is made.
+
+Six has no notion of a registry here. `Cargo.unit_graph` reads `Cargo.lock` with
+`Build.read_source`, which is `Build.read` for a workspace file, and turns each
+crates.io entry's name, version and checksum into a fetch. It mounts the crates
+for Cargo in the layout `cargo vendor` writes, adding Cargo's checksum file with
+`Build.text`. Git dependencies and other registries are refused.
 
 The custom [`platform/main.roc`](platform/main.roc) requires
-`List(Build.Task)` and hands it to the Zig host through a structured hosted
+`List(Build(Build.Built))` and hands it to the Zig host through a structured hosted
 function. [`host.zig`](host.zig) uses generated ABI layouts, copies values into
 Zig-owned storage, and recursively releases the transferred Roc values. Its
 Roc allocator checks for leaks on every configuration.

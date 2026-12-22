@@ -1,11 +1,15 @@
 platform "six prototype"
 	requires {
-		plan : List(Build.Task)
+		plan : List(Build(Build.Built))
 	}
 	exposes [Build, Cargo]
 	packages {}
 	provides { "roc_main": main_for_host! }
-	hosted { "roc_configure": Host.configure! }
+	hosted {
+		"roc_configure": Host.configure!,
+		"roc_fail": Host.fail!,
+		"roc_trail": Host.trail!,
+	}
 	targets: {
 		inputs_dir: "targets/",
 		x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
@@ -17,4 +21,7 @@ import Cargo
 import Host
 
 main_for_host! : {} => I32
-main_for_host! = |{}| Host.configure!(plan)
+main_for_host! = |{}| match Host.graph(plan, Host.trail!({})) {
+	Ok(graph) => Host.configure!(graph)
+	Err(message) => Host.fail!(message)
+}

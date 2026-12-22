@@ -2,5 +2,160 @@ import Build
 
 ## Private, structured interface to the Zig host, which hands the plan to the executor.
 Host := [].{
-	configure! : List(Build.Task) => I32
+	Task : {
+		name : Str,
+		group : Str,
+		build : Str,
+		host : Str,
+		target : Str,
+		deps : List(Str),
+		action : [
+			Run({ toolchain : Str, argv : List(Str), env : List(Build.Env), inputs : List(Build.Input), outputs : List(Build.Output), stdout : Str }),
+			Fetch({ url : Str, sha256 : Str, unpack : Str, strip : U8 }),
+			Aggregate,
+		],
+
+		## Whether the action writes graph.json. The chosen graph's result must
+		## supply the outputs in `expands` and may fetch from `origins`.
+		chooses : Bool,
+		expands : List(Str),
+		origins : List(Str),
+	}
+
+	## The choices on the way to the graph being chosen, and all the data they
+	## read, in order.
+	Trail : { names : List(Str), data : List(Str) }
+
+	## `result` is empty when nothing uses the graph's outputs.
+	Graph : { tasks : List(Task), result : Str }
+
+	## No names means the whole plan was requested.
+	trail! : {} => Trail
+	configure! : Graph => I32
+	fail! : Str => I32
+
+	## Replays the choices in `trail`, starting from the plan. Only the
+	## functions on that path run, each with the data it read before.
+	graph : List(Build(Build.Built)), Trail -> Try(Graph, Str)
+	graph = |plan, trail| {
+		whole = Build.all(plan)
+		start = match whole.state {
+			Ready(_) => { tasks: whole.work, result: "", path: [], data: trail.data, seen: Dict.empty() }
+			Failed(message) => {
+				return Err(message)
+			}
+			Waiting(_) => {
+				return Err("the plan has a build that waits for data; name it with Build.target")
+			}
+		}
+		end = trail.names.fold_try(
+			start,
+			|{ tasks, path, data, seen, .. }, name| match tasks.find_first(|task| task.name == name) {
+				Ok({ action: Choose({ reads, .. }), later: Later(choice, step), .. }) => {
+					count = reads.len()
+					chosen = resume(choice, step, data.take_first(count))?
+					Ok({ tasks: chosen.tasks, result: chosen.result, path: path.append({ name, reads }), data: data.drop_first(count), seen: remember(seen, tasks, path) })
+				}
+				_ => Err("${name} does not choose tasks")
+			},
+		)?
+		paths = remember(end.seen, end.tasks, end.path)
+		Ok({ tasks: end.tasks.map(|task| lower(paths.get(task.name) ?? end.path, task)), result: end.result })
+	}
 }
+
+## The graph that a step leads to, given the data it waits for. More reads
+## become another choice, which stands for the rest.
+resume : Build.Choice, Build.Step, List(Str) -> Try({ tasks : List(Build.Task), result : Str }, Str)
+resume = |choice, step, data| {
+	after = match step.state {
+		Waiting(wait) => (wait.next)(data)
+		_ => step
+	}
+	match after.state {
+		Ready(result) => Ok({ tasks: after.work, result })
+		Failed(message) => Err(message)
+		Waiting(_) => {
+			waiting = Build.choices({ ..choice, turn: choice.turn + 1 }, after)
+			result = waiting.last().map_ok(|task| task.name) ?? ""
+			Ok({ tasks: after.work.concat(waiting), result })
+		}
+	}
+}
+
+Path : List({ name : Str, reads : List(Build.Data) })
+
+## Where each choice was first mentioned. A graph that repeats a choice from an
+## enclosing one must describe the same task, so it uses the same path.
+remember : Dict(Str, Path), List(Build.Task), Path -> Dict(Str, Path)
+remember = |seen, tasks, path| tasks.fold(
+	seen,
+	|paths, task| match task.action {
+		Choose(_) if !paths.contains(task.name) => paths.insert(task.name, path)
+		_ => paths
+	},
+)
+
+# Functions cannot leave this process, so a choice becomes an action that runs
+# this same program again on the data that led to it.
+lower : Path, Build.Task -> Host.Task
+lower = |path, task| {
+	run = |spec, stdout| Run({ toolchain: spec.toolchain, argv: spec.argv, env: spec.env, inputs: spec.inputs, outputs: spec.outputs, stdout })
+	plain = |action| { action, chooses: Bool.False, expands: [], origins: [], deps: task.deps }
+	lowered = match task.action {
+		Aggregate => plain(Aggregate)
+		Act(Run(spec)) => plain(run(spec, ""))
+		Act(Capture({ toolchain, argv, env, inputs, output })) => plain(
+			run({ toolchain, argv, env, inputs, outputs: [Build.output(output, output)] }, output),
+		)
+		Fetch({ url, sha256, unpack }) => match unpack {
+			File => plain(Fetch({ url, sha256, unpack: "", strip: 0 }))
+			TarGz({ strip }) => plain(Fetch({ url, sha256, unpack: "tar.gz", strip }))
+		}
+		Choose({ reads: own, origins, outputs }) => {
+			whole = path.append({ name: task.name, reads: own })
+			reads = whole.map(|step| step.reads).join()
+			data = reads.map_with_index(
+				|read, i| match read {
+					Output({ producer, output }) => Artifact({ producer, output, path: "data/${i.to_str()}" })
+					Checkout(source) => Build.source(source, "data/${i.to_str()}")
+				},
+			)
+			{
+				action: run(
+					{
+						toolchain: "bootstrap.lock",
+						argv: [Build.input_path("six-configure"), "--expand"].concat(whole.map(|{ name, .. }| name)),
+						env: [],
+						inputs: [Build.source(".out/six-configure", "six-configure")].concat(data),
+						outputs: [Build.output("graph.json", "graph.json")],
+					},
+					"",
+				),
+				chooses: Bool.True,
+				expands: outputs,
+				origins,
+				deps: reads.map(
+					|read| match read {
+						Output({ producer, .. }) => [producer]
+						Checkout(_) => []
+					},
+				).join(),
+			}
+		}
+	}
+	{
+		name: task.name,
+		group: task.group,
+		build: platform_name,
+		host: platform_name,
+		target: platform_name,
+		deps: lowered.deps,
+		action: lowered.action,
+		chooses: lowered.chooses,
+		expands: lowered.expands,
+		origins: lowered.origins,
+	}
+}
+
+platform_name = "linux-x86_64"

@@ -38,6 +38,7 @@ class Six(unittest.TestCase):
             shutil.copy(ROOT / '.out' / name, self.out)
         for name in ('platform', 'demo', 'generator', 'packages'):
             shutil.copytree(ROOT / name, self.work / name, ignore=shutil.ignore_patterns('target'))
+        shutil.copytree(ROOT / 'examples/cargo', self.work / 'examples/cargo', ignore=shutil.ignore_patterns('target'))
         shutil.copy(ROOT / 'six.json', self.work)
         for source in [*ROOT.glob('*.zig'), *ROOT.glob('*.lock'), *ROOT.glob('*.sh'), ROOT / 'plan.roc']:
             shutil.copy(source, self.work)
@@ -89,6 +90,11 @@ class Six(unittest.TestCase):
                     self.send_error(404)
                     return
                 payload = files[self.path]
+                if isinstance(payload, str):
+                    self.send_response(302)
+                    self.send_header('Location', payload)
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(payload)))
                 self.end_headers()
@@ -1490,6 +1496,255 @@ fi
         changed = self.work / log.split('artifact //app:docs/README.md: ')[1].splitlines()[0]
         self.assertIn('    wrong', changed.read_text())
 
+    def test_cargo_crates(self):
+        app = self.work / 'examples/cargo/app/Cargo.toml'
+        lock = self.work / 'examples/cargo/Cargo.lock'
+        crates = lambda log, verb: sorted(re.findall(rf'{verb} //cargo:(\w+)@', log))
+
+        def run(log):
+            binary = self.work / log.split('//cargo:app@0.1.0/app: ')[1].splitlines()[0]
+            return subprocess.check_output([binary / 'app' if binary.is_dir() else binary], text=True)
+
+        first = self.cli('build', 'crates')
+        self.assertEqual(crates(first, 'building'), ['app', 'formal', 'itoa', 'words'])
+        self.assertNotIn('casual', first)
+        warm = self.cli('build', 'crates')
+        self.assertNotIn('building //', warm)
+        self.assertEqual(warm.count('cache hit '), 8)
+        self.assertEqual(run(warm), 'Good evening, Six! (3 letters)\n')
+
+        # Without a network, the verified crate rebuilds everything else.
+        curl = self.work / 'bin/curl'
+        curl.parent.mkdir()
+        curl.write_text('#!/bin/sh\nexit 7\n')
+        curl.chmod(0o755)
+        offline = dict(os.environ, PATH=f"{curl.parent}:{os.environ['PATH']}")
+        shutil.rmtree(self.out / 'store')
+        log = self.cli('build', 'crates', env=offline)
+        self.assertIn('cache hit //crates.io:itoa@1.0.5', log)
+        self.assertEqual(crates(log, 'building'), ['app', 'formal', 'itoa', 'words'])
+        self.assertEqual(run(self.cli('build', 'crates', env=offline)), 'Good evening, Six! (3 letters)\n')
+        shutil.rmtree(self.out / 'sources')
+        self.assertIn('SourceFetchFailed', self.cli('build', 'crates', env=offline, code=1))
+
+        # An unselected crate changes Cargo's input but not its plan.
+        casual = self.work / 'examples/cargo/casual/src/lib.rs'
+        casual.write_text(casual.read_text().replace('Hey', 'Hiya'))
+        self.assertEqual(re.findall('building (//.*?) ', self.cli('build', 'crates')), ['//cargo:app:plan'])
+
+        # The discovered dependency decides what runs; the shared crate stays cached.
+        manifest, locked = app.read_text(), lock.read_text()
+        app.write_text(manifest.replace('formal', 'casual'))
+        lock.write_text(locked.replace(' "formal",', ' "casual",'))
+        log = self.cli('build', 'crates')
+        self.assertEqual(crates(log, 'building'), ['app', 'casual'])
+        self.assertEqual(crates(log, 'cache hit'), ['itoa', 'words'])
+        self.assertNotIn('formal', log)
+        self.assertEqual(run(self.cli('build', 'crates')), 'Hiya, Six! (3 letters)\n')
+        app.write_text(manifest)
+        lock.write_text(locked)
+        self.assertNotIn('building //cargo:app@', self.cli('build', 'crates'))
+
+        for wrong, reason in [(re.sub('checksum = ".*"', f'checksum = "{"0" * 64}"', locked), 'SourceChecksumMismatch'),
+                              (locked.replace('source = "registry+', 'source = "git+'), 'itoa is not a crates.io package')]:
+            lock.write_text(wrong)
+            self.assertIn(reason, self.cli('build', 'crates', code=1))
+        lock.write_text(locked)
+        (self.work / 'examples/cargo/words/build.rs').write_text('fn main() {}\n')
+        self.assertIn('targets are not supported', self.cli('build', 'crates', code=1))
+
+    def test_fetch(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+            info = tarfile.TarInfo('kit-1/inner/data.txt')
+            info.size = 4
+            tar.addfile(info, io.BytesIO(b'tree'))
+        files = {'/data.txt': b'pinned', '/moved.txt': '/data.txt', '/kit.tgz': archive.getvalue()}
+        _, env, base, requests = self.https(files)
+        pin = lambda path: hashlib.sha256(files[path]).hexdigest()
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+
+            get = |name, path, sha256, unpack| Build.fetch({ name, group: "x", url: "BASE${path}", sha256, unpack })
+
+            data = |name, path| get(name, path, "DATA", File)
+
+            cat = |name, group, paths, inputs| Build.task(name, group, Capture({
+                toolchain: "node.lock",
+                argv: ["/bin/cat"].concat(paths),
+                env: [],
+                inputs,
+                output: "text",
+            }))
+
+            show = |name, source| cat(name, "x", ["in"], [Build.artifact(source, "source", "in")])
+
+            choose = |name, group, origins, next| Build.target(
+                { name, group, outputs: ["text"] },
+                Build.read_source("path.txt", |path| Ok(path)).and_then(next).with_origins(origins),
+            )
+
+            fetching = |path| data("//file", path).and_then(|file| show("//shown", file))
+
+            static = data("//static", "/data.txt")
+
+            kit = get("//kit", "/kit.tgz", "KIT", TarGz({ strip: 1 }))
+
+            wrong = get("//wrong", "/data.txt", "KIT", File)
+
+            moved = data("//moved", "/moved.txt")
+
+            plan = [
+                static,
+                kit,
+                wrong,
+                moved,
+                static.and_then(|file| kit.and_then(|tree| cat("//use", "use", ["in", "kit/inner/data.txt", "kit/note"], [
+                    Build.artifact(file, "source", "in"),
+                    Build.artifact(tree, "source", "kit"),
+                    Build.text("+text", "kit/note"),
+                ]))),
+                wrong.and_then(|file| Build.group("//wrong-digest", "wrong", [file])),
+                moved.and_then(|file| Build.group("//redirect", "redirect", [file])),
+                choose("//chosen", "chosen", ["BASE"], fetching),
+                choose("//undeclared", "undeclared", [], fetching),
+                choose("//prefix", "prefix", ["PREFIX"], fetching),
+                choose("//widen", "widen", [], |_| choose("//inner", "x", ["BASE"], fetching)),
+                choose("//declared", "declared", [], |_| static.and_then(|file| show("//again", file))),
+            ]
+            """).replace('PREFIX', base[:-1]).replace('BASE', base).replace('DATA', pin('/data.txt')).replace('KIT', pin('/kit.tgz')))
+        (self.work / 'path.txt').write_text('/data.txt')
+        log = self.cli('build', 'use', env=env)
+        result = self.work / log.split('artifact //use/text: ')[1].splitlines()[0]
+        self.assertEqual(result.read_text(), 'pinnedtree+text')
+        self.assertEqual(sorted(requests), ['/data.txt', '/kit.tgz'])
+
+        # The digest names the source, so a chosen graph reuses the cached one.
+        self.assertIn('cache hit //file', self.cli('build', 'chosen', env=env))
+        # The plan already states this one, so no origin needs declaring.
+        self.assertIn('building //again', self.cli('build', 'declared', env=env))
+        self.assertEqual(len(requests), 2)
+
+        for group in ('undeclared', 'prefix', 'widen'):
+            self.assertIn('UndeclaredOrigin', self.cli('build', group, env=env, code=1))
+        self.assertEqual(len(requests), 2)
+        for corrupt in self.out.glob(f'sources/{pin("/data.txt")}'):
+            corrupt.write_bytes(b'corrupt')
+        self.assertIn('fetched //file', self.cli('build', 'chosen', env=env))
+        shutil.rmtree(self.out / 'sources')
+        for group, reason in [('wrong', 'SourceChecksumMismatch'), ('redirect', 'SourceFetchFailed')]:
+            self.assertIn(reason, self.cli('build', group, env=env, code=1))
+        self.assertEqual(list((self.out / 'sources').iterdir()), [])
+
+    def test_chosen_graphs(self):
+        # Hold the chooser's data until unrelated work finishes.
+        wrapper = self.work / 'bwrap'
+        wrapper.write_text(f'''#!/bin/bash
+case "$*" in
+  *held.txt*)
+    for i in {{1..200}}; do [[ -f .out/unrelated ]] && break; sleep .025; done
+    [[ -f .out/unrelated ]] || exit 1;;
+  *unrelated.txt*) touch .out/unrelated;;
+esac
+exec {shutil.which('bwrap')} "$@"
+''')
+        wrapper.chmod(0o755)
+        env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='2')
+        for name in ('held', 'unrelated', 'a', 'b'):
+            (self.work / f'{name}.txt').write_text(name)
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+
+            cat = |name, group, inputs| Build.task(name, group, Capture({
+                toolchain: "node.lock",
+                argv: ["/bin/cat"].concat(inputs.map(|input| match input {
+                    Source({ path, .. }) => path
+                    Artifact({ path, .. }) => path
+                    Text({ path, .. }) => path
+                })),
+                env: [],
+                inputs,
+                output: "text",
+            }))
+
+            file = |name| Build.source("${name}.txt", "${name}.txt")
+
+            held = cat("//held", "share", [file("held")])
+
+            read = |build| build.and_then(|built| Build.read(built, "text", |text| Ok(text)))
+
+            choose = |name, group, next| Build.target({ name, group, outputs: ["text"] }, read(held).and_then(next))
+
+            join = |name, group, builds| Build.all(builds).and_then(
+                |parts| cat(name, group, parts.map_with_index(|part, i| Build.artifact(part, "text", i.to_str()))),
+            )
+
+            # Both choose //shared, and each has its own //local.
+            pick = |name| choose("//pick-${name}", "share", |data| {
+                shared = cat("//shared", "x", [file("a")])
+                local = shared.and_then(|built| cat("//local", "x", [file(name), Build.artifact(built, "text", "shared")]))
+                choose("//nested", "x", |again| if (again == data) join("//last", "x", [local]) else Build.fail("the data changed"))
+            })
+
+            # //held waits for //unrelated, which only the second branch chooses.
+            branches = Build.target(
+                { name: "//branches", group: "share", outputs: ["text"] },
+                join("//joined", "x", [
+                    read(held).and_then(|_| join("//after", "x", [choose("//inner", "x", |_| cat("//slow", "x", [file("b")]))])),
+                    read(cat("//quick", "x", [file("a")])).and_then(|_| cat("//unrelated", "x", [file("unrelated")])),
+                ]),
+            )
+
+            # The choice repeats a target that it has already read.
+            again = Build.target({ name: "//again", group: "share", outputs: ["text"] }, read(branches).and_then(|_| join("//twice", "x", [branches, branches])))
+
+            grow : Str -> Build(Build.Built)
+            grow = |name| choose(name, "deep", |_| grow("${name}+"))
+
+            waits = cat("//waits", "x", [Artifact({ producer: "//cycle", output: "text", path: "text" })])
+
+            loop = cat("//loop", "x", [Artifact({ producer: "//loop", output: "text", path: "text" })])
+
+            stranger = cat("//stranger", "x", [Artifact({ producer: "//shared", output: "text", path: "text" })])
+
+            plan = [
+                join("//both", "share", [pick("a"), pick("b")]),
+                branches,
+                again,
+                grow("//grow"),
+                waits,
+                choose("//cycle", "cycle", |_| waits),
+                choose("//self", "self-cycle", |_| loop),
+                choose("//clash", "clash", |_| cat("//held", "x", [file("b")])),
+                choose("//scope", "scope", |_| stranger),
+                choose("//refuse", "refuse", |data| Build.fail("refused ${data}")),
+                choose("//fan", "fan", |_| List.repeat("//twin", 40).fold(read(held).and_then(|_| held), |last, name| join(name, "x", [last, last]))),
+                choose("//wide", "wide", |_| join("//all", "x", List.repeat("x", 20000).map_with_index(
+                    |_, i| cat("//leaf-${i.to_str()}", "x", [file("a")]),
+                ))),
+            ]
+            """))
+        log = self.cli('build', 'share', env=env)
+        self.assertLess(log.index('artifact //unrelated/'), log.index('artifact //held/'))
+        ran = {'shared': 1, 'local': 2, 'last': 2, 'slow': 1, 'unrelated': 1, 'after': 1, 'joined': 1}
+        self.assertEqual({name: log.count(f'building //{name} ') for name in ran}, ran)
+        for name, text in [('both', 'aaba'), ('joined', 'bunrelated'), ('twice', 'bunrelated' * 2)]:
+            self.assertEqual((self.work / log.split(f'artifact //{name}/text: ')[1].splitlines()[0]).read_text(), text)
+        warm = self.cli('build', 'share')
+        self.assertNotIn('building //', warm)
+        for group, reason in [('deep', 'GraphTooDeep'), ('cycle', 'DependencyCycle'), ('self-cycle', 'DependencyCycle'),
+                              ('clash', 'DuplicateTaskName'), ('scope', '//stranger needs unknown task //shared'),
+                              ('refuse', 'refused held'), ('wide', 'GraphTooLarge'),
+                              ('fan', 'name the builds it repeats with Build.target')]:
+            with self.subTest(group):
+                self.assertIn(reason, self.cli('build', group, code=1))
+        self.plan.write_text(self.plan.read_text().replace('plan = [', 'plan = [\n    read(held).and_then(|_| held),'))
+        self.assertIn('name it with Build.target', self.cli('build', 'share', code=1))
+
     def test_plan_replacement_and_recovery(self):
         server = self.serve()
         original = self.plan.read_text()
@@ -1499,7 +1754,7 @@ fi
         self.assertIn(f'executor pid {server.pid}: building generation 2', log)
         self.assertIn('cache hit //app:generate', log)
         self.assertIn('building //app:server', log)
-        for invalid, reason in [(original.replace('\n\tgenerate,\n', '\n'), 'UnknownDependency'),
+        for invalid, reason in [(original.replace('[Build.artifact(message, ', '[Artifact({ producer: "//missing", output: "x", path: "x" }), Build.artifact(message, '), 'UnknownDependency'),
                                 (original + '\nbroken = 1 + "x"\n', 'ConfigureFailed')]:
             self.plan.write_text(invalid)
             self.assertIn(reason, self.cli('build', code=1))

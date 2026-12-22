@@ -6,6 +6,7 @@ const engine = @import("engine.zig");
 const pnpm = @import("pnpm.zig");
 const packlist = @import("packlist.zig");
 const Download = @import("download.zig").Download;
+const within = @import("download.zig").within;
 const Str = []const u8;
 const Version = std.SemanticVersion;
 const Allocator = std.mem.Allocator;
@@ -34,15 +35,14 @@ const Registry = struct {
         const uri = std.Uri.parse(self.url) catch return error.InvalidSourceUrl;
         if (uri.host == null or uri.user != null or uri.password != null) return error.InvalidSourceUrl;
         const index = Download{ .path = "index.json", .url = self.url, .sha256 = self.sha256 };
-        try index.fetch(io, a, log, offline, true);
+        _ = try index.fetch(io, a, log, offline, true);
         return readJson([]const Manifest, io, a, log, try index.cachePath(a));
     }
 
     fn checkSource(self: Registry, url: Str) !void {
         const authority = self.url["https://".len..];
         const end = std.mem.findAny(u8, authority, "/?#") orelse authority.len;
-        const origin = self.url[0 .. "https://".len + end];
-        if (url.len <= origin.len or !std.mem.startsWith(u8, url, origin) or url[origin.len] != '/') return error.ForeignRegistrySource;
+        if (!within(self.url[0 .. "https://".len + end], url)) return error.ForeignRegistrySource;
     }
 };
 const Manifest = struct {
@@ -405,7 +405,7 @@ const Resolver = struct {
             if (pkg.remote) try self.registry.?.checkSource(d.url);
             // Lockfile imports mount one archive at many paths; check it once.
             if ((try self.fetched.getOrPut(self.a, try d.sourcePath(self.a))).found_existing) continue;
-            try d.fetch(self.io, self.a, self.log, self.offline, pkg.remote);
+            _ = try d.fetch(self.io, self.a, self.log, self.offline, pkg.remote);
         }
         try binLinks(self.io, self.a, pkg);
         try self.resolve(pkg, pkg.manifest.dependencies, depth);
@@ -1435,7 +1435,7 @@ pub fn run(io: std.Io, a: Allocator, log: *std.Io.Writer, stats: *engine.Stats, 
         while (head < resolver.ready.items.len) : (head += 1) try resolver.publish(resolver.ready.items[head], root);
         if (root.state == .ready) break;
         const index = try scheduler.next(resolver.tasks.items) orelse return error.DependencyCycle;
-        if (resolver.scanners[index]) |pkg| try resolver.discovered(pkg, scheduler.results[index].?);
+        if (resolver.scanners[index]) |pkg| try resolver.discovered(pkg, scheduler.results[index].?.path);
     }
     try resolver.collect(root);
     if (pins) |lock| if (lock.packages.len != resolver.entries.items.len) return error.StaleLock;

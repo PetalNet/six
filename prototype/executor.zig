@@ -223,7 +223,8 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
     const log_file = try std.Io.Dir.cwd().createFile(io, configure_log_path, .{});
     defer log_file.close(io);
     var compiler = try std.process.spawn(io, .{
-        .argv = &.{ roc, "build", "plan.roc", "--output=" ++ configurer_path },
+        // The default, --opt=speed, spends seconds optimizing milliseconds of work.
+        .argv = &.{ roc, "build", "plan.roc", "--opt=dev", "--output=" ++ configurer_path },
         .stdin = .ignore,
         .stdout = .{ .file = log_file },
         .stderr = .{ .file = log_file },

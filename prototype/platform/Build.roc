@@ -1,30 +1,125 @@
-## Pure build values. The platform owns evaluation and execution.
-Build := [].{
+## A pure description of work that ends in a value. Nothing runs here: the
+## platform owns evaluation and execution.
+##
+## The value may depend on data that other tasks have yet to build. Every task
+## a build mentions runs, whether or not its value is used.
+Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	Env : { name : Str, value : Str }
 	Output : { name : Str, path : Str }
 	Input : [
 		Source({ source : Str, path : Str }),
 		Artifact({ producer : Str, output : Str, path : Str }),
+		Text({ text : Str, path : Str }),
 	]
 	Action : [
 		Run({ toolchain : Str, argv : List(Str), env : List(Env), inputs : List(Input), outputs : List(Output) }),
-		Aggregate(List(Str)),
+
+		## Saves the tool's standard output as the only output.
+		Capture({ toolchain : Str, argv : List(Str), env : List(Env), inputs : List(Input), output : Str }),
 	]
-	Task : {
-		name : Str,
-		group : Str,
-		build : Str,
-		host : Str,
-		target : Str,
-		deps : List(Str),
-		action : Action,
+	Unpack : [File, TarGz({ strip : U8 })]
+
+	## A task whose outputs other tasks can use.
+	Built : { producer : Str }
+
+	## A build that needs no built data to know its value.
+	ready : a -> Build(a)
+	ready = |value| { work: [], state: Ready(value) }
+
+	## Stops the whole build with `message`.
+	fail : Str -> Build(a)
+	fail = |message| { work: [], state: Failed(message) }
+
+	## Runs a tool in the sandbox.
+	task : Str, Str, Action -> Build(Built)
+	task = |name, group_name, action| {
+		inputs = match action {
+			Run(spec) => spec.inputs
+			Capture(spec) => spec.inputs
+		}
+		deps = inputs.map(
+			|input| match input {
+				Artifact(ref) => [ref.producer]
+				_ => []
+			},
+		).join()
+		single(name, group_name, deps, Act(action))
+	}
+
+	## Downloads `url` once, verifies it, and keeps it as the output `source`,
+	## which actions mount read-only. Redirects fail, so the URL's own origin
+	## must serve the file.
+	fetch : { name : Str, group : Str, url : Str, sha256 : Str, unpack : Unpack } -> Build(Built)
+	fetch = |{ name, group: group_name, url, sha256, unpack }| single(name, group_name, [], Fetch({ url, sha256, unpack }))
+
+	## Names several tasks as one.
+	group : Str, Str, List(Built) -> Build(Built)
+	group = |name, group_name, members| single(name, group_name, members.map(|built| built.producer), Aggregate)
+
+	## The value that `decode` finds in a task's output. Decoding runs as a
+	## cached, sandboxed action, and `Err` stops the build with its message.
+	read : Built, Str, (Str -> Try(a, Str)) -> Build(a)
+	read = |built, output_name, decode| waiting(Output({ producer: built.producer, output: output_name }), decode)
+
+	## Like `read`, but for a file in the workspace.
+	read_source : Str, (Str -> Try(a, Str)) -> Build(a)
+	read_source = |path, decode| waiting(Checkout(path), decode)
+
+	## Uses a build's value to decide what to build next.
+	and_then : Build(a), (a -> Build(b)) -> Build(b)
+	and_then = |build, next| match build.state {
+		Ready(value) => {
+			chosen = next(value)
+			{ work: merge([build.work, chosen.work]), state: chosen.state }
+		}
+		Failed(message) => fail(message)
+		Waiting(wait) => {
+			work: build.work,
+			state: Waiting({ reads: wait.reads, origins: wait.origins, parts: wait.parts, next: |texts| (wait.next)(texts).and_then(next) }),
+		}
+	}
+
+	map : Build(a), (a -> b) -> Build(b)
+	map = |build, change| build.and_then(|value| ready(change(value)))
+
+	## Independent builds. Each one goes as far as it can without the others.
+	all : List(Build(a)) -> Build(List(a))
+	all = |builds| gather(builds, Bool.True)
+
+	## Lets the tasks chosen from data in `build` fetch from `origins`, such as
+	## `https://static.crates.io`. What they choose in turn cannot add others.
+	with_origins : Build(a), List(Str) -> Build(a)
+	with_origins = |build, origins| match build.state {
+		Waiting(wait) => {
+			work: build.work,
+			state: Waiting({ reads: wait.reads, parts: wait.parts, origins: wait.origins.concat(origins), next: |texts| (wait.next)(texts).with_origins(origins) }),
+		}
+		_ => build
+	}
+
+	## Names a build, so that a group can select it and tasks can use its
+	## `outputs` before the data that decides it exists.
+	##
+	## The decisions run once however many builds use the target, and names
+	## chosen inside it are invisible outside. A name must stand for one build.
+	target : { name : Str, group : Str, outputs : List(Str) }, Build(Built) -> Build(Built)
+	target = |{ name, group: group_name, outputs }, build| match build.state {
+		Failed(message) => fail(message)
+		_ => {
+			step = erase(build, |built| built.producer)
+			{ work: merge([build.work, choices({ base: name, turn: 1, group: group_name, outputs }, step)]), state: Ready({ producer: name }) }
+		}
 	}
 
 	source : Str, Str -> Input
 	source = |src, path| Source({ source: src, path })
 
-	artifact : Task, Str, Str -> Input
-	artifact = |producer, output_name, path| Artifact({ producer: producer.name, output: output_name, path })
+	artifact : Built, Str, Str -> Input
+	artifact = |built, output_name, path| Artifact({ producer: built.producer, output: output_name, path })
+
+	## Writes `text` at `path`, inside another input if need be.
+	text : Str, Str -> Input
+	text = |contents, path| Text({ text: contents, path })
 
 	output : Str, Str -> Output
 	output = |name, path| { name, path }
@@ -34,20 +129,149 @@ Build := [].{
 	output_path : Str -> Str
 	output_path = |path| "/tmp/out/${path}"
 
-	task : Str, Str, Action -> Task
-	task = |name, group_name, action| {
-		deps = match action {
-			Aggregate(names) => names
-			Run(spec) => spec.inputs.map(
-				|input| match input {
-					Source(_) => []
-					Artifact(ref) => [ref.producer]
-				},
-			).join()
-		}
-		{ name, group: group_name, deps, action, build: "linux-x86_64", host: "linux-x86_64", target: "linux-x86_64" }
+	# The rest is for the platform.
+	Data : [Output({ producer : Str, output : Str }), Checkout(Str)]
+	State(value, build) : [
+		Ready(value),
+		Failed(Str),
+
+		## `next` takes the contents of `reads`. Each of `parts` can proceed on
+		## its own data, while `next` needs all of it.
+		Waiting({ reads : List(Data), origins : List(Str), parts : List(Step), next : (List(Str) -> build) }),
+	]
+
+	## A build whose value is only the name of its result, or empty.
+	Step := { work : List(Task), state : State(Str, Step) }
+	Choice : { base : Str, turn : U64, group : Str, outputs : List(Str) }
+	Task : {
+		name : Str,
+		group : Str,
+		deps : List(Str),
+		action : [
+			Act(Action),
+			Fetch({ url : Str, sha256 : Str, unpack : Unpack }),
+			Choose({ reads : List(Data), origins : List(Str), outputs : List(Str) }),
+			Aggregate,
+		],
+		later : [Never, Later(Choice, Step)],
 	}
 
-	group : Str, Str, List(Task) -> Task
-	group = |name, group_name, dependencies| task(name, group_name, Aggregate(dependencies.map(|dep| dep.name)))
+	## The task that waits for a step's data, after one for each part.
+	choices : Choice, Step -> List(Task)
+	choices = |choice, step| {
+		name = if (choice.turn == 1) choice.base else "${choice.base}#${choice.turn.to_str()}"
+		(reads, origins, parts) = match step.state {
+			Waiting(wait) => (wait.reads, wait.origins, wait.parts)
+			_ => ([], [], [])
+		}
+		parts.map_with_index(
+			|part, i| choices({ base: "${name}/${i.to_str()}", turn: 1, group: choice.group, outputs: [] }, part),
+		).join().append({
+			name,
+			group: choice.group,
+			deps: [],
+			action: Choose({ reads, origins, outputs: choice.outputs }),
+			later: Later(choice, step),
+		})
+	}
+}
+
+single : Str, Str, List(Str), _ -> Build(Build.Built)
+single = |name, group, deps, action| { work: [{ name, group, deps, action, later: Never }], state: Ready({ producer: name }) }
+
+waiting : Build.Data, (Str -> Try(a, Str)) -> Build(a)
+waiting = |data, decode| {
+	work: [],
+	state: Waiting({
+		reads: [data],
+		origins: [],
+		parts: [],
+		next: |texts| match texts.map_try(decode) {
+			Ok([value]) => Build.ready(value)
+			Ok(_) => Build.fail("a read got the wrong data")
+			Err(message) => Build.fail(message)
+		},
+	}),
+}
+
+erase : Build(a), (a -> Str) -> Build.Step
+erase = |build, name| {
+	state = match build.state {
+		Ready(value) => Ready(name(value))
+		Failed(message) => Failed(message)
+		Waiting(wait) => Waiting({ reads: wait.reads, origins: wait.origins, parts: wait.parts, next: |texts| erase((wait.next)(texts), name) })
+	}
+	{ work: build.work, state }
+}
+
+## Each use of a waiting build repeats its reads, so nested joins can double
+## them. The executor cannot stop that growth, which happens in this process.
+max_reads : U64
+max_reads = 16384
+
+## Joins builds. Those that wait become parts, once: a part follows its build
+## to the end, so the join only repeats it to learn its value.
+gather : List(Build(a)), Bool -> Build(List(a))
+gather = |builds, split| {
+	work = merge(builds.map(|build| build.work))
+	waits = builds.map(
+		|build| match build.state {
+			Waiting(wait) => [{ build, wait }]
+			_ => []
+		},
+	).join()
+	alone = waits.len() == 1
+	failures = builds.map(
+		|build| match build.state {
+			Failed(message) => [message]
+			_ => []
+		},
+	).join()
+	values = builds.map(
+		|build| match build.state {
+			Ready(value) => [value]
+			_ => []
+		},
+	).join()
+	state = match failures {
+		[message, ..] => Failed(message)
+		[] if waits.is_empty() => Ready(values)
+		[] if waits.fold(0, |count, { wait, .. }| count + wait.reads.len()) > max_reads => Failed("a build waits for more than ${max_reads.to_str()} reads; name the builds it repeats with Build.target")
+		_ => Waiting({
+			reads: waits.map(|{ wait, .. }| wait.reads).join(),
+			origins: waits.map(|{ wait, .. }| wait.origins).join(),
+			parts: if (!split) [] else if (alone) waits.map(|{ wait, .. }| wait.parts).join() else waits.map(|{ build, .. }| erase(build, |_| "")),
+			next: |texts| gather(advance(builds, texts), split and alone),
+		})
+	}
+	{ work, state }
+}
+
+## Hands each waiting build its share of the data. The others have already
+## contributed their tasks.
+advance : List(Build(a)), List(Str) -> List(Build(a))
+advance = |builds, texts| builds.fold(
+	{ done: [], rest: texts },
+	|{ done, rest }, build| match build.state {
+		Waiting(wait) => {
+			count = wait.reads.len()
+			{ done: done.append((wait.next)(rest.take_first(count))), rest: rest.drop_first(count) }
+		}
+		state => { done: done.append({ work: [], state }), rest }
+	},
+).done
+
+## Collects tasks, keeping one of each. Different tasks with one name both
+## stay, and the executor refuses them.
+merge : List(List(Build.Task)) -> List(Build.Task)
+merge = |lists| match lists.drop_if(|list| list.is_empty()) {
+	[] => []
+	[only] => only
+	several => several.join().fold(
+		{ tasks: [], names: Dict.empty() },
+		|{ tasks, names }, new| match names.get(new.name) {
+			Ok(old) if old.group == new.group and old.deps == new.deps and old.action == new.action => { tasks, names }
+			_ => { tasks: tasks.append(new), names: names.insert(new.name, new) }
+		},
+	).tasks
 }

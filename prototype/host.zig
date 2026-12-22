@@ -5,7 +5,9 @@ const std = @import("std");
 const abi = @import(".out/roc_platform_abi.zig");
 const engine = @import("engine.zig");
 
-const Context = struct { io: std.Io, allocator: std.mem.Allocator, plan: std.Io.File };
+/// The choices to replay, and all the data they read, in order.
+const Trail = struct { names: []const []const u8 = &.{}, data: []const []const u8 = &.{} };
+const Context = struct { io: std.Io, allocator: std.mem.Allocator, out: std.Io.File, trail: Trail };
 var context: *Context = undefined;
 var roc_host: *abi.RocHost = undefined;
 
@@ -20,8 +22,21 @@ fn copyStrings(values: abi.RocList(abi.RocStr)) ![]const []const u8 {
     return result;
 }
 
-fn copyAction(value: abi.AggregateOrRun) !?engine.Action {
-    if (value.tag == .Aggregate) return null;
+fn copyFetch(value: abi.AggregateOrFetchOrRun) !@FieldType(engine.Task, "fetch") {
+    if (value.tag != .Fetch) return null;
+    const spec = value.payload_fetch();
+    const unpack = try copyString(spec.unpack);
+    return .{
+        .path = "source",
+        .url = try copyString(spec.url),
+        .sha256 = try copyString(spec.sha256),
+        .unpack = if (unpack.len > 0) unpack else null,
+        .strip = if (unpack.len > 0) spec.strip else null,
+    };
+}
+
+fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
+    if (value.tag != .Run) return null;
     const spec = value.payload_run();
     const env = try context.allocator.alloc(engine.Env, spec.env.length);
     for (spec.env.items(), env) |entry, *dest| dest.* = .{
@@ -40,6 +55,10 @@ fn copyAction(value: abi.AggregateOrRun) !?engine.Action {
                 const source = input.payload_source();
                 break :blk .{ .source = try copyString(source.source), .path = try copyString(source.path) };
             },
+            .Text => blk: {
+                const text = input.payload_text();
+                break :blk .{ .script = try copyString(text.text), .path = try copyString(text.path) };
+            },
             .Artifact => blk: {
                 const artifact = input.payload_artifact();
                 break :blk .{
@@ -50,7 +69,9 @@ fn copyAction(value: abi.AggregateOrRun) !?engine.Action {
             },
         };
     }
+    const stdout = try copyString(spec.stdout);
     return .{
+        .stdout = if (stdout.len > 0) stdout else null,
         .toolchain = try copyString(spec.toolchain),
         .argv = try copyStrings(spec.argv),
         .env = env,
@@ -59,7 +80,7 @@ fn copyAction(value: abi.AggregateOrRun) !?engine.Action {
     };
 }
 
-fn copyTasks(values: abi.RocList(abi.HostConfigureArg0)) ![]const engine.Task {
+fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]const engine.Task {
     const tasks = try context.allocator.alloc(engine.Task, values.length);
     for (values.items(), tasks) |value, *task| task.* = .{
         .name = try copyString(value.name),
@@ -69,27 +90,54 @@ fn copyTasks(values: abi.RocList(abi.HostConfigureArg0)) ![]const engine.Task {
         .target = try copyString(value.target),
         .deps = try copyStrings(value.deps),
         .action = try copyAction(value.action),
+        .chooses = value.chooses,
+        .expands = try copyStrings(value.expands),
+        .origins = try copyStrings(value.origins),
+        .fetch = try copyFetch(value.action),
     };
     return tasks;
 }
 
-export fn roc_configure(values: abi.RocList(abi.HostConfigureArg0)) callconv(.c) i32 {
+// The host, not the app, serializes its Zig-owned copies: the plan onto the
+// executor's private pipe, or a chosen graph into the action's output.
+// stdout and stderr stay human-facing.
+fn write(graph: abi.HostConfigureArgs) !void {
+    const tasks = try copyTasks(graph.tasks);
+    var buffer: [4096]u8 = undefined;
+    var writer = context.out.writerStreaming(context.io, &buffer);
+    const w = &writer.interface;
+    const result = try copyString(graph.result);
+    if (context.trail.names.len == 0)
+        try std.json.Stringify.value(tasks, .{}, w)
+    else
+        try std.json.Stringify.value(engine.Fragment{ .tasks = tasks, .result = if (result.len > 0) result else null }, .{}, w);
+    try w.flush();
+}
+
+fn rocStrings(values: []const []const u8) abi.RocList(abi.RocStr) {
+    const list = abi.RocList(abi.RocStr).allocate(values.len, roc_host);
+    if (values.len > 0) for (list.elements_ptr.?[0..values.len], values) |*dest, value| {
+        dest.* = .fromSlice(value, roc_host);
+    };
+    return list;
+}
+
+/// Empty when the executor wants the plan.
+export fn roc_trail() callconv(.c) abi.HostTrail {
+    return .{ .names = rocStrings(context.trail.names), .data = rocStrings(context.trail.data) };
+}
+
+export fn roc_fail(message: abi.RocStr) callconv(.c) i32 {
+    defer message.decref(roc_host);
+    std.debug.print("{s}\n", .{message.asSlice()});
+    return 1;
+}
+
+export fn roc_configure(graph: abi.HostConfigureArgs) callconv(.c) i32 {
     // Hosted calls transfer ownership. Generated recursive teardown handles
     // nested/shared lists, tag payloads, static data, and inline strings.
-    defer values.deinit(roc_host);
-    const tasks = copyTasks(values) catch |err| {
-        std.debug.print("six-configure: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    // The host, not the app, serializes its Zig-owned copies onto the
-    // executor's private pipe; stdout and stderr stay human-facing.
-    var buffer: [4096]u8 = undefined;
-    var writer = context.plan.writerStreaming(context.io, &buffer);
-    std.json.Stringify.value(tasks, .{}, &writer.interface) catch |err| {
-        std.debug.print("six-configure: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    writer.interface.flush() catch |err| {
+    defer graph.decref(roc_host);
+    write(graph) catch |err| {
         std.debug.print("six-configure: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -115,26 +163,54 @@ export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
     abi.DefaultHandlers.rocCrashed(roc_host, bytes, len);
 }
 
+/// `--expand NAME...` runs inside an action, with the data in `data/INDEX`.
+fn readTrail(io: std.Io, allocator: std.mem.Allocator, args: []const [*:0]u8) !Trail {
+    const names = try allocator.alloc([]const u8, args.len);
+    for (names, args) |*name, arg| name.* = std.mem.span(arg);
+    var data: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        const path = try std.fmt.allocPrint(allocator, "data/{d}", .{data.items.len});
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024)) catch |err| {
+            if (err == error.FileNotFound) break;
+            return err;
+        };
+        // Roc strings must be UTF-8.
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
+        try data.append(allocator, bytes);
+    }
+    return .{ .names = names, .data = data.items };
+}
+
 fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
-    const fd = if (argc == 3 and std.mem.eql(u8, std.mem.span(argv[1]), "--plan-fd"))
-        std.fmt.parseInt(std.posix.fd_t, std.mem.span(argv[2]), 10) catch null
+    const args = argv[0..@intCast(argc)];
+    const expand = args.len >= 3 and std.mem.eql(u8, std.mem.span(args[1]), "--expand");
+    const fd = if (args.len == 3 and std.mem.eql(u8, std.mem.span(args[1]), "--plan-fd"))
+        std.fmt.parseInt(std.posix.fd_t, std.mem.span(args[2]), 10) catch null
     else
         null;
-    if (fd == null or fd.? <= 2) {
+    if (!expand and (fd == null or fd.? <= 2)) {
         std.debug.print("six-configure is run by the executor; use `.out/six build [GROUP]`\n", .{});
         return 2;
     }
-    const plan: std.Io.File = .{ .handle = fd.?, .flags = .{ .nonblocking = false } };
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var io = std.Io.Threaded.init(arena.allocator(), .{ .async_limit = .nothing });
     defer io.deinit();
+    const trail: Trail = if (expand) readTrail(io.io(), arena.allocator(), args[2..]) catch |err| {
+        std.debug.print("six-configure: cannot read the data that chooses tasks: {s}\n", .{@errorName(err)});
+        return 1;
+    } else .{};
+    const out: std.Io.File = if (fd) |handle| .{ .handle = handle, .flags = .{ .nonblocking = false } } else std.Io.Dir.cwd().createFile(io.io(), "/tmp/out/graph.json", .{}) catch |err| {
+        std.debug.print("six-configure: {s}\n", .{@errorName(err)});
+        return 1;
+    };
     var ctx = Context{
         .io = io.io(),
         .allocator = arena.allocator(),
-        .plan = plan,
+        .out = out,
+        .trail = trail,
     };
-    defer plan.close(ctx.io);
+    defer out.close(ctx.io);
     context = &ctx;
     var roc_gpa: std.heap.DebugAllocator(.{}) = .init;
     var roc_env = abi.RocEnv{ .allocator = roc_gpa.allocator(), .roc_io = abi.RocIo.default() };
