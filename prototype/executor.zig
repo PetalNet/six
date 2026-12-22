@@ -225,7 +225,10 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
     const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc" };
     const cwd = std.Io.Dir.cwd();
     const lock = if (windows and !packages.use_wsl) blk: {
-        if (arm) return error.UnsupportedRocHost;
+        if (arm) {
+            try log.writeAll("Roc has no compiler for ARM64 Windows; set SIX_WINDOWS_ACTIONS=wsl to run this plan in WSL2\n");
+            return error.UnsupportedRocHost;
+        }
         try cwd.createDirPath(io, ".out/locks");
         try cwd.writeFile(io, .{ .sub_path = ".out/locks/roc.lock", .data = @embedFile("windows-roc-x86_64.lock") });
         break :blk ".out/locks/roc.lock";

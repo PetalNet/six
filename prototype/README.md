@@ -171,14 +171,16 @@ same action keys as Linux; `native` is the default.
 
 ### Roc plans run on Windows too
 
-`six build` and `six pin` read a repository's `plan.roc` on x86-64 Windows, with the
+`six build` and `six pin` read a repository's `plan.roc` on Windows, with the
 [platform that Six writes](#any-repository-can-have-a-plan) to `.out/platform`. The
 whole plan runs in one place:
 
 - Natively, by default. Windows' own Roc compiles the plan, its choices run as native
   actions, and `bootstrap.lock` means Six's native Zig lock, or the workspace's
   `windows-x86_64.lock`. A task whose lock pins Linux tools, such as `toolchain.lock`
-  or `node.lock`, fails with `ToolchainNeedsLinuxHost`.
+  or `node.lock`, fails with `ToolchainNeedsLinuxHost`. Roc has no compiler for ARM64
+  Windows, where every plan needs WSL2. `Cargo.roc` and `Zig.roc` need x86-64 there,
+  as on Linux.
 - In WSL2, with `SIX_WINDOWS_ACTIONS=wsl`. Linux Roc compiles the plan there, and
   each action runs in bubblewrap with the key it has on Linux, apart from the choices.
 
@@ -210,7 +212,7 @@ tarball packs with the execute bit, and copied files git tracks as executable,
 such as `./scripts/typegen.ts`. Six reads those modes from `.git/index`
 directly, so it needs no Git installation, and the same commit keys the same
 actions as on Linux. Outside a Git checkout, or for untracked files, a file is
-executable when it starts with `#!`. Six
+executable when it starts with `#!` or is a linked Linux program. Six
 passes bwrap's options through a file, since a large graph's mounts exceed
 Windows' 32,767-character command line, and removes each action's input
 copies from inside WSL, so Windows never handles the Linux symlinks bwrap
@@ -228,7 +230,7 @@ on that drive, or on Linux. It builds for this machine's CPU; name `x86_64` or
 From PowerShell in `prototype/`, run:
 
 ```powershell
-.\check-windows.cmd
+.\check-windows.cmd      # x86-64 only
 .\check-windows.cmd wsl
 .\.out\six.exe package --locked
 .\.out\six.exe package --frozen
@@ -237,7 +239,8 @@ From PowerShell in `prototype/`, run:
 The check creates a temporary workspace, builds from its member directory,
 checks the cache hit and runs the executable. It then does the same with a
 [Roc plan](examples/windows/plan.roc). With `wsl`, both run their actions in WSL2,
-and without it, natively. The package commands build
+followed by a [pnpm plan](examples/windows/pnpm.roc), and without it, natively. The
+package commands build
 the dynamic example. Keep the WSL toolchains in place and use one host
 per workspace: the Windows and Linux store locks are independent.
 

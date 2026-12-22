@@ -33,6 +33,23 @@ find "building //packages" warm.log >nul && goto fail
 for /d %%D in (.out\store\*) do call :try "%%D\result"
 find "Hello, world!" hello.log || goto fail
 
+rem pnpm needs Linux tools, and a node_modules whose links the store keeps.
+if /i not "%SIX_WINDOWS_ACTIONS%"=="wsl" goto passed
+echo == six build with pnpm
+cd ..
+mkdir node || goto fail
+cd node || goto fail
+copy "%~dp0examples\windows\pnpm.roc" plan.roc >nul || goto fail
+xcopy /e /i /q "%~dp0examples\pnpm" pnpm >nul || goto fail
+"%six%" build || goto fail
+"%six%" build >warm.log || goto fail
+find "cache hit //pnpm:start:" warm.log || goto fail
+find "building //pnpm" warm.log >nul && goto fail
+type nul >hello.log
+for /d %%D in (.out\store\*) do if exist "%%D\log" type "%%D\log" >>hello.log
+find "Hello, pnpm!" hello.log || goto fail
+
+:passed
 popd
 rmdir /s /q "%work%"
 echo Check passed
