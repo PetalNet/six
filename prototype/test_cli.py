@@ -514,6 +514,100 @@ fi
         script.write_text('fn main() { panic!("no compiler here"); }')
         self.assertIn('no compiler here', self.cli('build', 'app', code=1))
 
+    def test_cargo_checks(self):
+        root = self.work / 'ws'
+        locked = (self.work / 'examples/cargo/Cargo.lock').read_text()
+        itoa = re.search(r'\[\[package\]\]\nname = "itoa"\n(?:.+\n)+', locked).group()
+        for path, text in {
+            'Cargo.toml': """
+                [package]
+                name = "sum"
+                version = "0.1.0"
+                edition = "2021"
+                [dependencies]
+                itoa = "1"
+                [dev-dependencies]
+                cases = { path = "vendor/cases" }
+                """,
+            'Cargo.lock': 'version = 3\n\n[[package]]\nname = "cases"\nversion = "0.1.0"\n\n' + itoa +
+                          '\n[[package]]\nname = "sum"\nversion = "0.1.0"\ndependencies = [\n "cases",\n "itoa",\n]\n',
+            'src/lib.rs': """
+                /// ```
+                /// assert_eq!(sum::show(2, 3), "5");
+                /// ```
+                pub fn show(a: i32, b: i32) -> String {
+                    itoa::Buffer::new().format(a + b).to_string()
+                }
+
+                #[cfg(test)]
+                mod tests {
+                    #[test]
+                    fn adds() {
+                        assert!(cfg!(debug_assertions));
+                        assert_eq!(super::show(cases::ONE, 1), "2");
+                    }
+                }
+                """,
+            'examples/hello.rs': 'fn main() {\n    println!("{}", sum::show(1, 1));\n}\n',
+            'tests/file.rs': """
+                #[test]
+                fn reads() {
+                    let text = std::fs::read_to_string("tests/file.txt").unwrap();
+                    assert_eq!(text, sum::show(20, 22));
+                    std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                }
+                """,
+            'tests/file.txt': '42',
+            'vendor/cases/Cargo.toml': '[package]\nname = "cases"\nversion = "0.1.0"\nedition = "2021"\n',
+            'vendor/cases/src/lib.rs': 'pub const ONE: i32 = 1;\n',
+        }.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(textwrap.dedent(text).lstrip('\n'))
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Cargo
+
+            sum = { name: "//sum", root: "ws", sources: ["src", "examples", "tests", "vendor/cases"], member: "sum", features: [] }
+
+            check = |group, build| Build.target({ name: "//${group}", group, outputs: [] }, build)
+
+            plan = [check("test", Cargo.test(sum)), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum))]
+            """))
+        ran = lambda log: sorted(re.findall('building //cargo:sum@0.1.0/(\\S+)', log))
+        log = self.cli('build', 'test')
+        self.assertEqual(ran(log), ['doctest', 'example/hello', 'test/lib/sum', 'test/lib/sum/run', 'test/test/file', 'test/test/file/run'])
+        for test in ['test/lib/sum/run', 'test/test/file/run', 'doctest']:
+            store = self.work / log.split(f'artifact //cargo:sum@0.1.0/{test}/log: ')[1].splitlines()[0]
+            self.assertIn('test result: ok. 1 passed', store.read_text())
+        # Lints use the libraries that the tests built, and no others.
+        self.assertEqual(ran(self.cli('build', 'clippy')), ['clippy', 'example/hello/clippy', 'test/lib/sum/clippy', 'test/test/file/clippy'])
+        self.cli('build', 'format')
+        for group in ['test', 'clippy', 'format']:
+            self.assertNotIn('building //', self.cli('build', group))
+
+        (root / 'tests/file.txt').write_text('43')
+        log = self.cli('build', 'test', code=1)
+        self.assertIn('test/test/file/run', ran(log))
+        self.assertNotIn('building //cargo:cases@', log)
+        self.assertIn('assertion `left == right` failed', log)
+        (root / 'tests/file.txt').write_text('42')
+
+        source = root / 'src/lib.rs'
+        text = source.read_text()
+        source.write_text(text.replace('"5"', '"6"'))
+        self.assertIn('src/lib.rs - show (line 1) ... FAILED', self.cli('build', 'test', code=1))
+        # Clippy denies this one by default, and rustc does not know it.
+        source.write_text(text + '\npub fn same(x: i32) -> bool {\n    x == x\n}\n')
+        self.cli('build', 'format')
+        self.assertIn('clippy::eq_op', self.cli('build', 'clippy', code=1))
+        manifest = root / 'Cargo.toml'
+        manifest.write_text(manifest.read_text() + '[lints.clippy]\nunwrap_used = "deny"\n')
+        self.assertIn('Cargo.clippy does not support [lints] yet', self.cli('build', 'clippy', code=1))
+        source.write_text(text.replace('a + b', 'a+b'))
+        self.assertIn('format(a + b)', self.cli('build', 'format', code=1))
+
     def test_zig(self):
         for path, text in {
             'main.zig': """

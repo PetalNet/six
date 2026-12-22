@@ -102,10 +102,11 @@ Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
-[examples/repositories](examples/repositories) holds complete plans for seven public
-repositories: a 32-project monorepo of web apps, a 20-member workspace, a single package, a Nuxt site's command-line tool
-and the specs that use its packages from JSR, an Elm site whose packages run install
-scripts, a Dart command-line tool, and packages for Flutter.
+[examples/repositories](examples/repositories) holds complete plans for eight
+public repositories: a 32-project monorepo of web apps, a 20-member workspace, a
+single package, a Nuxt site's command-line tool and the specs that use its
+packages from JSR, an Elm site whose packages run install scripts, a Dart
+command-line tool, packages for Flutter, and a Rust crate with 450 dependencies.
 
 `Node.file` reads the release from `.nvmrc`, `.node-version`, or the
 `pnpm-lock.yaml` of a project that pins Node in `devEngines.runtime`. Without such
@@ -224,9 +225,9 @@ Windows and Linux store locks are independent.
 [`provision.sh`](provision.sh) verifies each download against a SHA-256 pin
 before extraction. [`bootstrap.lock`](bootstrap.lock) supplies [Zig 0.17.1](https://github.com/roc-lang/roc/blob/0.1.0/build.zig.zon#L4),
 Roc 0.1.0, its glue generator, and the platform's musl CRT
-and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, the Rust
-standard library, Alpine musl, libgcc and BusyBox, and the same Zig, which
-compiles C. Each lock selects its own read-only
+and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, Clippy, rustfmt,
+the Rust standard library, Alpine musl, libgcc, BusyBox and CA certificates, and
+the same Zig, which compiles C. Each lock selects its own read-only
 action root at `.out/toolchains/<lockfile-sha256>/root/`.
 
 1. [`run.sh`](run.sh) uses the pinned tools on the host to compile a temporary
@@ -320,6 +321,31 @@ Links in `OUT_DIR` become copies of what they name.
 `Cargo.unit_graph` names the crate it refuses when a build uses link-time
 optimization, a git dependency or another registry.
 
+`Cargo.test`, `Cargo.clippy` and `Cargo.format` check one package the way
+`cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` do:
+
+```roc
+core = { name: "//core", root: "core", sources: ["src", "tests"], member: "core", features: [] }
+
+check = |name, build| Build.target({ name: "//rust:${name}", group: "rust", outputs: [] }, build)
+
+plan = [
+	check("format", Cargo.format(core)),
+	check("clippy", Cargo.clippy(core)),
+	check("test", Cargo.test(core)),
+]
+```
+
+Each crate and each test program is an action of its own. An edit reruns its own
+package's steps, all of which see its `sources`, and leaves the dependencies
+cached. Clippy uses the libraries that the tests built. An action's `log` holds
+what its tool printed, which Six shows when the tool fails. Tests also get a
+loopback network and the certificate authorities in `toolchain.lock`.
+`Cargo.clippy` refuses a manifest with `[lints]`, and `Cargo.test` refuses the
+integration tests of a package that also has programs. [The plan for
+loom-core](examples/repositories/loom-core/plan.roc) checks a crate with 450
+dependencies.
+
 A function cannot leave the program that defines it, so each choice becomes an
 ordinary action that runs the configurer itself in the sandbox, as
 `six-configure --expand`, with the names of the choices and their data mounted as
@@ -385,9 +411,8 @@ Any other URL fails with `UndeclaredOrigin` before a request is made.
 
 Six has no notion of a registry here. `Cargo.unit_graph` reads `Cargo.lock` with
 `Build.read_source`, which is `Build.read` for a workspace file, and turns each
-crates.io entry's name, version and checksum into a fetch. It mounts the crates
-for Cargo in the layout `cargo vendor` writes, adding Cargo's checksum file with
-`Build.text`. Git dependencies and other registries are refused.
+crates.io entry's name, version and checksum into a fetch. It mounts the crates,
+and Cargo's own action links them into the layout that `cargo vendor` writes. Git dependencies and other registries are refused.
 
 ### A plan can build Zig, C and assembly
 
