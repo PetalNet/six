@@ -418,6 +418,12 @@ Six has no notion of a registry here. `Cargo.unit_graph` reads `Cargo.lock` with
 crates.io entry's name, version and checksum into a fetch. It mounts the crates,
 and Cargo's own action links them into the layout that `cargo vendor` writes. Git dependencies and other registries are refused.
 
+If a server answers 401, 403 or 404, Six asks `git credential` for a login to that
+host and tries once more. Whatever Git is set up with works, such as `gh auth
+setup-git`, a keychain or a token file, and Git never prompts. A login for
+`github.com` also covers the archives on `codeload.github.com`. No action sees the
+login, no key or log holds it, and the file must still match its digest.
+
 ### A plan can build Zig, C and assembly
 
 [`Zig.executable` and `Zig.library`](platform/Zig.roc) compile sources with the
@@ -520,9 +526,10 @@ registries, and add each server but npm's to the plan:
 Pnpm.workspace({ ... }).with_origins(["https://npm.jsr.io", "https://codeload.github.com"])
 ```
 
-A server must send the file itself, because Six follows no redirects. It sends no
-credentials either, so private registries do not work. A `github:` dependency works,
-as pnpm locks it to an archive.
+A server must send the file itself, because Six follows no redirects. A `github:`
+dependency works, as pnpm locks it to an archive. If a server refuses, Six asks again
+with the login that [Git has for it](#a-plan-can-fetch-pinned-files). It does not read
+the tokens in `.npmrc`.
 
 If the lockfile says `type: git`, pnpm would clone the repository, as it does for
 Codeberg or an `ssh` address. Six gives it the host's archive of that commit

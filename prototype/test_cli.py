@@ -98,7 +98,7 @@ class Six(unittest.TestCase):
             time.sleep(0.01)
         self.fail('server did not start with owner-only permissions')
 
-    def https(self, files):
+    def https(self, files, login=None):
         cert, key = self.out / 'cert.pem', self.out / 'key.pem'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
@@ -108,7 +108,8 @@ class Six(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
-                if self.path not in files:
+                sent = self.headers.get('Authorization')
+                if self.path not in files or self.path.startswith('/private/') and sent != login:
                     self.send_error(404)
                     return
                 payload = files[self.path]
@@ -1641,6 +1642,47 @@ fi
             good = pin('/kit.tgz')
             self.assertIn(reason, self.cli('build', 'use', env=env, code=1))
             self.assertFalse((self.out / f'sources/{good}-1').exists())
+
+    def test_private_downloads(self):
+        # Git's login for the host goes only to a server that refuses to do without.
+        user, password = 'me', 'to"k\\en'
+        basic = 'Basic ' + base64.b64encode(f'{user}:{password}'.encode()).decode()
+        files = {'/private/data.txt': b'secret', '/open.txt': b'open'}
+        server, env, base, requests = self.https(files, basic)
+        helper = self.work / 'helper'
+        config = self.work / 'gitconfig'
+        config.write_text(f'[credential "{base}"]\n\thelper = {helper}\n')
+        env |= {'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_NOSYSTEM': '1'}
+        asked = self.work / 'asked'
+
+        def write(password):
+            helper.write_text(f"#!/bin/sh\necho \"$1\" >>{asked}\ncat <<'END'\nusername={user}\npassword={password}\nEND\n")
+            helper.chmod(0o755)
+
+        def plan(path):
+            self.plan.write_text(textwrap.dedent("""\
+                app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+                import pf.Build
+
+                plan = [Build.fetch({ name: "//file", group: "file", url: "URL", digest: Sha256("DIGEST"), unpack: File })]
+                """).replace('URL', base + path).replace('DIGEST', hashlib.sha256(files[path]).hexdigest()))
+
+        write(password)
+        plan('/open.txt')
+        self.cli('build', 'file', env=env)
+        self.assertFalse(asked.exists())
+        plan('/private/data.txt')
+        write('wrong')
+        self.assertIn('SourceFetchFailed', self.cli('build', 'file', env=env, code=1))
+        write(password)
+        log = self.cli('build', 'file', env=env)
+        self.assertIn('fetched //file', log)
+        self.assertNotIn(password, log)
+        # Without a login, it fails instead of asking for one.
+        shutil.rmtree(self.out / 'sources')
+        config.write_text('')
+        self.assertIn('SourceFetchFailed', self.cli('build', 'file', env=env, code=1))
 
     def test_windows_lock(self):
         # Linux refuses a Windows host's lock before downloading anything.

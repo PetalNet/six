@@ -256,16 +256,93 @@ pub const Download = struct {
         return pinned;
     }
 
-    /// Follows no redirects, so only the URL's own origin can answer.
+    /// Follows no redirects, so only the URL's own origin can answer. If it
+    /// refuses, asks again with the login that Git has for it, if any.
     fn transfer(self: Download, io: std.Io, a: Allocator, tmp: Str) !void {
         const cwd = std.Io.Dir.cwd();
         try cwd.createDirPath(io, ".out/sources");
         try cwd.deleteTree(io, tmp);
-        var child = try engine.spawn(io, .{
-            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--retry", "3", "--retry-all-errors", "--retry-delay", "1", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "--max-time", "600", "--max-filesize", std.fmt.comptimePrint("{d}", .{max_bytes}), "-o", tmp, "--", self.url },
-            .stdin = .ignore,
-        });
-        const term = try child.wait(io);
-        if (term != .exited or term.exited != 0) return error.SourceFetchFailed;
+        const refused = switch (try self.request(io, a, tmp, null)) {
+            .done => return,
+            .failed => false,
+            .refused => true,
+        };
+        if (refused) if (try login(io, a, self.url)) |user| {
+            if (try self.request(io, a, tmp, user) == .done) return;
+        };
+        return error.SourceFetchFailed;
+    }
+
+    /// `user` is a curl option, which goes to its standard input because other
+    /// users of the machine can read arguments.
+    fn request(self: Download, io: std.Io, a: Allocator, tmp: Str, user: ?Str) !enum { done, refused, failed } {
+        const status = try output(io, a, &.{
+            try engine.systemTool(a, "curl"),           "-q",            "-fsSL",
+            "--globoff",                                "--proto",       "=https",
+            "--proto-redir",                            "=https",        "--max-redirs",
+            "0",                                        "--retry",       "3",
+            "--retry-all-errors",                       "--retry-delay", "1",
+            "--connect-timeout",                        "20",            "--speed-limit",
+            "1000",                                     "--speed-time",  "30",
+            "--max-time",                               "600",           "--max-filesize",
+            std.fmt.comptimePrint("{d}", .{max_bytes}), "--write-out",   "%{http_code}",
+            "--config",                                 "-",             "-o",
+            tmp,                                        "--",            self.url,
+        }, user orelse "", .inherit) orelse return .failed;
+        if (status.ok) return .done;
+        // GitHub says 404 for a private repository.
+        for ([_]Str{ "401", "403", "404" }) |code| if (std.mem.eql(u8, status.text, code)) return .refused;
+        return .failed;
     }
 };
+
+/// What a host tool wrote, or null if there is no such tool.
+fn output(io: std.Io, a: Allocator, argv: []const Str, input: Str, stderr: std.process.SpawnOptions.StdIo) !?struct { ok: bool, text: Str } {
+    var child = engine.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .pipe, .stderr = stderr }) catch |err| {
+        if (err == error.FileNotFound) return null;
+        return err;
+    };
+    errdefer child.kill(io);
+    child.stdin.?.writeStreamingAll(io, input) catch {};
+    child.stdin.?.close(io);
+    child.stdin = null;
+    var buffer: [4096]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(io, &buffer);
+    const text = try reader.interface.allocRemaining(a, .limited(64 * 1024));
+    const term = try child.wait(io);
+    return .{ .ok = term == .exited and term.exited == 0, .text = text };
+}
+
+/// The login that Git's credential helpers have for a URL's host, as a line of
+/// curl's configuration. Git must not ask the user, who may not be there.
+fn login(io: std.Io, a: Allocator, url: Str) !?Str {
+    const rest = url["https://".len..];
+    const authority = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
+    for (authority) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, ".-:[]", c) == null) return null;
+    // GitHub serves archives from a host of their own, with the same logins.
+    const host = if (std.mem.eql(u8, authority, "codeload.github.com")) "github.com" else authority;
+    const found = try output(
+        io,
+        a,
+        &.{ "git", "-c", "core.askPass=true", "-c", "credential.interactive=false", "credential", "fill" },
+        try std.fmt.allocPrint(a, "protocol=https\nhost={s}\n\n", .{host}),
+        .ignore,
+    ) orelse return null;
+    if (!found.ok) return null;
+    var name: Str = "";
+    var password: Str = "";
+    var lines = std.mem.tokenizeAny(u8, found.text, "\r\n");
+    while (lines.next()) |line| {
+        if (std.mem.cutPrefix(u8, line, "username=")) |value| name = value;
+        if (std.mem.cutPrefix(u8, line, "password=")) |value| password = value;
+    }
+    if (password.len == 0) return null;
+    var config: std.ArrayList(u8) = .empty;
+    try config.appendSlice(a, "user = \"");
+    for ([_]Str{ name, ":", password }) |part| for (part) |c| {
+        if (c == '"' or c == '\\') try config.append(a, '\\');
+        try config.append(a, c);
+    };
+    try config.appendSlice(a, "\"\n");
+    return config.items;
+}
