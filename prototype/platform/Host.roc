@@ -18,6 +18,7 @@ Host := [].{
 		expands : List(Str),
 		origins : List(Str),
 		from : List(Str),
+		offers : Bool,
 	}
 
 	## The choices on the way to the graph being chosen, and all the data they
@@ -161,5 +162,6 @@ lower = |path, task| {
 		expands: lowered.expands,
 		origins: lowered.origins,
 		from: task.from,
+		offers: task.offers,
 	}
 }

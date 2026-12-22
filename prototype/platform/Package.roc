@@ -386,8 +386,8 @@ run = |spec, { release: { id, recipe: { downloads, ignore, .. }, files, .. }, us
 				urls = read.map(|one| one.url).fold([], |all_urls, url| if (all_urls.contains(url)) all_urls else all_urls.append(url))
 				made.from(
 					match files {
-						Checkout(_) => urls
-						Archive({ url, .. }) => [url].concat(urls)
+						Checkout(_) => Downloads(urls)
+						Archive({ built, url, .. }) => Project({ built, url, downloads: urls })
 					},
 				)
 			},

@@ -139,9 +139,17 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	}
 
 	## Says that the tasks of a build compile code from other people, which these
-	## URLs serve. Six then tells the user before it runs them.
-	from : Build(a), List(Str) -> Build(a)
-	from = |build, urls| { work: build.work.map(|one| { ..one, from: urls }), state: build.state }
+	## URLs serve. Six then tells the user before it runs them. If their recipes
+	## come from the archive of another `Project`, that may also offer to download
+	## their results.
+	from : Build(a), [Project({ built : Built, url : Str, downloads : List(Str) }), Downloads(List(Str))] -> Build(a)
+	from = |build, code| {
+		mark = match code {
+			Project({ built, url, downloads }) => |one| { ..one, from: [url].concat(downloads), offers: Bool.True, deps: one.deps.append(built.producer) }
+			Downloads(urls) => |one| { ..one, from: urls }
+		}
+		{ work: build.work.map(mark), state: build.state }
+	}
 
 	source : Str, Str -> Input
 	source = |src, path| Source({ source: src, path, exclude: [] })
@@ -228,6 +236,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 
 		## What `Build.from` says.
 		from : List(Str),
+		offers : Bool,
 	}
 
 	## The task that waits for a step's data, after one for each part.
@@ -247,12 +256,13 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 			action: Choose({ reads, origins, outputs: choice.outputs }),
 			later: Later(choice, step),
 			from: [],
+			offers: Bool.False,
 		})
 	}
 }
 
 single : Str, Str, List(Str), _ -> Build(Build.Built)
-single = |name, group, deps, action| { work: [{ name, group, deps, action, later: Never, from: [] }], state: Ready({ producer: name }) }
+single = |name, group, deps, action| { work: [{ name, group, deps, action, later: Never, from: [], offers: Bool.False }], state: Ready({ producer: name }) }
 
 waiting : Build.Data, (Str -> Try(a, Str)) -> Build(a)
 waiting = |data, decode| {

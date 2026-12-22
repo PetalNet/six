@@ -881,6 +881,88 @@ the servers that its `downloads` come from in `with_origins`.
 Linux host can build a Windows program. Recipes get it as an argument, and a package
 whose recipe ignores it is built once for every target.
 
+#### Download prebuilt results instead
+
+A project can offer results that it built already, in a file `six.cache`. Six asks
+before it compiles any of that project's packages, and builds what doesn't need them:
+
+```text
+github.com/acme/tools offers prebuilt results
+  from       ghcr.io/acme/tools/six
+  signed by  github:acme/tools#31792824 at refs/heads/main
+  with       acme/six/.github/workflows/publish.yml
+
+  six trust github.com/acme/tools     download them
+  six decline github.com/acme/tools   always compile from source
+```
+
+At a terminal, Six waits for a yes or no. Elsewhere the build stops, so a CI job must
+run one of the two commands first. `six trust github.com/acme` answers for all of an
+organization's repositories. The answers are in
+`${XDG_CONFIG_HOME:-~/.config}/six/publishers`, and nothing in a repository can change
+them. If a project later names another signer, Six asks again.
+
+A yes trusts the signer, and not the server that stores the results. Six checks that
+GitHub attests them for the repository, commit, branch and workflow that it expects,
+and checks the SHA-256 of each file. A failed check fails the build. So does a missing
+result, and `six build --compile acme/tools/parser` then compiles that package in one
+build. After a no, Six uses none of the results, even those that it has downloaded.
+
+Six looks for the project's own results before yours, even if both have the same key.
+Tools can write other bytes each time, and the project's later results fit only its own.
+
+#### Publish prebuilt results
+
+Commit a `six.cache` at the root of a public GitHub repository:
+
+```json
+{
+  "from": "ghcr.io/acme/tools/six",
+  "github": 31792824,
+  "workflow": "acme/six/.github/workflows/publish.yml",
+  "ref": "refs/heads/main"
+}
+```
+
+`gh api repos/acme/tools --jq .id` prints the number for `github`, which stays the same
+if the repository gets another name. `workflow` is the copy of Six's [publish
+workflow](../.github/workflows/publish.yml) that signs. Call it from a workflow of your
+own, at a commit that you have read:
+
+```yaml
+on:
+  push:
+    branches: [main]
+jobs:
+  publish:
+    uses: acme/six/.github/workflows/publish.yml@COMMIT
+    with:
+      version: RELEASE
+      sha256: CHECKSUM
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+```
+
+`version` is a tag of [six-releases](https://github.com/PetalNet/six-releases) whose Six
+has `six export`, and `sha256` is the checksum of its `six-x86_64-linux`.
+
+One job builds the group `runtime`, and another, which runs none of the repository's
+code, signs and uploads the results. GitHub makes a new package private, so make it
+public once by hand. Until then, readers find nothing.
+
+Readers get what the plan's packages make for its `target`, on x86-64 Linux. They must
+use the same version of Six, or one that gives the same action keys. Each run starts
+from the last results, and a commit keeps its first ones. If several pushes wait, GitHub
+builds only the newest, and the commits between have no results.
+
+`six export DIR [GROUP]` is the part that writes the results, as an [OCI image
+layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md). It
+refuses to run where Six cannot set the host name that actions see, as in Docker by
+default, since a tool could record that name in a result.
+
 #### What a recipe says
 
 [Recipes.roc](Recipes.roc) has the recipes of this checkout, and
@@ -1017,7 +1099,7 @@ one-shot build waits for it, and `six serve` refuses to start while it is held.
 The kernel releases the lock when its holder dies, so after a crash the next
 `six build` can proceed. `six serve` replaces any stale socket.
 
-The server creates the Unix socket with mode 0600 and checks the `SXR6`
+The server creates the Unix socket with mode 0600 and checks the `SXR7`
 protocol version. Each incoming request and each outgoing frame has a two-second
 transfer deadline. Groups are limited to 4 KiB and plans to 16 MiB. The server
 handles one request at a time. A running compiler or action has no wall-clock
@@ -1191,8 +1273,7 @@ bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
 non-deterministic tools still matter. Six trusts its own action store and the user
 cache; checked archive digests do not mean the assembled tree is re-audited
 on every run. Keep the cache outside every repository. There is no
-registry publishing, scoped lockfile, remote execution, OS activation, or CI
-emitter. Sandboxing requires Linux and bubblewrap.
+scoped lockfile, remote execution, OS activation, or CI emitter. Sandboxing requires Linux and bubblewrap.
 
 Keep `.out` private. The advisory lock covers cooperating executors in one
 workspace. Do not share the store across workspaces or use this server as a

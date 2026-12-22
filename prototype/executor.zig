@@ -11,6 +11,7 @@ const engine = @import("engine.zig");
 const events = @import("events.zig");
 const View = @import("view.zig").View;
 const Live = @import("live.zig").Live;
+const prebuilt = @import("prebuilt.zig");
 
 const arm = @import("builtin").cpu.arch == .aarch64;
 /// Whether a Windows host builds plans in WSL2, which `SIX_WINDOWS_ACTIONS` sets.
@@ -22,7 +23,7 @@ const configurer_path = ".out/six-configure";
 const configure_log_path = ".out/configure.log";
 const plan_path = ".out/plan.json";
 const magic = "SXR";
-const version = "6";
+const version = "7";
 const max_group_bytes = 4096;
 const max_plan_bytes = 16 * 1024 * 1024;
 
@@ -34,6 +35,8 @@ const Kind = enum(u8) {
     stop = 'Q',
     // Its group is the file of pins, a newline and the group to build.
     pin = 'H',
+    // Its group is the directory to write, a newline and the group to build.
+    @"export" = 'X',
     list = 'T',
     // Its group is an event, such as `on:push main`.
     ci = 'C',
@@ -527,7 +530,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             state.downloads,
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
-        .build, .ci, .pin, .list => {
+        .build, .ci, .pin, .list, .@"export" => {
             try engine.loadTracked(io, scratch);
             if (quiet) |q| {
                 var text: std.Io.Writer.Allocating = .init(scratch);
@@ -565,18 +568,26 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         done.cached = stats.hits;
     }
     errdefer state.failed += 1;
-    if (kind != .pin) {
+    const first, const rest = std.mem.cutScalar(u8, group, '\n') orelse .{ group, "" };
+    if (kind == .build or kind == .ci) {
+        // After the group come the packages that may compile.
+        var names = std.mem.tokenizeScalar(u8, rest, '\n');
+        var compile: std.ArrayList([]const u8) = .empty;
+        while (names.next()) |name| try compile.append(scratch, name);
         var report: ?engine.Report = null;
         if (quiet) |q| {
             report = .{ .sink = q.sink.?, .detail = q.detail };
             try q.sink.?.emit(.{ .ready = .{ .jobs = state.jobs, .downloads = state.downloads } });
         }
-        done.results = try engine.build(io, scratch, log, &stats, &state.plan.?, group, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast });
+        done.results = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items });
         return;
     }
-    const file, const selected = std.mem.cutScalar(u8, group, '\n') orelse return error.BadRequest;
-    _ = try engine.build(io, scratch, log, &stats, &state.plan.?, selected, null, .{ .jobs = state.jobs, .downloads = state.downloads, .pins = file });
+    if (rest.len == 0) return error.BadRequest;
+    _ = try engine.build(io, scratch, log, &stats, &state.plan.?, rest, null, .{ .jobs = state.jobs, .downloads = state.downloads, .pins = if (kind == .pin) first else null, .snapshot = if (kind == .@"export") first else null });
 }
+
+/// The status of a build that stopped until the user answers an offer.
+const unanswered = 3;
 
 /// Runs one request against `state`, logging errors; returns the exit status.
 fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer, target: events.Sink) i32 {
@@ -589,7 +600,7 @@ fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, opti
     const sink = if (options.verbose or kind == .list) null else target;
     const quiet: ?Quiet = if (options.verbose) null else .{ .out = log, .detail = &detail, .sink = sink };
     var done: events.Done = .{};
-    if (sink) |s| s.emit(.{ .begin = .{ .group = group } }) catch {};
+    if (sink) |s| s.emit(.{ .begin = .{ .group = group[0 .. std.mem.findScalar(u8, group, '\n') orelse group.len] } }) catch {};
     run(io, gpa, arena.allocator(), state, kind, options, group, if (options.verbose) log else &detail.writer, quiet, &done) catch |err| {
         if (sink == null) {
             log.writeAll(detail.written()) catch {};
@@ -597,7 +608,7 @@ fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, opti
         }
         done.@"error" = @errorName(err);
         if (detail.written().len > 0) done.detail = events.clean(arena.allocator(), detail.written()) catch null;
-        code = 1;
+        code = if (err == error.Unanswered) unanswered else 1;
     };
     if (sink) |s| s.emit(.{ .done = done }) catch {};
     log.flush() catch {};
@@ -781,48 +792,108 @@ fn isEvent(name: []const u8, values: []const [:0]const u8) bool {
     return values.len == 1 and values[0].len > 0 and (std.mem.eql(u8, name, "push") or std.mem.eql(u8, name, "schedule"));
 }
 
-fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env: std.process.Environ) !u8 {
-    var options: Options = .{};
-    var json = false;
-    var args = given;
-    while (args.len > 2 and (std.mem.eql(u8, args[1], "build") or std.mem.eql(u8, args[1], "ci"))) : (args.len -= 1) {
-        const last = args[args.len - 1];
-        if (std.mem.eql(u8, last, "-v")) options.verbose = true else if (std.mem.eql(u8, last, "--fail-fast")) options.fail_fast = true else if (std.mem.eql(u8, last, "--json")) json = true else break;
-    }
+const usage =
+    \\usage: six                              list what the plan builds
+    \\       six build [GROUP] [OPTIONS]      build a group
+    \\       six ci EVENT [OPTIONS]           build what an event starts:
+    \\                                        push BRANCH, pull_request or schedule CRON
+    \\       six trust | decline PUBLISHER    answer an offer of prebuilt results
+    \\       six pin FILE [GROUP]             record the hashes that FILE lacks
+    \\       six export DIR [GROUP]           write prebuilt results to publish
+    \\       six serve | status | stop
+    \\
+    \\options: -v                  print everything
+    \\         --json              print events for other programs
+    \\         --fail-fast         start nothing more after a failure
+    \\         --compile PACKAGE   compile it although its publisher has no result
+    \\
+;
+
+fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: std.process.Environ) !u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
     const name = if (args.len >= 2) args[1] else "";
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
         if (windows) return error.ServerUnavailableOnWindows;
         try enterWorkspace(io, gpa, false);
+        try prebuilt.openSettings(std.heap.page_allocator, env);
         try serve(io, gpa, env);
         return 0;
     }
-    const kind: Kind = if (args.len == 1)
-        .list
-    else if (std.mem.eql(u8, name, "status") and args.len == 2)
-        .status
-    else if (std.mem.eql(u8, name, "stop") and args.len == 2)
-        .stop
-    else if (std.mem.eql(u8, name, "build") and args.len <= 3)
-        .build
-    else if (std.mem.eql(u8, name, "pin") and (args.len == 3 or args.len == 4))
-        .pin
-    else if (std.mem.eql(u8, name, "ci") and args.len >= 3 and isEvent(args[2], args[3..]))
-        .ci
-    else {
-        std.debug.print("usage: six | build [GROUP] [-v | --json] [--fail-fast] | ci push BRANCH|pull_request|schedule CRON [-v | --json] [--fail-fast] | pin FILE [GROUP] | serve | status | stop\n", .{});
-        return 2;
+    if (std.meta.stringToEnum(prebuilt.Answer, name)) |answer| if (args.len == 3) {
+        try prebuilt.openSettings(std.heap.page_allocator, env);
+        var buffer: [1024]u8 = undefined;
+        var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+        defer stdout.interface.flush() catch {};
+        try prebuilt.answerCommand(io, a, &stdout.interface, answer, args[2]);
+        return 0;
     };
-    if (json) options.verbose = false;
-    if (kind != .build and kind != .ci and kind != .list) options.verbose = true;
+    var kind: Kind = .list;
+    var options: Options = .{};
+    var json = false;
+    var group: std.ArrayList(u8) = .empty;
+    if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "ci")) {
+        kind = std.meta.stringToEnum(Kind, name).?;
+        var words: std.ArrayList([:0]const u8) = .empty;
+        var compile: std.ArrayList(u8) = .empty;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "-v")) {
+                options.verbose = true;
+            } else if (std.mem.eql(u8, args[i], "--fail-fast")) {
+                options.fail_fast = true;
+            } else if (std.mem.eql(u8, args[i], "--json")) {
+                json = true;
+            } else if (std.mem.eql(u8, args[i], "--compile") and i + 1 < args.len) {
+                i += 1;
+                try compile.print(a, "\n{s}", .{args[i]});
+            } else if (std.mem.startsWith(u8, args[i], "-")) {
+                return misuse();
+            } else try words.append(a, args[i]);
+        }
+        if (json) options.verbose = false;
+        if (kind == .build) {
+            if (words.items.len > 1) return misuse();
+            try group.appendSlice(a, if (words.items.len == 1) words.items[0] else "runtime");
+        } else {
+            if (words.items.len == 0 or !isEvent(words.items[0], words.items[1..])) return misuse();
+            try group.print(a, "{s}{s}", .{ engine.event_prefix, words.items[0] });
+            if (words.items.len == 2) try group.print(a, " {s}", .{words.items[1]});
+        }
+        try group.appendSlice(a, compile.items);
+    } else if ((std.mem.eql(u8, name, "pin") or std.mem.eql(u8, name, "export")) and (args.len == 3 or args.len == 4)) {
+        kind = std.meta.stringToEnum(Kind, name).?;
+        // The user's directory counts for `export`, while pins are in the plan's.
+        const file = if (kind == .@"export") try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), args[2] }) else args[2];
+        try group.print(a, "{s}\n{s}", .{ file, if (args.len == 4) args[3] else "runtime" });
+        options.verbose = true;
+    } else if ((std.mem.eql(u8, name, "status") or std.mem.eql(u8, name, "stop")) and args.len == 2) {
+        kind = std.meta.stringToEnum(Kind, name).?;
+        options.verbose = true;
+    } else if (args.len != 1) return misuse();
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
-    var request_buffer: [max_group_bytes]u8 = undefined;
-    const group = switch (kind) {
-        .build => if (args.len == 3) args[2] else "runtime",
-        .pin => try std.fmt.bufPrint(&request_buffer, "{s}\n{s}", .{ args[2], if (args.len == 4) args[3] else "runtime" }),
-        .ci => try std.fmt.bufPrint(&request_buffer, "{s}{s}{s}{s}", .{ engine.event_prefix, args[2], if (args.len == 4) " " else "", if (args.len == 4) args[3] else "" }),
-        .status, .stop, .list => "",
-    };
+    if (kind == .status or kind == .stop) return perform(io, gpa, kind, options, json, group.items, env);
+    try prebuilt.openSettings(std.heap.page_allocator, env);
+    while (true) {
+        const code = try perform(io, gpa, kind, options, json, group.items, env);
+        if (code != unanswered) return code;
+        // Only a person can answer an offer, and only at a terminal.
+        if (json or !try std.Io.File.stdin().isTty(io) or !try std.Io.File.stdout().isTty(io)) return 1;
+        var buffer: [1024]u8 = undefined;
+        var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+        if (!try prebuilt.ask(io, a, &stdout.interface)) return 1;
+    }
+}
+
+fn misuse() u8 {
+    std.debug.print(usage, .{});
+    return 2;
+}
+
+/// Sends a request to the running executor, or else carries it out.
+fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, json: bool, group: []const u8, env: std.process.Environ) !u8 {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     var arena = std.heap.ArenaAllocator.init(gpa);

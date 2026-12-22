@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const download = @import("download.zig");
 const events = @import("events.zig");
 const times = @import("times.zig");
+const prebuilt = @import("prebuilt.zig");
 
 const windows = builtin.os.tag == .windows;
 pub const native = "linux-" ++ @tagName(builtin.cpu.arch);
@@ -102,6 +103,9 @@ pub const Task = struct {
     fetch: ?download.Download = null,
     /// URLs that serve the code which the action compiles, if it is not the user's own.
     from: []const []const u8 = &.{},
+    /// Whether the first of `from` is the archive of a Six project, which may
+    /// publish results.
+    offers: bool = false,
 
     /// Leaves unused later fields out, so they are not part of other tasks' keys.
     pub fn jsonStringify(self: Task, w: anytype) !void {
@@ -115,6 +119,8 @@ pub const Task = struct {
                 self.origins.len == 0
             else if (std.mem.eql(u8, field, "from"))
                 self.from.len == 0
+            else if (std.mem.eql(u8, field, "offers"))
+                !self.offers
             else
                 std.mem.eql(u8, field, "fetch") and self.fetch == null;
             if (!unused) {
@@ -189,6 +195,8 @@ pub const Built = struct {
     path: []const u8 = "",
     digest: ?[]const u8 = null,
     outputs: []const Stored = &.{},
+    /// The action's key.
+    key: []const u8 = "",
 
     /// Where the output `name`, or a path inside it, is.
     fn find(self: Built, a: std.mem.Allocator, name: []const u8) ![]const u8 {
@@ -202,13 +210,13 @@ pub const Built = struct {
 
 /// An output in the store. `entry` is a digest of its name and contents, so
 /// actions that make the same output share it.
-const Stored = struct {
+pub const Stored = struct {
     name: []const u8,
     entry: []const u8,
     /// The digest that `hashTree` gives a kept tree.
     tree: ?[]const u8 = null,
 
-    fn path(self: Stored, a: std.mem.Allocator) ![]const u8 {
+    pub fn path(self: Stored, a: std.mem.Allocator) ![]const u8 {
         return std.fmt.allocPrint(a, ".out/store/{s}/{s}", .{ self.entry, self.name });
     }
 };
@@ -768,7 +776,7 @@ const TreeEntry = struct {
 
 /// What a kept tree holds, in byte order. Windows cannot hold its links and
 /// execute bits, so there `path` is a tar archive that WSL wrote.
-fn treeEntries(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]const TreeEntry {
+pub fn treeEntries(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]const TreeEntry {
     const cwd = std.Io.Dir.cwd();
     var entries: std.ArrayList(TreeEntry) = .empty;
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -899,9 +907,8 @@ fn stageCopy(io: std.Io, allocator: std.mem.Allocator, built: []const u8, stage:
     }
 }
 
-/// Stores an action's outputs, each under a digest of what it holds, then
-/// records at `receipt` which ones the action made.
-fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, receipt: []const u8, outputs: []const Output) ![]const Stored {
+/// Stores outputs from `work`, each under a digest of what it holds.
+pub fn keep(io: std.Io, allocator: std.mem.Allocator, work: []const u8, outputs: []const Output) ![]const Stored {
     publication.lockUncancelable(io);
     defer publication.unlock(io);
     const cwd = std.Io.Dir.cwd();
@@ -934,6 +941,12 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, receipt: 
         try cwd.rename(stage, cwd, entry, io);
     }
     try syncDir(io, ".out/store");
+    return stored;
+}
+
+/// Records at `receipt` which outputs an action made.
+fn writeReceipt(io: std.Io, allocator: std.mem.Allocator, receipt: []const u8, stored: []const Stored) !void {
+    const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, ".out/actions");
     var staged = try cwd.createFileAtomic(io, receipt, .{ .replace = true });
     defer staged.deinit(io);
@@ -941,7 +954,6 @@ fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, receipt: 
     try staged.file.sync(io);
     try staged.replace(io);
     try syncDir(io, ".out/actions");
-    return stored;
 }
 
 /// The outputs that an earlier run of an action stored, or null if it has not
@@ -1062,7 +1074,8 @@ pub fn refuseLinks(io: std.Io, log: *std.Io.Writer) !void {
         ".out",               ".out/actions",   ".out/locks",     ".out/platform",
         ".out/sources",       ".out/store",     ".out/work",      ".out/configure.log",
         ".out/executor.lock", ".out/graph.bin", ".out/plan.json", ".out/provision.log",
-        ".out/six-configure", ".out/roc-cache", times.path,
+        ".out/six-configure", ".out/roc-cache", ".out/published", ".out/offers",
+        times.path,
     }) |path| {
         const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
@@ -1092,7 +1105,7 @@ pub fn claimOutput(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) !void 
         } else |_| {};
     } else |_| {};
     var dropped = false;
-    for ([_][]const u8{ ".out/actions", ".out/store", ".out/sources", ".out/roc-cache", ".out/graph.bin", mark }) |path| {
+    for ([_][]const u8{ ".out/actions", ".out/store", ".out/sources", ".out/published", ".out/roc-cache", ".out/graph.bin", mark }) |path| {
         if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| dropped = true else |err| if (err != error.FileNotFound) return err;
         try cwd.deleteTree(io, path);
     }
@@ -1294,7 +1307,7 @@ pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, name
 
 const tree_pin = "tree:sha256:";
 
-fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *Job, tasks: []const Task, deps: []const u32, results: []const ?Built, task: Task, declared: Action) ![]const Stored {
+fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *Job, tasks: []const Task, deps: []const u32, results: []const ?Built, task: Task, declared: Action) !Built {
     // A fetched source is pinned like a package's download: its digest stands
     // for its bytes, and the action mounts it in place.
     var action = declared;
@@ -1484,11 +1497,30 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     const receipt = try std.fmt.allocPrint(allocator, ".out/actions/{s}", .{key});
     try in_flight.claim(io, key);
     defer in_flight.release(io, key);
-    if (try recall(io, allocator, receipt)) |made| {
+    // A publisher's results fit each other, so they come before the user's own.
+    const publisher: prebuilt.Place = if (!task.offers) .compile else for (deps) |dep| {
+        const source = tasks[dep].fetch orelse continue;
+        if (std.mem.eql(u8, source.url, task.from[0])) break try job.prebuilt.place(io, log, source.url, results[dep].?.path, task.host);
+    } else return error.DependencyNotBuilt;
+    const scratch = try std.fmt.allocPrint(allocator, ".out/work/{s}", .{key});
+    const found = switch (publisher) {
+        .ready => |ready| try prebuilt.obtain(io, allocator, log, ready.offer, ready.snapshot, &key, action.outputs, scratch),
+        else => null,
+    } orelse try recall(io, allocator, receipt) orelse if (job.prebuilt.base) |base| published: {
+        if (task.chooses) break :published null;
+        const made = try prebuilt.obtain(io, allocator, log, base.offer, base.snapshot, &key, action.outputs, scratch) orelse break :published null;
+        try writeReceipt(io, allocator, receipt, made);
+        break :published made;
+    } else null;
+    if (found) |made| {
         try log.print("cache hit {s}:\n", .{task.name});
         try logOutputs(allocator, log, task, made);
         job.stats.hits += 1;
-        return made;
+        return .{ .outputs = made, .key = try allocator.dupe(u8, &key) };
+    }
+    if (publisher != .compile and !job.prebuilt.allows(task.name)) {
+        try job.prebuilt.explain(io, log, task.name, task.from[0], publisher);
+        return error.NotCompiled;
     }
     if (task.from.len > 0) try job.compiling(io, task.name, task.from);
 
@@ -1496,7 +1528,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     // A miss gets fresh scratch space, including after an interrupted failure.
     try std.Io.Dir.cwd().deleteTree(io, work);
     try std.Io.Dir.cwd().createDirPath(io, work);
-    if (lock_host != null) return runNative(io, allocator, log, job, task, action, trees, contents, work, receipt, rootfs);
+    if (lock_host != null) return .{ .outputs = try runNative(io, allocator, log, job, task, action, trees, contents, work, receipt, rootfs), .key = try allocator.dupe(u8, &key) };
     // Starting WSL is slow, so only an action that runs there looks.
     if (windows) try provision(io, allocator, log, lock);
     const root = try std.process.currentPathAlloc(io, allocator);
@@ -1747,7 +1779,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
     try runTool(io, allocator, log, job, task, action, work, command.items, "pinned toolchain, network off, declared workspace files only", null);
-    return publishResults(io, allocator, log, task, action, work, receipt);
+    return .{ .outputs = try publishResults(io, allocator, log, task, action, work, receipt), .key = try allocator.dupe(u8, &key) };
 }
 
 /// How a native Windows tool starts: in its input copies, with its own environment.
@@ -1857,7 +1889,8 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
 }
 
 fn publishResults(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, task: Task, action: Action, work: []const u8, receipt: []const u8) ![]const Stored {
-    const stored = try publish(io, allocator, work, receipt, action.outputs);
+    const stored = try keep(io, allocator, work, action.outputs);
+    try writeReceipt(io, allocator, receipt, stored);
     try logOutputs(allocator, log, task, stored);
     return stored;
 }
@@ -2014,6 +2047,10 @@ pub const Options = struct {
     fail_fast: bool = false,
     /// The file that gains the pins it lacks.
     pins: ?[]const u8 = null,
+    /// Packages to compile although their repository publishes results.
+    compile: []const []const u8 = &.{},
+    /// Where to write what the build made, for others to download.
+    snapshot: ?[]const u8 = null,
 };
 
 /// Builds the selected group from an analyzed plan. Downloads without a pin
@@ -2025,12 +2062,15 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         if (task.chooses) break true;
     } else false;
     const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
+    var published: prebuilt.Session = .{ .allowed = options.compile };
+    defer published.deinit();
     var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, options);
     defer scheduler.deinit();
     defer scheduler.times.save(io) catch |err| log.print("cannot write {s}: {s}\n", .{ times.path, @errorName(err) }) catch {};
     scheduler.report = report;
     for (scheduler.jobs) |*job| {
         job.pins = options.pins;
+        job.prebuilt = &published;
         job.notices = &scheduler.workers.queue;
         if (report != null) job.messages = &scheduler.workers.queue;
     }
@@ -2056,13 +2096,35 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try list(allocator, log, plan);
         return error.UnknownGroup;
     }
+    if (options.snapshot != null) {
+        // A tool could record it, and the key would not show that.
+        if (!windows and !mayNameHost(io)) {
+            try log.writeAll("Six cannot set the host name that actions see here, as in Docker by default, so others could not rely on these results. Publish from another machine.\n");
+            return error.HostNameNotFixed;
+        }
+        try published.openBase(io, log, native);
+    }
     while (try scheduler.next(graph.tasks.items)) |i| {
         if (graph.tasks.items[i].chooses) graph.expand(@intCast(i)) catch |err| try scheduler.fail(graph.tasks.items, i, err, &.{});
     }
     if (scheduler.failed) {
         // Events have said so.
         if (report) |r| r.detail.clearRetainingCapacity() else try scheduler.logFailures(graph.tasks.items);
-        return error.BuildFailed;
+        // An answer helps only if nothing else went wrong.
+        const undecided = for (scheduler.nodes[0..graph.tasks.items.len]) |node| {
+            if (node.failure) |err| if (err != error.NotCompiled) break false;
+        } else try published.saveOffers(io);
+        return if (undecided) error.Unanswered else error.BuildFailed;
+    }
+    if (options.snapshot) |dir| {
+        var made: std.ArrayList(prebuilt.Made) = .empty;
+        // A choice's key covers the whole plan, so others make their own.
+        // What Windows runs itself can hold paths that no key covers.
+        for (graph.tasks.items, scheduler.results[0..graph.tasks.items.len]) |task, result| {
+            if (task.action != null and !task.chooses and result != null and std.mem.eql(u8, task.host, native)) try made.append(allocator, .{ .key = result.?.key, .name = task.name, .outputs = result.?.outputs });
+        }
+        try prebuilt.write(io, allocator, dir, native, made.items);
+        try log.print("wrote the results of {d} actions to {s}\n", .{ made.items.len, dir });
     }
     return scheduler.outcome(graph.tasks.items, plan.tasks.len, group);
 }
@@ -2571,6 +2633,7 @@ pub const Scheduler = struct {
             .outputs = outputs,
             .path = try self.allocator.dupe(u8, built.path),
             .digest = if (built.digest) |digest| try self.allocator.dupe(u8, digest) else null,
+            .key = try self.allocator.dupe(u8, built.key),
         };
         // A choosing task stays incomplete until its chosen result is built.
         if (!task.chooses) {
@@ -2642,6 +2705,7 @@ pub const Job = struct {
     messages: ?*std.Io.Queue(Scheduler.Message) = null,
     /// Takes what the user must see at once, with events or without.
     notices: *std.Io.Queue(Scheduler.Message) = undefined,
+    prebuilt: *prebuilt.Session = undefined,
     begun: ?std.Io.Timestamp = null,
     duration_ms: u64 = 0,
     bytes: ?u64 = null,
@@ -2687,10 +2751,8 @@ pub const Job = struct {
         job.output = .init(a);
         job.result = if (task.fetch) |source|
             runFetch(io, a, &job.output.writer, job, task.name, source)
-        else if (runAction(io, a, &job.output.writer, job, tasks, deps, results, task, task.action.?)) |stored|
-            .{ .outputs = stored }
-        else |err|
-            err;
+        else
+            runAction(io, a, &job.output.writer, job, tasks, deps, results, task, task.action.?);
         return job;
     }
 

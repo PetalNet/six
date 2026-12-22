@@ -102,7 +102,7 @@ class Six(unittest.TestCase):
             time.sleep(0.01)
         self.fail('server did not start with owner-only permissions')
 
-    def https(self, files, login=None):
+    def https(self, files, login=None, answer=None):
         cert, key = self.out / 'cert.pem', self.out / 'key.pem'
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1',
@@ -112,6 +112,16 @@ class Six(unittest.TestCase):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 requests.append(self.path)
+                if answer:
+                    status, payload = answer(self)
+                    self.send_response(status)
+                    if isinstance(payload, str):
+                        self.send_header('Location', payload)
+                        payload = b''
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
                 sent = self.headers.get('Authorization')
                 if self.path not in files or sent not in (None, login) or self.path.startswith('/private/') and sent != login:
                     self.send_error(404)
@@ -316,6 +326,305 @@ class Six(unittest.TestCase):
         self.assertIn("Because a needs c 1.1.0, a cannot be used.", build(1)[0])
         local(package('a', '1.0.0', [('b', '^1.0.0')]), package('b', '1.0.0', found=[('a', '1.0.0')]))
         self.assertIn('packages need each other: a -> b -> a', build(1)[0])
+
+    def authority(self):
+        """Stands in for sigstore: an executor that trusts its keys, and what signs attestations."""
+        home = self.work / 'authority'
+        home.mkdir()
+
+        def openssl(*args, data=None):
+            return subprocess.run(['openssl', *args], cwd=home, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+
+        b64 = lambda data: base64.b64encode(data).decode()
+        sha256 = lambda data: hashlib.sha256(data).hexdigest()
+        for name, curve in [('ca', 'P-384'), ('log', 'P-256'), ('leaf', 'P-256')]:
+            openssl('genpkey', '-algorithm', 'EC', '-pkeyopt', f'ec_paramgen_curve:{curve}', '-out', f'{name}.key')
+        openssl('req', '-x509', '-new', '-key', 'ca.key', '-sha384', '-days', '2', '-subj', '/O=test/CN=authority', '-outform', 'DER', '-out', 'ca.der')
+        openssl('x509', '-inform', 'DER', '-in', 'ca.der', '-out', 'ca.pem')
+        openssl('req', '-new', '-key', 'leaf.key', '-subj', '/CN=leaf', '-out', 'leaf.csr')
+        log_key = openssl('pkey', '-in', 'log.key', '-pubout', '-outform', 'DER')
+        (self.work / 'sigstore_roots.zig').write_text(f'pub const fulcio = "{b64((home / "ca.der").read_bytes())}";\npub const rekor = "{b64(log_key)}";\n')
+        six = self.out / 'six-test'
+        subprocess.run([ROOT / '.out/zig', 'build-exe', 'executor.zig', '-target', 'x86_64-linux-musl', '-mcpu=baseline', '-O', 'ReleaseSafe', '-fstrip', f'-femit-bin={six}'], cwd=self.work, check=True)
+        patch = mock.patch.dict(globals(), SIX=six)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        def attest(digest, id='7', repository='acme/tools', ref='refs/heads/main', workflow='acme/six/.github/workflows/publish.yml', commit='', runner='github-hosted', late=0):
+            claims = {8: 'https://token.actions.githubusercontent.com', 9: f'https://github.com/{workflow}@refs/heads/main', 11: runner, 12: f'https://github.com/{repository}', 13: commit, 14: ref, 15: id}
+            (home / 'leaf.ext').write_text(''.join(f'1.3.6.1.4.1.57264.1.{n} = ASN1:UTF8String:{text}\n' for n, text in claims.items()))
+            pem = openssl('x509', '-req', '-in', 'leaf.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-sha384', '-days', '1', '-extfile', 'leaf.ext')
+            statement = json.dumps({'_type': 'https://in-toto.io/Statement/v1', 'predicateType': 'https://slsa.dev/provenance/v1', 'subject': [{'name': 'x', 'digest': {'sha256': digest}}], 'predicate': {}}).encode()
+            kind = 'application/vnd.in-toto+json'
+            signature = b64(openssl('dgst', '-sha256', '-sign', 'leaf.key', data=f'DSSEv1 {len(kind)} {kind} {len(statement)} '.encode() + statement))
+            body = b64(json.dumps({'apiVersion': '0.0.1', 'kind': 'dsse', 'spec': {'payloadHash': {'algorithm': 'sha256', 'value': sha256(statement)}, 'signatures': [{'signature': signature, 'verifier': b64(pem)}]}}).encode())
+            when = int(time.time()) + late
+            entry = f'{{"body":"{body}","integratedTime":{when},"logID":"{sha256(log_key)}","logIndex":5}}'
+            return json.dumps({
+                'mediaType': 'application/vnd.dev.sigstore.bundle.v0.3+json',
+                'verificationMaterial': {
+                    'certificate': {'rawBytes': b64(openssl('x509', '-outform', 'DER', data=pem))},
+                    'tlogEntries': [{'logIndex': '5', 'integratedTime': str(when), 'inclusionPromise': {'signedEntryTimestamp': b64(openssl('dgst', '-sha256', '-sign', 'log.key', data=entry.encode()))}, 'canonicalizedBody': body}],
+                },
+                'dsseEnvelope': {'payload': b64(statement), 'payloadType': kind, 'signatures': [{'sig': signature}]},
+            }).encode()
+
+        return attest
+
+    def test_prebuilt_results(self):
+        attest = self.authority()
+        platform = 'linux-x86_64'
+        # A registry like GHCR: it wants a token, and sends blobs from another host,
+        # which must not see the token.
+        registry, token = {}, 'dG9rZW4='
+
+        def answer(handler):
+            path, sent = handler.path, handler.headers.get('Authorization')
+            if path.startswith('/token?'):
+                return 200, json.dumps({'token': token}).encode() if path.endswith('scope=repository:acme/tools/six:pull') else b'{}'
+            if path.startswith('/storage/'):
+                return (400, b'') if sent else (200, registry[path.removeprefix('/storage/')])
+            if sent != f'Bearer {token}':
+                return 401, b''
+            kind, _, name = path.removeprefix('/v2/acme/tools/six/').partition('/')
+            if name not in registry:
+                return 404, b''
+            return (307, f'{origin}/storage/{name}') if kind == 'blobs' else (200, registry[name])
+
+        _, env, origin, requests = self.https({}, answer=answer)
+        settings = self.work / 'settings'
+        env['XDG_CONFIG_HOME'] = str(settings)
+        host = origin.removeprefix('https://')
+
+        def push(data):
+            digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+            registry[digest] = data
+            return digest
+
+        def publish(layout, commit, tags=None, **claims):
+            for blob in (layout / 'blobs/sha256').iterdir():
+                self.assertEqual(push(blob.read_bytes()), f'sha256:{blob.name}')
+            digest = json.loads((layout / 'index.json').read_text())['manifests'][0]['digest']
+            bundle = push(attest(digest.removeprefix('sha256:'), commit=commit, **claims))
+            holder = push(json.dumps({'config': {'digest': bundle}, 'layers': [{'digest': bundle}]}).encode())
+            registry[digest.replace(':', '-')] = json.dumps({'manifests': [{'digest': holder, 'artifactType': 'application/vnd.dev.sigstore.bundle.v0.3+json'}]}).encode()
+            for tag in tags or (f'{commit}-{platform}', f'latest-{platform}'):
+                registry[tag] = registry[digest]
+            return digest
+
+        # Each run of these packages makes other bytes, so a result shows who made
+        # it, and `app` gets another key whenever `lib` was compiled again.
+        def package(name, *needs):
+            command = 'mkdir /tmp/out/result; (cat text; cat /proc/sys/kernel/random/uuid; for d in deps/*/id; do [ -e $d ] && cat $d; done; true) >/tmp/out/result/id; cp /bin/busybox /tmp/out/result/tool'
+            fields = ', '.join(f'{{ name: "{need}", version: "^1.0.0" }}' for need in needs)
+            return f'Recipe.new({{ name: "{name}", version: "1.0.0", directory: "{name}", needs: [{fields}], build: {{ toolchain: "node.lock", argv: ["/bin/sh", "-c", "{command}"], sources: ["text"] }} }})'
+
+        plan = textwrap.dedent("""\
+            app [plan] { pf: platform "PLATFORM", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Package
+            import pf.Plan
+
+            resolved = Package.resolve({ name: "//p", sources: [SOURCE], needs: [Package.require("NAME", "^1.0.0")], pins: "PINS", target: "x86_64-linux-musl" })
+
+            plan : Plan
+            plan = {
+            	outputs: [
+            		Build.target({ name: "//app", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "NAME"))),
+            		Build.task("//mine", "runtime", Capture({ toolchain: "node.lock", argv: ["/bin/echo", "SALT"], env: [], inputs: [], output: "mine" })),
+            	],
+            }
+            """)
+        offer = {'from': f'{host}/acme/tools/six', 'github': 7, 'workflow': 'acme/six/.github/workflows/publish.yml', 'ref': 'refs/heads/main'}
+        theirs = self.work / 'theirs'
+
+        def tools(**changes):
+            files = {'Recipes.roc': f'import pf.Recipe\n\nRecipes := [].{{\n\tall : Str -> List(Recipe)\n\tall = |_| [{package("app", "lib")}, {package("lib")}]\n}}\n',
+                     'six.cache': json.dumps(offer | changes), 'app/text': 'app\n', 'lib/text': 'lib\n'}
+            for name, text in files.items():
+                (theirs / name).parent.mkdir(parents=True, exist_ok=True)
+                (theirs / name).write_text(text)
+            return files
+
+        def made(log, id, root):
+            return (root / re.search(rf'^artifact //p:{id}/result: (.*)$', log, re.M)[1] / 'id').read_text()
+
+        tools()
+        # The publisher also has a directory of links, which an archive must keep.
+        links = '	Build.task("//tree", "runtime", Run({ toolchain: "node.lock", argv: ["/bin/sh", "-c", "mkdir -p t/d/e; cat /proc/sys/kernel/random/uuid >t/d/f; ln -s d/f t/l"], env: [], inputs: [Build.text("x", "x")], outputs: [Build.tree("t", "t")] })),\n\t],'
+        (theirs / 'plan.roc').write_text(plan.replace('\n\t],', '\n' + links).replace('PLATFORM', '.out/platform/main.roc').replace('import pf.Package\n', 'import pf.Package\nimport Recipes\n').replace('SOURCE', 'Here(Recipes.all)').replace('NAME', 'app').replace('PINS', '').replace('SALT', 'x'))
+        # Docker's default filter forbids what keeps the host name out of results.
+        wrapper = self.work / 'bin/bwrap'
+        wrapper.parent.mkdir()
+        wrapper.write_text(f'#!/bin/bash\n[[ "$*" != *--hostname* ]] || exit 1\nexec {shutil.which("bwrap")} "$@"\n')
+        wrapper.chmod(0o755)
+        self.assertIn('HostNameNotFixed', self.cli('export', 'layout', code=1, env=env | {'PATH': f'{wrapper.parent}:{os.environ["PATH"]}'}, cwd=theirs))
+        self.assertIn('has no public results yet', self.cli('export', 'layout', env=env, cwd=theirs))
+        log = self.cli('build', env=env, cwd=theirs)
+        original = made(log, 'app@1.0.0', theirs)
+        commits = ['a' * 64, *(c * 40 for c in 'bcdef0')]
+        publish(theirs / 'layout', commits[0])
+        # Publishing again elsewhere keeps the bytes that readers may have.
+        shutil.rmtree(theirs / '.out')
+        self.assertNotRegex(self.cli('export', 'again', env=env, cwd=theirs), 'building //(p|mine|tree)')
+        self.assertEqual((theirs / 'layout/index.json').read_text(), (theirs / 'again/index.json').read_text())
+
+        def use(commit, salt='1', **changes):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as tar:
+                for name, text in tools(**changes).items():
+                    info = tarfile.TarInfo(f'top/{name}')
+                    info.size = len(text)
+                    tar.addfile(info, io.BytesIO(text.encode()))
+            url = f'https://codeload.github.com/acme/tools/tar.gz/{commit}'
+            digest = hashlib.sha256(data.getvalue()).hexdigest()
+            (self.out / 'sources').mkdir(exist_ok=True)
+            (self.out / 'sources' / digest).write_bytes(data.getvalue())
+            (self.work / 'six.pins').write_text(f'{digest} {url}\n')
+            self.plan.write_text(plan.replace('PLATFORM', 'platform/main.roc').replace('SOURCE', f'Project({{ namespace: "acme", url: "{url}", directory: "" }})').replace('NAME', 'acme/app').replace('PINS', 'six.pins').replace('SALT', salt))
+
+        def fresh():
+            for name in ('actions', 'store', 'published'):
+                shutil.rmtree(self.out / name, ignore_errors=True)
+
+        def refuses(*texts, **options):
+            log = self.cli('build', code=1, env=env, **options)
+            self.assertNotRegex(log, r'(compiling|building) (//)?p:(?!recipes-)')
+            for text in texts:
+                self.assertIn(text, log)
+            return log
+
+        self.cli('build', env=env)
+        use(commits[0])
+        # Without an answer, only what doesn't need the packages is built.
+        log = refuses('github.com/acme/tools offers prebuilt results', 'signed by  github:acme/tools#7 at refs/heads/main', 'six trust github.com/acme/tools ')
+        self.assertIn('building //mine', log)
+        self.assertEqual(log.count('offers prebuilt results'), 1)
+        self.assertFalse(settings.exists())
+        self.cli('trust', 'acme', env=env, code=1)
+        # Someone who compiled everything first gets the publisher's results
+        # after a yes, although their own have the same keys.
+        self.cli('decline', 'github.com/acme/tools', env=env)
+        log = self.cli('build', env=env)
+        self.assertEqual(re.findall('compiling (.*)', log), [f'p:acme/{name}@1.0.0 from github.com/acme/tools' for name in ('lib', 'app')])
+        own = made(log, 'acme/app@1.0.0', self.work)
+        self.assertNotEqual(own, original)
+        self.cli('trust', 'github.com/Acme/tools', env=env)
+        requests.clear()
+        log = self.cli('build', env=env)
+        self.assertNotIn('compiling', log)
+        self.assertEqual(made(log, 'acme/app@1.0.0', self.work), original)
+        self.assertIn('/token?service=' + host + '&scope=repository:acme/tools/six:pull', requests)
+        tool = next(self.out.glob('store/*/result/tool'))
+        self.assertTrue(os.access(tool, os.X_OK))
+        self.assertEqual((settings / 'six/publishers').read_text(), 'trust github.com/acme/tools 7 acme/six/.github/workflows/publish.yml refs/heads/main\n')
+        # A no drops them again, and nothing is asked of the network twice.
+        self.cli('decline', 'github.com/acme/tools', env=env)
+        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), own)
+        self.cli('trust', 'github.com/acme', env=env)
+        self.cli('decline', 'github.com/acme/other', env=env)
+        requests.clear()
+        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), own)
+        (settings / 'six/publishers').write_text('trust github.com/acme\n')
+        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), original)
+        self.assertEqual(requests, [])
+        self.assertIn('trust github.com/acme/tools 7 ', (settings / 'six/publishers').read_text())
+
+        # A new signer needs a new answer, once something would compile.
+        fresh()
+        use(commits[1], github=8)
+        refuses('github.com/acme/tools changed who signs', 'acme/tools#8')
+        # What was never published stops, unless this build may compile it.
+        fresh()
+        use(commits[1])
+        refuses('it published nothing for commit bbbbbbbbbbbb on linux-x86_64', 'six build --compile acme/lib')
+        self.assertIn('compiling p:acme/lib', self.cli('build', '--compile', 'acme/lib', code=1, env=env))
+        self.assertIn('compiling p:acme/app', self.cli('build', '--compile', 'acme/app', env=env))
+        # Other inputs than the publisher's.
+        fresh()
+        config = json.loads(registry['sha256:' + json.loads(registry[f'{commits[0]}-{platform}'])['config']['digest'].removeprefix('sha256:')])
+        for action in config['actions']:
+            action['key'] = action['key'][::-1]
+        manifest = push(json.dumps({'config': {'mediaType': 'application/vnd.six.snapshot.v1+json', 'digest': push(json.dumps(config).encode())}, 'layers': []}).encode())
+
+        def vouch(digest, commit, **claims):
+            holder = push(json.dumps({'config': {'digest': digest}, 'layers': [{'digest': push(attest(digest.removeprefix('sha256:'), commit=commit, **claims))}]}).encode())
+            registry[digest.replace(':', '-')] = json.dumps({'manifests': [{'digest': holder, 'artifactType': 'application/vnd.dev.sigstore.bundle.v0.3+json'}]}).encode()
+
+        vouch(manifest, commits[1])
+        registry[f'{commits[1]}-{platform}'] = registry[manifest]
+        refuses('it built this from other inputs')
+        # No attestation but the signer's own, for this commit, counts.
+        real = json.loads((theirs / 'layout/index.json').read_text())['manifests'][0]['digest']
+        registry[f'{commits[2]}-{platform}'] = registry[real]
+        use(commits[2])
+        for claims, reason in [
+            ({'commit': commits[0]}, f'its commit is {commits[0]}, not {commits[2]}'),
+            ({'commit': commits[2], 'id': '8'}, 'its repository number is 8, not 7'),
+            ({'commit': commits[2], 'repository': 'evil/tools'}, 'its repository is https://github.com/evil/tools'),
+            ({'commit': commits[2], 'ref': 'refs/heads/draft'}, 'its branch or tag is refs/heads/draft'),
+            ({'commit': commits[2], 'workflow': 'acme/tools/.github/workflows/other.yml'}, 'its workflow is'),
+            ({'commit': commits[2], 'runner': 'self-hosted'}, 'its machine is self-hosted'),
+            ({'commit': commits[2], 'late': 3 * 86400}, 'CertificateExpired'),
+        ]:
+            fresh()
+            vouch(real, **claims)
+            refuses('SECURITY', reason)
+        vouch(real, commits[2])
+        index = registry.pop(real.replace(':', '-'))
+        fresh()
+        refuses('SECURITY', 'nothing attests them')
+        registry[real.replace(':', '-')] = index
+        # Neither does another file, even one with the right name.
+        snapshot = json.loads(registry[real])['config']['digest']
+        blobs = [f'sha256:{output["blob"]}' for action in json.loads(registry[snapshot])['actions'] if action['name'].startswith('//p:') for output in action['outputs']]
+        self.assertEqual(len(blobs), 2)
+        for name in (snapshot, *blobs):
+            fresh()
+            kept, registry[name] = registry[name], registry[name][:-1] + b'x'
+            refuses('UntrustedResult')
+            registry[name] = kept
+        fresh()
+        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), original)
+        fresh()
+        shutil.rmtree(settings)
+
+        def answer(typed, *options):
+            terminal, side = pty.openpty()
+            asked = subprocess.Popen([SIX, 'build', *options], cwd=self.work, env=env, stdin=side, stdout=side, stderr=side)
+            os.close(side)
+            os.write(terminal, typed)
+            shown = b''
+            with contextlib.suppress(OSError):
+                while data := os.read(terminal, 4096):
+                    shown += data
+            os.close(terminal)
+            return asked.wait(), shown
+
+        # With --json, the offer is in an event, and nothing asks.
+        code, shown = answer(b'yes\n', '--json')
+        self.assertEqual(code, 1)
+        self.assertNotIn(b'[yes/no]', shown)
+        events = [json.loads(line) for line in shown.decode().splitlines() if line.startswith('{')]
+        self.assertEqual((events[0]['group'], events[-1]['error']), ('runtime', 'Unanswered'))
+        self.assertEqual(sum('offers prebuilt results' in e.get('detail', '') for e in events), 1)
+        # A build that fails for another reason does not repeat an old question.
+        works = self.plan.read_text()
+        self.plan.write_text(works + 'nonsense')
+        code, shown = answer(b'\x04')
+        self.assertEqual(code, 1)
+        self.assertNotIn(b'[yes/no]', shown)
+        self.plan.write_text(works)
+        # At a terminal, Six asks and then goes on. An empty reply is no answer.
+        code, shown = answer(b'\nyes\n')
+        self.assertEqual(code, 0, shown)
+        self.assertEqual(shown.count(b'Download the prebuilt results of github.com/acme/tools? [yes/no]'), 2)
+        self.assertNotIn(b'compiling', shown)
+        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), original)
+        # A cache that is gone does not matter until something is missing.
+        lost = env | {'CURL_CA_BUNDLE': '/dev/null'}
+        self.assertEqual(made(self.cli('build', env=lost), 'acme/app@1.0.0', self.work), original)
 
     def test_job_limit(self):
         for value in ['0', '257', 'auto']:

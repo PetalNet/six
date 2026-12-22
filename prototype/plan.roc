@@ -136,7 +136,7 @@ host_object = glue.and_then(
 	|abi| bootstrap(
 		"host-object",
 		["/zig", "build-obj", "host.zig", "-fPIC", "-fcompiler-rt", "-femit-bin=/tmp/out/host.o"].concat(zig_flags),
-		sources(["host.zig", "engine.zig", "download.zig", "events.zig", "times.zig"]).concat([Build.artifact(abi, "roc_platform_abi.zig", ".out/roc_platform_abi.zig")]),
+		sources(["host.zig", "engine.zig", "download.zig", "events.zig", "times.zig", "prebuilt.zig", "sigstore.zig", "sigstore_roots.zig"]).concat([Build.artifact(abi, "roc_platform_abi.zig", ".out/roc_platform_abi.zig")]),
 		"host.o",
 	),
 )
@@ -156,7 +156,7 @@ executor = host.and_then(
 		"executor",
 		["/zig", "build-exe", "executor.zig", "-femit-bin=/tmp/out/six"].concat(zig_flags),
 		platform_files.append(Build.artifact(library, "libhost.a", "platform/targets/x64musl/libhost.a")).concat(
-			sources(["executor.zig", "engine.zig", "download.zig", "events.zig", "times.zig", "view.zig", "live.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "toolchain.lock", "windows-x86_64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
+			sources(["executor.zig", "engine.zig", "download.zig", "events.zig", "times.zig", "view.zig", "live.zig", "prebuilt.zig", "sigstore.zig", "sigstore_roots.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "toolchain.lock", "windows-x86_64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
 		),
 		"six",
 	),

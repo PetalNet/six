@@ -304,7 +304,7 @@ pub const Download = struct {
 };
 
 /// The digest of a file, without holding all of it.
-fn hashFile(comptime Hash: type, io: std.Io, path: Str) ![Hash.digest_length]u8 {
+pub fn hashFile(comptime Hash: type, io: std.Io, path: Str) ![Hash.digest_length]u8 {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     var buffer: [64 * 1024]u8 = undefined;
@@ -324,7 +324,7 @@ fn hashFile(comptime Hash: type, io: std.Io, path: Str) ![Hash.digest_length]u8 
 }
 
 /// What a host tool wrote, or null if there is no such tool.
-fn output(io: std.Io, a: Allocator, argv: []const Str, input: Str) !?struct { ok: bool, text: Str } {
+pub fn output(io: std.Io, a: Allocator, argv: []const Str, input: Str) !?struct { ok: bool, text: Str } {
     var child = engine.spawn(io, .{ .argv = argv, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore }) catch |err| {
         if (err == error.FileNotFound) return null;
         return err;
@@ -340,7 +340,7 @@ fn output(io: std.Io, a: Allocator, argv: []const Str, input: Str) !?struct { ok
     return .{ .ok = term == .exited and term.exited == 0, .text = text };
 }
 
-const Answer = enum { done, refused, failed };
+pub const Answer = enum { done, refused, failed };
 
 /// The host whose login a URL needs, or null if its name is odd.
 fn loginHost(url: Str) ?Str {
