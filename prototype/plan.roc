@@ -92,7 +92,7 @@ pnpm_report = Pnpm.workspace({
 	group: "pnpm",
 	root: "examples/pnpm",
 	node: Build.ready("node.lock"),
-	integrity: "",
+	pins: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
 	scripts: ["build"],

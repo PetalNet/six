@@ -1272,10 +1272,121 @@ fi
                                  ('link:../greeting', 'link:../../greeting', 'app uses ../../greeting, which is outside the workspace'),
                                  ("lockfileVersion: '9.0'", "lockfileVersion: '6.0'", 'does not have version 9.0'),
                                  ('{integrity: sha512-CQpnW', '{tarball: https://example.com/x.tgz, integrity: sha512-CQpnW',
-                                  "is-odd@3.0.1 is not a local path or a tarball from npm's registry")]:
+                                  'fetches from an undeclared origin')]:
             self.assertIn(old, text)
             lock.write_text(text.replace(old, new))
             self.assertIn(reason, build(1)[0])
+
+    def test_pnpm_registries(self):
+        # Packages from JSR, GitHub and another default registry, in one install.
+        repo = self.work / 'registries'
+        repo.mkdir()
+        ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
+        (repo / 'package.json').write_text(json.dumps({
+            'packageManager': ten.split('+')[0], 'scripts': {'start': 'node -p "[require(\'ms\')(60000), require(\'is-even\')(4), fs.existsSync(\'node_modules/@luca/flag/package.json\')].join()"'},
+            'dependencies': {'@luca/flag': 'jsr:1.0.1', 'is-even': '1.0.0', 'ms': 'git+https://github.com/vercel/ms.git#2.1.3'}}))
+        (repo / '.npmrc').write_text('@jsr:registry=https://npm.jsr.io/\n')
+        (repo / 'pnpm-workspace.yaml').write_text('packages: []\nregistries:\n  default: https://registry.yarnpkg.com/\n')
+        archive = 'https://codeload.github.com/vercel/ms/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26'
+        locked = textwrap.dedent("""\
+            lockfileVersion: '9.0'
+
+            settings:
+              autoInstallPeers: true
+              excludeLinksFromLockfile: false
+
+            importers:
+
+              .:
+                dependencies:
+                  '@luca/flag':
+                    specifier: jsr:1.0.1
+                    version: '@jsr/luca__flag@1.0.1'
+                  is-even:
+                    specifier: 1.0.0
+                    version: 1.0.0
+                  ms:
+                    specifier: git+https://github.com/vercel/ms.git#2.1.3
+                    version: https://codeload.github.com/vercel/ms/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26
+
+            packages:
+
+              '@jsr/luca__flag@1.0.1':
+                resolution: {integrity: sha512-739AhIoEZZJQxfn1YpP8xq/M4S3J4em3JH2HRipaCGKwdySJIpKVuHixCIKmZGMeOuQi9u7GCN/gWhrQTXxLaQ==, tarball: https://npm.jsr.io/~/11/@jsr/luca__flag/1.0.1.tgz}
+
+              is-buffer@1.1.6:
+                resolution: {integrity: sha512-NcdALwpXkTm5Zvvbk7owOUSvVvBKDgKP5/ewfXEznmQFfs4ZRmanOeKBTjRVjka3QFoN6XJ+9F3USqfHqTaU5w==}
+
+              is-even@1.0.0:
+                resolution: {integrity: sha512-LEhnkAdJqic4Dbqn58A0y52IXoHWlsueqQkKfMfdEnIYG8A1sm/GHidKkS6yvXlMoRrkM34csHnXQtOqcb+Jzg==}
+                engines: {node: '>=0.10.0'}
+
+              is-number@3.0.0:
+                resolution: {integrity: sha512-4cboCqIpliH+mAvFNegjZQ4kgKc3ZUhQVr3HvWbSh5q3WH2v82ct+T2Y1hdU5Gdtorx/cLifQjqCbL7bpznLTg==}
+                engines: {node: '>=0.10.0'}
+
+              is-odd@0.1.2:
+                resolution: {integrity: sha512-Ri7C2K7o5IrUU9UEI8losXJCCD/UtsaIrkR5sxIcFg4xQ9cRJXlWA5DQvTE0yDc0krvSNLsRGXN11UPS6KyfBw==}
+                engines: {node: '>=0.10.0'}
+
+              kind-of@3.2.2:
+                resolution: {integrity: sha512-NOW9QQXMoZGg/oqnVNoNTTIFEIid1627WCffUBJEdMxYApq7mNE7CpzucIPc+ZQg25Phej7IJSmX3hO+oblOtQ==}
+                engines: {node: '>=0.10.0'}
+
+              ms@https://codeload.github.com/vercel/ms/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26:
+                resolution: {tarball: https://codeload.github.com/vercel/ms/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26}
+                version: 2.1.3
+
+            snapshots:
+
+              '@jsr/luca__flag@1.0.1': {}
+
+              is-buffer@1.1.6: {}
+
+              is-even@1.0.0:
+                dependencies:
+                  is-odd: 0.1.2
+
+              is-number@3.0.0:
+                dependencies:
+                  kind-of: 3.2.2
+
+              is-odd@0.1.2:
+                dependencies:
+                  is-number: 3.0.0
+
+              kind-of@3.2.2:
+                dependencies:
+                  is-buffer: 1.1.6
+
+              ms@https://codeload.github.com/vercel/ms/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26: {}
+            """)
+        (repo / 'pnpm-lock.yaml').write_text(locked)
+        plan = textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Node
+            import pf.Pnpm
+
+            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: Node.release("24.24.0", Musl), pins: "pnpm.pins", config: [".npmrc", "pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] }).with_origins(["https://npm.jsr.io", "https://codeload.github.com", "https://registry.yarnpkg.com"])
+
+            plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
+            """)
+        (repo / 'plan.roc').write_text(plan)
+        log = self.cli('pin', 'pnpm.pins', cwd=repo)
+        self.assertEqual((repo / log.split('artifact //app:ran/log: ')[1].splitlines()[0]).read_text(), '1m,true,true\n')
+        # Only what neither package.json nor the lockfile hashes needs a pin.
+        self.assertEqual([line.split(' ')[1] for line in (repo / 'pnpm.pins').read_text().splitlines()],
+                         [archive, f"https://registry.yarnpkg.com/pnpm/-/pnpm-{ten.split('@')[1].split('+')[0]}.tgz"])
+        self.assertNotIn('building //app', self.cli('build', cwd=repo))
+        (repo / 'plan.roc').write_text(plan.replace('"https://npm.jsr.io", ', ''))
+        self.assertIn('fetches from an undeclared origin', self.cli('build', cwd=repo, code=1))
+        (repo / 'plan.roc').write_text(plan.replace('"pnpm.pins"', '""'))
+        self.assertIn('has no SHA-512 integrity', self.cli('build', cwd=repo, code=1))
+        (repo / 'plan.roc').write_text(plan)
+        (repo / 'pnpm-lock.yaml').write_text(locked.replace(f'{{tarball: {archive}}}', '{commit: 1c6264b, repo: git@example.com:ms.git, type: git}'))
+        self.assertIn('needs git to fetch it. Depend on its archive instead', self.cli('build', cwd=repo, code=1))
 
     def test_pnpm_platforms(self):
         # One plan and lockfile pick each CPU's and C library's own Node and native packages.
@@ -1359,7 +1470,7 @@ fi
             import pf.Node
             import pf.Pnpm
 
-            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: NODE, integrity: "", config: [], sources: [], scripts: [], outputs: [], env: [] })
+            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: NODE, pins: "", config: [], sources: [], scripts: [], outputs: [], env: [] })
 
             plan = [Build.target({ name: "//version", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:version", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
             """)
@@ -1459,7 +1570,7 @@ fi
             import pf.Node
             import pf.Pnpm
 
-            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: Node.release("24.9.0", Musl), integrity: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] })
+            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: Node.release("24.9.0", Musl), pins: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] })
 
             plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
             """))
@@ -1715,7 +1826,7 @@ fi
                 group: "x",
                 root: "",
                 node: Build.ready("node.lock"),
-                integrity: "",
+                pins: "",
                 config: ["pnpm-workspace.yaml", "patches/n.patch"],
                 sources: [],
                 scripts: ["build"],

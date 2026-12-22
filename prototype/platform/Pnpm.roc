@@ -15,8 +15,11 @@ Pnpm := [].{
 		## lock such as `Build.ready("node.lock")`.
 		node : Build(Str),
 
-		## pnpm's npm integrity, if `packageManager` pins a version without a hash.
-		integrity : Str,
+		## A file with the hashes that package.json and the lockfile lack, which
+		## `six pin FILE` writes, or empty. They are pnpm's own, if
+		## `packageManager` has none, and those of GitHub archives, if
+		## pnpm 9 or 10 wrote the lockfile.
+		pins : Str,
 
 		## Files besides package.json that pnpm reads to install, such as
 		## `pnpm-workspace.yaml`, `.npmrc` and patches.
@@ -49,7 +52,9 @@ Pnpm := [].{
 	## that write inside packages.
 	Command : { name : Str, group : Str, member : Str, args : List(Str), modules : [Shared, Copied], sources : List(Str), inputs : List(Build.Input), outputs : List(Str) }
 
-	## Installs the packages that pnpm-lock.yaml pins. From version 10, pnpm runs
+	## Installs the packages that pnpm-lock.yaml pins. Those from servers other
+	## than npm's registry need `with_origins`, such as
+	## `.with_origins(["https://npm.jsr.io"])`. From version 10, pnpm runs
 	## the install scripts of the packages that the workspace allows, without a
 	## network. The workspace's own hooks, such as `prepare`, do not run.
 	workspace : Spec -> Build(Workspace)
@@ -70,20 +75,23 @@ install_with : Pnpm.Spec, Str -> Build(Pnpm.Workspace)
 install_with = |spec, toolchain| Build.all([
 	Build.read_source(under(spec.root, "pnpm-lock.yaml"), |text| Ok(text)),
 	Build.read_source(under(spec.root, "package.json"), |text| Ok(text)),
+	Build.all(spec.config.keep_if(|path| path == ".npmrc" or path == "pnpm-workspace.yaml").map(|path| Build.read_source(under(spec.root, path), |text| Ok(text)))).map(|texts| Str.join_with(texts, "\n")),
+	if (spec.pins == "") Build.ready("") else Build.read_source(spec.pins, |text| Ok(text)),
 	Build.task("${spec.name}:node", "pnpm", Capture({ toolchain, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl') + '\\n' + process.versions.node"], env: [], inputs: [], output: "platform" })).and_then(
 		|built| Build.read(built, "platform", |text| Ok(text.trim())),
 	),
 ]).and_then(
 	|texts| match texts {
-		[lock, manifest, probed] => {
+		[lock, manifest, settings, pins, probed] => {
+			sources = { registries: registries(settings), pins: { file: spec.pins, text: pins } }
 			(platform_name, version) = match probed.split_first("\n") {
 				Ok({ before, after }) => (before, after)
 				Err(_) => (probed, "")
 			}
-			match (read_lock(documents(lock).main, platform_name, version), pinned_pnpm(manifest, documents(lock).tools, platform_name, spec.integrity)) {
+			match (read_lock(documents(lock).main, platform_name, version, sources), pinned_pnpm(manifest, documents(lock).tools, platform_name, sources)) {
 				(Ok(locked), Ok(pnpm)) => Build.all(
 					members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
-				).map(|members| describe(spec, toolchain, locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
+				).map(|members| describe(spec, toolchain, default_registry(sources), locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
 				(Err(message), _) => Build.fail(message)
 				(_, Err(message)) => Build.fail(message)
 			}
@@ -97,8 +105,35 @@ npm = "https://registry.npmjs.org"
 under : Str, Str -> Str
 under = |root, path| if (root == "" or root == ".") path else if (path == "." or path == "") root else "${root}/${path}"
 
-## A tarball in npm's registry. `path` is where the registry serves it.
-Tarball : { id : Str, path : Str, digest : Build.Digest }
+## A tarball, and where pnpm finds it under `.six`: in `registry` if npm's is the
+## default registry and has it, or else in `hosts`.
+Tarball : { id : Str, url : Str, path : Str, digest : Build.Digest }
+
+## Each registry with its scope, which is empty for the default one.
+Sources : { registries : List({ scope : Str, url : Str }), pins : { file : Str, text : Str } }
+
+## The registries that `.npmrc` and pnpm-workspace.yaml set.
+registries : Str -> List({ scope : Str, url : Str })
+registries = |settings| {
+	lines = settings.replace_each("\r\n", "\n").split_on("\n").map(
+		|line| match line.split_first("=") {
+			Ok({ before, after }) if before.trim() == "registry" => [{ scope: "", url: after }]
+			Ok({ before, after }) if before.trim().ends_with(":registry") => [{ scope: before.trim().drop_suffix(":registry"), url: after }]
+			_ => []
+		},
+	).join()
+	listed = entries(settings, "registries").map(
+		|{ key, .. }| match key.split_first(": ") {
+			Ok({ before, after }) => [{ scope: if (unquote(before) == "default") "" else unquote(before), url: after }]
+			Err(_) => []
+		},
+	).join()
+	lines.concat(listed).map(|{ scope, url }| { scope, url: url.trim().replace_each("\"", "").replace_each("'", "").drop_suffix("/") })
+}
+
+## The registry of packages whose scope has none, or empty for npm's.
+default_registry : Sources -> Str
+default_registry = |sources| sources.registries.keep_if(|{ scope, .. }| scope == "").last().map_ok(|{ url, .. }| url) ?? ""
 
 ## An importer's directory, with the members and the other directories that it
 ## links, itself or through the packages that it uses.
@@ -185,8 +220,8 @@ entries = |text, section| text.replace_each("\r\n", "\n").split_on("\n").fold(
 unquote : Str -> Str
 unquote = |text| text.drop_prefix("'").drop_suffix("'")
 
-read_lock : Str, Str, Str -> Try(Locked, Str)
-read_lock = |text, platform_name, node_version| {
+read_lock : Str, Str, Str, Sources -> Try(Locked, Str)
+read_lock = |text, platform_name, node_version, sources| {
 	if !text.starts_with("lockfileVersion: '9.0'") {
 		return Err("pnpm-lock.yaml does not have version 9.0, which pnpm 9 to 12 write")
 	}
@@ -217,7 +252,7 @@ read_lock = |text, platform_name, node_version| {
 			})
 		},
 	)?
-	found = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, platform_name)).map_try(|{ key, lines }| locate(key, lines))?
+	found = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, platform_name)).map_try(|{ key, lines }| locate(key, lines, sources))?
 	for place in found {
 		match place {
 			Runtime(version) if version != node_version => {
@@ -230,7 +265,7 @@ read_lock = |text, platform_name, node_version| {
 		importers,
 		tarballs: found.map(
 			|place| match place {
-				Registry(pin) => [pin]
+				Remote(pin) => [pin]
 				_ => []
 			},
 		).join(),
@@ -277,12 +312,12 @@ installs = |lines, platform_name| [("os", "linux"), ("cpu", (platform_name.split
 	},
 )
 
-## Where a package comes from: npm's registry, a path in the workspace, or a
+## Where a package comes from: a server, a path in the workspace, or a
 ## release of Node, which `devEngines.runtime` makes a dependency.
-Place : [Registry(Tarball), Local(Str), Runtime(Str)]
+Place : [Remote(Tarball), Local(Str), Runtime(Str)]
 
-locate : Str, List(Str) -> Try(Place, Str)
-locate = |id, lines| if id.starts_with("node@runtime:") {
+locate : Str, List(Str), Sources -> Try(Place, Str)
+locate = |id, lines, sources| if id.starts_with("node@runtime:") {
 	Ok(Runtime(id.drop_prefix("node@runtime:")))
 } else {
 	resolution = lines.find_first(|line| line.starts_with("resolution: {")) ?? ""
@@ -292,15 +327,29 @@ locate = |id, lines| if id.starts_with("node@runtime:") {
 	match (field("directory"), field("tarball"), id.split_last("@")) {
 		(Ok(directory), _, _) => local_path(id, directory)
 		(_, Ok(file), _) if file.starts_with("file:") and sha512 => local_path(id, file.drop_prefix("file:"))
-		(_, Err(_), Ok({ before: package_name, after: version })) if sha512 => Ok(
-			Registry({
-				id,
-				path: tarball_path(package_name, version),
-				digest: Integrity(field("integrity") ?? ""),
-			}),
-		)
-		_ => Err("pnpm-lock.yaml: ${id} is not a local path or a tarball from npm's registry with a SHA-512 integrity")
+		_ if field("type") == Ok("git") => Err("pnpm-lock.yaml: ${id} needs git to fetch it. Depend on its archive instead, such as https://codeload.github.com/OWNER/REPO/tar.gz/COMMIT")
+		(_, Ok(url), _) if url.starts_with("https://") => remote(id, url, "hosts/${url.drop_prefix("https://")}", field("integrity") ?? "", sources).map_ok(|tarball| Remote(tarball))
+		(_, Err(_), Ok({ before: package_name, after: version })) => in_registry(package_name, version, field("integrity") ?? "", sources).map_ok(|tarball| Remote(tarball))
+		_ => Err("pnpm-lock.yaml: ${id} is not a local path or a tarball with an https URL")
 	}
+}
+
+remote : Str, Str, Str, Str, Sources -> Try(Tarball, Str)
+remote = |id, url, path, integrity, { pins, .. }| if integrity.starts_with("sha512-") {
+	Ok({ id, url, path, digest: Integrity(integrity) })
+} else if pins.file != "" {
+	Ok({ id, url, path, digest: Build.pinned(pins, url) })
+} else {
+	Err("${id} has no SHA-512 integrity. Name a file in the plan's `pins`, such as pnpm.pins, and run `six pin` with it.")
+}
+
+in_registry : Str, Str, Str, Sources -> Try(Tarball, Str)
+in_registry = |package_name, version, integrity, sources| {
+	path = tarball_path(package_name, version)
+	scope = package_name.split_first("/").map_ok(|{ before, .. }| before) ?? ""
+	url = sources.registries.keep_if(|registry| registry.scope == scope).last().map_ok(|registry| registry.url) ?? default_registry(sources)
+	id = "${package_name}@${version}"
+	if (url == "") remote(id, "${npm}/${path}", "registry/${path}", integrity, sources) else remote(id, "${url}/${path}", "hosts/${url.drop_prefix("https://")}/${path}", integrity, sources)
 }
 
 local_path : Str, Str -> Try(Place, Str)
@@ -319,8 +368,8 @@ tarball_path = |package_name, version| {
 ## The pnpm to run. `command` starts it, given the directory of its package.
 Tool : { tarball : Tarball, command : (Str -> List(Str)), flags : List(Str) }
 
-pinned_pnpm : Str, Str, Str, Str -> Try(Tool, Str)
-pinned_pnpm = |manifest, tools, platform_name, integrity| {
+pinned_pnpm : Str, Str, Str, Sources -> Try(Tool, Str)
+pinned_pnpm = |manifest, tools, platform_name, sources| {
 	parsed : Try({ packageManager : Str }, _)
 	parsed = Json.parse(manifest)
 	pin = match parsed {
@@ -333,8 +382,8 @@ pinned_pnpm = |manifest, tools, platform_name, integrity| {
 	}
 	major = version.split_on(".").first() ?? ""
 	locked = |name| match entries(tools, "packages").find_first(|{ key, .. }| key == "${name}@${version}") {
-		Ok({ key, lines }) => match locate(key, lines) {
-			Ok(Registry(tarball)) => Ok(tarball)
+		Ok({ key, lines }) => match locate(key, lines, sources) {
+			Ok(Remote(tarball)) => Ok(tarball)
 			_ => Err("")
 		}
 		Err(_) => Err("")
@@ -349,8 +398,8 @@ pinned_pnpm = |manifest, tools, platform_name, integrity| {
 			Err(_) => Err("pnpm-lock.yaml does not pin ${executable}@${version}; run `pnpm install` with pnpm ${version} and commit the lockfile")
 		}
 	} else {
-		described = |digest| {
-			tarball: { id: "pnpm@${version}", path: tarball_path("pnpm", version), digest },
+		described = |tarball| {
+			tarball,
 			command: |directory| [node_path, "${directory}/bin/pnpm.cjs"],
 			flags: match major {
 				"9" => ["--ignore-scripts"]
@@ -359,10 +408,12 @@ pinned_pnpm = |manifest, tools, platform_name, integrity| {
 			},
 		}
 		match locked("pnpm") {
-			_ if hash != "" => Ok(described(Sha512(hash)))
-			_ if integrity != "" => Ok(described(Integrity(integrity)))
-			Ok({ digest, .. }) => Ok(described(digest))
-			Err(_) => Err("package.json pins ${pin} without a hash; run `corepack use ${pin}`, or give its integrity in the plan")
+			Ok(tarball) if hash == "" => Ok(described(tarball))
+			_ => match in_registry("pnpm", version, if (hash == "") "" else "sha512-", sources) {
+				Ok(tarball) if hash != "" => Ok(described({ ..tarball, digest: Sha512(hash) }))
+				Ok(tarball) => Ok(described(tarball))
+				Err(_) => Err("package.json pins ${pin} without a hash. Run `corepack use ${pin}`, or name a file in the plan's `pins`, such as pnpm.pins, and run `six pin` with it.")
+			}
 		}
 	}
 }
@@ -377,11 +428,12 @@ allowed_only = "--config.dangerously-allow-all-builds=false"
 newer = [allowed_only, "--config.minimum-release-age=0", "--config.trust-policy=off", "--config.enable-global-virtual-store=false"]
 
 download : Tarball, Build.Unpack -> Build(Build.Built)
-download = |{ id, path, digest }, unpack| Build.fetch({ name: "//npm:${id}", group: "pnpm", url: "${npm}/${path}", digest, unpack })
+download = |{ id, url, digest, .. }, unpack| Build.fetch({ name: "//npm:${id}", group: "pnpm", url, digest, unpack })
 
-## `running` holds the members that may declare executables.
-describe : Pnpm.Spec, Str, Locked, Tool, List(Str) -> Pnpm.Workspace
-describe = |spec, toolchain, locked, pinned, running| {
+## `registry` is the default one, or empty for npm's. `running` holds the members
+## that may declare executables.
+describe : Pnpm.Spec, Str, Str, Locked, Tool, List(Str) -> Pnpm.Workspace
+describe = |spec, toolchain, registry, locked, pinned, running| {
 	{ importers, tarballs, local } = locked
 	pnpm_tool = download(pinned.tarball, TarGz({ strip: 1 }))
 	members = members_of(locked)
@@ -418,12 +470,12 @@ describe = |spec, toolchain, locked, pinned, running| {
 					"pnpm",
 					Run({
 						toolchain,
-						argv: [node_path, ".six/install.mjs", Str.join_with(importers.map(|{ path, .. }| path), "\n")].concat((pinned.command)(".six/pnpm")).concat(pinned.flags),
+						argv: [node_path, ".six/install.mjs", Str.join_with(importers.map(|{ path, .. }| path), "\n"), if (registry == "") "http://127.0.0.1:4873/" else "${registry}/"].concat((pinned.command)(".six/pnpm")).concat(pinned.flags),
 						env: base_env.append({ name: "CI", value: "true" }),
 						inputs: checkout(
 							manifests.append("pnpm-lock.yaml").concat(members.map(|path| "${path}/package.json")).drop_if(|path| covers(install_local, path)),
 						).concat(install_local.map(|path| clean(path, []))).concat(bins).concat(
-							tarballs.map_with_index(|{ path, .. }, i| Build.artifact(fetched.get(i) ?? pnpm, "source", ".six/registry/${path}")),
+							tarballs.map_with_index(|{ path, .. }, i| Build.artifact(fetched.get(i) ?? pnpm, "source", ".six/${path}")),
 						).concat([Build.artifact(pnpm, "source", ".six/pnpm"), Build.text(install_script, ".six/install.mjs")]),
 						outputs: importers.map(|{ path, .. }| Build.tree(modules(path), modules(path))),
 					}),
@@ -543,9 +595,10 @@ install_script : Str
 install_script = Str.join_with(
 	[
 		"import { spawn } from \"node:child_process\";",
-		"import { createHash } from \"node:crypto\";",
-		"import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from \"node:fs\";",
+		"import { createHash, generateKeyPairSync, sign } from \"node:crypto\";",
+		"import { createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from \"node:fs\";",
 		"import { createServer } from \"node:http\";",
+		"import { createServer as createSecureServer } from \"node:https\";",
 		"import { gzipSync } from \"node:zlib\";",
 		"const wrapper = \"#!/bin/sh\\nexec ${node_path} \\\"$@\\\"\\n\";",
 		"const lock = readFileSync(\"pnpm-lock.yaml\", \"utf8\").replaceAll(\"\\r\\n\", \"\\n\");",
@@ -575,14 +628,68 @@ install_script = Str.join_with(
 		"  for (const name of hooks) delete manifest.scripts[name];",
 		"  if (hooks.length) writeFileSync(path, JSON.stringify(manifest, null, 2));",
 		"}",
-		"createServer((request, response) => {",
-		"  const path = \".six/registry\" + decodeURIComponent(request.url);",
-		"  if (path.endsWith(\".tgz\") && existsSync(path)) return createReadStream(path).pipe(response);",
-		"  missing.push(request.url);",
+		"const send = (path, url, response) => {",
+		"  if (statSync(path, { throwIfNoEntry: false })?.isFile()) return createReadStream(path).pipe(response);",
+		"  missing.push(url);",
 		"  response.writeHead(404).end();",
-		"}).listen(4873, \"127.0.0.1\", () => {",
-		"  const [pnpm, ...first] = process.argv.slice(3);",
-		"  const flags = [\"--frozen-lockfile\", \"--config.save=false\", \"--store-dir\", \"/tmp/store\", \"--registry\", \"http://127.0.0.1:4873/\", \"--reporter\", \"append-only\"];",
+		"};",
+		"const server = createServer((request, response) => {",
+		"  const { pathname } = new URL(request.url, \"http://127.0.0.1\");",
+		"  send(\".six/registry\" + decodeURIComponent(pathname), pathname, response);",
+		"});",
+		"const [pnpm, ...first] = process.argv.slice(4);",
+		"const flags = [\"--frozen-lockfile\", \"--config.save=false\", \"--store-dir\", \"/tmp/store\", \"--registry\", process.argv[3], \"--reporter\", \"append-only\"];",
+		"if (existsSync(\".six/hosts\")) {",
+		"  // The lockfile names other servers by URL. pnpm reaches them through this",
+		"  // proxy, which has their files and a certificate made on the spot.",
+		"  const der = (tag, ...parts) => {",
+		"    const body = Buffer.concat(parts);",
+		"    return Buffer.concat([Buffer.from(body.length < 128 ? [tag, body.length] : [tag, 130, body.length >> 8, body.length & 255]), body]);",
+		"  };",
+		"  const { privateKey, publicKey } = generateKeyPairSync(\"ec\", { namedCurve: \"P-256\" });",
+		"  const algorithm = Buffer.from(\"300a06082a8648ce3d040302\", \"hex\");",
+		"  const dates = der(0x30, der(0x17, Buffer.from(\"200101000000Z\")), der(0x17, Buffer.from(\"491231235959Z\")));",
+		"  const subject = der(0x30, der(0x31, der(0x30, Buffer.from(\"0603550403\", \"hex\"), der(0x0c, Buffer.from(\"six\")))));",
+		"  const body = der(0x30, der(0xa0, der(2, Buffer.from([2]))), der(2, Buffer.from([1])), algorithm, der(0x30), dates, subject, publicKey.export({ type: \"spki\", format: \"der\" }));",
+		"  const signed = der(0x30, body, algorithm, der(3, Buffer.from([0]), sign(\"sha256\", body, privateKey)));",
+		"  const cert = \"-----BEGIN CERTIFICATE-----\\n\" + signed.toString(\"base64\") + \"\\n-----END CERTIFICATE-----\\n\";",
+		"  const hosts = createSecureServer({ key: privateKey.export({ type: \"pkcs8\", format: \"pem\" }), cert }, (request, response) => {",
+		"    const url = request.headers.host + request.url;",
+		"    send(\".six/hosts/\" + url, \"https://\" + url, response);",
+		"  });",
+		"  server.on(\"connect\", ({ url }, socket) => {",
+		"    socket.on(\"error\", () => {}).write(\"HTTP/1.1 200 OK\\r\\n\\r\\n\");",
+		"    // pnpm 11 also asks for a tunnel to the registry, which has no TLS.",
+		"    (url === \"127.0.0.1:4873\" ? server : hosts).emit(\"connection\", socket);",
+		"  });",
+		"  flags.push(\"--config.https-proxy=http://127.0.0.1:4873\", \"--config.strict-ssl=false\");",
+		"  if (parseInt(JSON.parse(readFileSync(\".six/pnpm/package.json\", \"utf8\")).version) > 10) {",
+		"    // Otherwise they ask each registry whether it has these URLs.",
+		"    flags.push(\"--config.trust-lockfile=true\");",
+		"  } else {",
+		"    // pnpm 9 and 10 start TLS in a tunnel that is already open. If the reply",
+		"    // is there before the request gets its socket, Node 22.24, 24.24 and",
+		"    // 26.15 take it for stray data and hang up. They only look at real",
+		"    // sockets, so TLS gets a plain stream over this one.",
+		"    writeFileSync(\".six/tunnel.cjs\", `",
+		"      const tls = require(\"node:tls\"), { Duplex } = require(\"node:stream\"), { connect } = tls;",
+		"      const plain = (socket) => {",
+		"        const stream = new Duplex({",
+		"          read: () => socket.resume(),",
+		"          write: (bytes, encoding, done) => socket.write(bytes, encoding, done),",
+		"          final: (done) => socket.end(done),",
+		"          destroy: (error, done) => { socket.destroy(); done(error); },",
+		"        });",
+		"        socket.on(\"data\", (bytes) => stream.push(bytes) || socket.pause()).on(\"end\", () => stream.push(null));",
+		"        socket.on(\"error\", (error) => stream.destroy(error)).on(\"close\", () => stream.destroy());",
+		"        return stream;",
+		"      };",
+		"      tls.connect = (options, ...rest) => connect(options?.socket ? { ...options, socket: plain(options.socket) } : options, ...rest);",
+		"    `);",
+		"    first.unshift(\"--require\", process.cwd() + \"/.six/tunnel.cjs\");",
+		"  }",
+		"}",
+		"server.listen(4873, \"127.0.0.1\", () => {",
 		"  spawn(pnpm, [...first, \"install\", ...flags], { stdio: \"inherit\" }).on(\"exit\", (code) => {",
 		"    for (const path of missing) console.error(\"Six did not download \" + path);",
 		"    for (const name of [\".modules.yaml\", \".pnpm-workspace-state-v1.json\"]) rmSync(\"node_modules/\" + name, { force: true });",

@@ -14,7 +14,7 @@ dotdev = Pnpm.workspace({
 	group: "dotdev",
 	root: "",
 	node,
-	integrity: "",
+	pins: "",
 	config: ["pnpm-workspace.yaml", "patches"],
 	sources: [],
 	scripts: [],

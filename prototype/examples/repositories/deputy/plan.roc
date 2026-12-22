@@ -11,7 +11,7 @@ deputy = Pnpm.workspace({
 	group: "deputy",
 	root: "",
 	node: Node.file(".nvmrc", Musl),
-	integrity: "",
+	pins: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [".gitignore"],
 	scripts: ["typegen", "build"],

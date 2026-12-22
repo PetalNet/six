@@ -101,7 +101,7 @@ tests = Pnpm.workspace({
 	group: "app",
 	root: "",
 	node: Node.file(".nvmrc", Musl),
-	integrity: "",
+	pins: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
 	scripts: ["build"],
@@ -117,9 +117,10 @@ Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
-[examples/repositories](examples/repositories) holds complete plans for five public
-repositories: a 20-member workspace, a single package, an Elm site whose packages
-run install scripts, a Dart command-line tool, and packages for Flutter.
+[examples/repositories](examples/repositories) holds complete plans for six public
+repositories: a 20-member workspace, a single package, a Nuxt site's command-line tool
+and the specs that use its packages from JSR, an Elm site whose packages run install
+scripts, a Dart command-line tool, and packages for Flutter.
 
 `Node.file` reads the release from `.nvmrc`, `.node-version`, or the
 `pnpm-lock.yaml` of a project that pins Node in `devEngines.runtime`. Without such
@@ -661,7 +662,7 @@ report = Pnpm.workspace({
 	group: "pnpm",
 	root: "examples/pnpm",
 	node: Build.ready("node.lock"),
-	integrity: "",
+	pins: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
 	scripts: ["build"],
@@ -691,9 +692,24 @@ The `sources` of a workspace are visible to all scripts, so changing one reruns
 them all. Give a file that one command reads to that command instead.
 
 It needs a version 9 lockfile, and pnpm 9, 10, 11 or 12 pinned in
-`packageManager`. If the pin has no hash, pass pnpm's npm integrity as
-`integrity`. Packages come from npm's registry or from the workspace. Git
-dependencies and other registries are refused.
+`packageManager`.
+
+Packages can come from any server that `https://` reaches, such as JSR, GitHub or
+another npm registry. List `.npmrc` or `pnpm-workspace.yaml` in `config` if it names
+registries, and add each server but npm's to the plan:
+
+```roc
+Pnpm.workspace({ ... }).with_origins(["https://npm.jsr.io", "https://codeload.github.com"])
+```
+
+A server must send the file itself, because Six follows no redirects. It sends no
+credentials either, so private registries do not work. A `github:` dependency works,
+as pnpm locks it to an archive. If the lockfile says `type: git`, pnpm would need git
+to fetch the package, and Six refuses it.
+
+pnpm 9 and 10 record no hash for GitHub archives, and `packageManager` may lack
+pnpm's own. For these, name a file such as `pnpm.pins` in `pins`, run `six pin
+pnpm.pins`, and [commit it](#a-plan-can-pin-what-no-lockfile-hashes).
 
 pnpm runs the install scripts of the packages that the workspace lists in
 `onlyBuiltDependencies` or `allowBuilds`, and of no others, even if it sets
