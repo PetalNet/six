@@ -488,12 +488,15 @@ fn executable(stat: std.Io.File.Stat) bool {
 /// The execute bits git tracks, by workspace-relative path, read from the
 /// repository's index file without running git. Windows sets it per run.
 pub var tracked: ?std.StringHashMapUnmanaged(bool) = null;
+/// Whether git tracks anything in `.out`, so that a commit can change it.
+var tracked_output = false;
 
 /// Reads `.git/index` (versions 2 to 4) of the repository holding the
 /// current directory. Without a repository or index, files fall back to
 /// their `#!` line; an unreadable index is an error.
 pub fn loadTracked(io: std.Io, a: std.mem.Allocator) !void {
     tracked = null;
+    tracked_output = false;
     const cwd = std.Io.Dir.cwd();
     var dir: []const u8 = try std.process.currentPathAlloc(io, a);
     var prefix: []const u8 = "";
@@ -563,8 +566,10 @@ fn parseIndex(a: std.mem.Allocator, index: []const u8, oid: usize, prefix: []con
             at = start + ((end - start + 8) & ~@as(usize, 7));
         }
         previous = name;
-        if (mode & 0o170000 != 0o100000) continue;
         const path = if (prefix.len == 0) name else if (std.mem.startsWith(u8, name, prefix) and name.len > prefix.len and name[prefix.len] == '/') name[prefix.len + 1 ..] else continue;
+        // Windows ignores case.
+        if (std.ascii.startsWithIgnoreCase(path, ".out") and (path.len == 4 or path[4] == '/')) tracked_output = true;
+        if (!windows or mode & 0o170000 != 0o100000) continue;
         try modes.put(a, path, mode & 0o111 != 0);
     }
     return modes;
@@ -1022,6 +1027,47 @@ pub fn refuseLinks(io: std.Io, log: *std.Io.Writer) !void {
         try log.print("{s} is a link, which Six did not make. Delete .out if it came with the repository.\n", .{path});
         return error.LinkedOutputDirectory;
     }
+}
+
+/// Drops the results in an `.out` that Six did not make here, since a repository
+/// can forge them. Six's own holds a mark, `.out/owner`, and the user cache
+/// records which file that is. A copy, such as a commit's, is another file. A
+/// later commit could still add results beside the mark, so none count if git
+/// tracks any part of `.out`.
+pub fn claimOutput(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) !void {
+    try refuseLinks(io, log);
+    const cwd = std.Io.Dir.cwd();
+    const mark = ".out/owner";
+    if (!tracked_output) if (cwd.readFileAlloc(io, mark, a, .limited(64))) |name| {
+        const known = name.len == 32 and for (name) |c| {
+            if (!std.ascii.isHex(c)) break false;
+        } else true;
+        if (known) if (cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ cache, "workspaces", name }), a, .limited(256))) |record| {
+            if (std.mem.eql(u8, record, try fileIdentity(io, a, mark))) return;
+        } else |_| {};
+    } else |_| {};
+    var dropped = false;
+    for ([_][]const u8{ ".out/actions", ".out/store", ".out/sources", ".out/graph.bin", mark }) |path| {
+        if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| dropped = true else |err| if (err != error.FileNotFound) return err;
+        try cwd.deleteTree(io, path);
+    }
+    if (tracked_output)
+        try log.writeAll("Git tracks files in .out, so Six dropped the results there and will in each build. To keep them, run git rm -r --cached .out and add .out/ to .gitignore.\n")
+    else if (dropped)
+        try log.writeAll("Six did not make this .out, so it dropped the results there.\n");
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    const name = std.fmt.bytesToHex(random, .lower);
+    try cwd.writeFile(io, .{ .sub_path = mark, .data = &name });
+    const records = try std.fs.path.join(a, &.{ cache, "workspaces" });
+    try cwd.createDirPath(io, records);
+    try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ records, &name }), .data = try fileIdentity(io, a, mark) });
+}
+
+/// Tells a file from any copy of it. No program can choose a file's change time.
+fn fileIdentity(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    return std.fmt.allocPrint(a, "{d} {d}\n", .{ stat.inode, stat.ctime.nanoseconds });
 }
 
 /// Downloads and unpacks a Windows host lock's archive into `base/root`, without

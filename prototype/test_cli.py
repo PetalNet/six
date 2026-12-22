@@ -509,6 +509,74 @@ fi
             link.unlink()
             (repo / '.out').mkdir(exist_ok=True)
 
+    def test_untrusted_results(self):
+        # Two actions, of which the second prints what the first one made.
+        repo, store, _, _ = self.untrusted('results')
+        env = dict(os.environ, XDG_CACHE_HOME=str(store.parents[2]), GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1')
+        secret = repo.parent / 'secret/text'
+        secret.parent.mkdir()
+        secret.write_text('secret')
+        first = textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+
+            first = Build.task("//first", "runtime", Capture({ toolchain: "node.lock", argv: ["/bin/echo", "honest"], env: [], inputs: [], output: "text" }))
+
+            plan = [first]
+            """)
+        both = first.replace('[first]', """[first.and_then(|built| Build.task("//second", "runtime", Capture({
+                toolchain: "node.lock", argv: ["/bin/cat", "in"], env: [], inputs: [Build.artifact(built, "text", "in")], output: "text",
+            })))]""")
+
+        def git(*args, cwd=repo):
+            subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+        def build(cwd):
+            log = self.cli('build', cwd=cwd, env=env)
+            text = cwd / log.split('artifact //second/text: ')[1].splitlines()[0]
+            self.assertEqual(text.read_text(), 'honest\n', log)
+            return log
+
+        (repo / 'plan.roc').write_text(both)
+        (repo / '.gitignore').write_text('.out/\n')
+        git('init', '-q')
+        git('add', '.')
+        git('commit', '-qm', 'honest')
+        user = repo.parent / 'user'
+        git('clone', '-q', repo, user)
+        build(user)
+        log = build(user)
+        self.assertIn('cache hit //first', log)
+        self.assertNotIn('dropped', log)
+
+        # The first action's record names a file outside the workspace.
+        (repo / 'plan.roc').write_text(first)
+        self.cli('build', cwd=repo, env=env)
+        (repo / 'plan.roc').write_text(both)
+        record, = (repo / '.out/actions').iterdir()
+        record.write_text('[{"name":"text","entry":"../../../secret"}]')
+
+        # An .out that came with the files, with a real mark of this user's Six.
+        copy = repo.parent / 'copy'
+        shutil.copytree(repo, copy, ignore=shutil.ignore_patterns('.git'))
+        self.assertIn('Six did not make this .out', build(copy))
+        self.assertIn('cache hit //first', build(copy))
+
+        # One that came in a clone, and one that a commit brings to Six's own.
+        (repo / '.out/owner').unlink(missing_ok=True)
+        git('add', '-f', '.out/actions', '.out/store')
+        git('commit', '-qm', 'forged')
+        clone = repo.parent / 'clone'
+        git('clone', '-q', repo, clone)
+        git('pull', '-q', '--ff-only', cwd=user)
+        self.assertEqual((user / '.out/actions' / record.name).read_text(), record.read_text())
+        for workspace in (clone, user):
+            self.assertIn('Git tracks files in .out', build(workspace))
+        git('rm', '-rq', '--cached', '.out', cwd=user)
+        build(user)
+        self.assertIn('cache hit //first', build(user))
+
     def test_artifact_bytes(self):
         self.serve()
         self.assertEqual(self.cli('build').count('building //app:'), 2)

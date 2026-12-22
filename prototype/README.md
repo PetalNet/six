@@ -6,9 +6,8 @@ Use it on a local filesystem with Linux user namespaces, `flock`, and atomic
 directory rename. The executor and server share a store.
 
 **On Linux and in WSL2, a repository's own tools run only in a sandbox.** Windows
-has none for native actions, so build only repositories that you trust there. Delete
-an `.out` that came with a repository, as [Six reuses the results in
-it](#trust-and-limits).
+has none for native actions, so build only repositories that you trust there. [What
+Six trusts](#trust-and-limits) has the details.
 
 Install Bash, bubblewrap (`bwrap`), curl, GNU tar, xz, zstd, coreutils,
 `cmp` and `flock`. No system Zig or Roc is required. The checks also use
@@ -991,18 +990,27 @@ host's `/usr` but no home directory, and can write only to the new toolchain. Un
 uses the `tar`, `xz`, `zstd` and Bash in `/usr` or `/bin`.
 
 Six refuses to build if `.out`, or a file or directory that it writes there, is a link,
-which could lead to a file such as `.git/config`. It does not check the results in
-`.out`. A repository that comes with an `.out` can forge what its actions made, and
-name files outside the workspace as results for its actions to read. Delete such an
-`.out` before the first build.
+which could lead to a file such as `.git/config`.
+
+Six reuses results only from an `.out` that it made itself, because a repository could
+forge them and so show its actions files from outside the workspace. It marks its own
+`.out` with the file `owner`, and records that file's inode and change time in the user
+cache, which no copy of the file shares. In any other `.out` it deletes `actions`,
+`store`, `sources` and `graph.bin`, says so, and builds everything again. This happens
+once if an `.out` has no mark, if you copy or restore a workspace, or if you clear the
+user cache. Moving a workspace within a file system keeps its results.
+
+A commit could also change an `.out` that Six made. So while Git tracks any file there,
+each build starts over. Six cannot notice other programs that change `.out`, so do not
+unpack an archive from someone else over a workspace.
 
 Native Windows actions have no sandbox, so a plan there can run any program that its
 lock pins, with your rights.
 
 The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
-non-deterministic tools still matter. Six trusts the checkout, local action store
-and the user cache; checked archive digests do not mean the assembled tree is re-audited
+non-deterministic tools still matter. Six trusts its own action store and the user
+cache; checked archive digests do not mean the assembled tree is re-audited
 on every run. Keep the cache outside every repository. There is no
 registry publishing, scoped lockfile, remote execution, OS activation, or CI
 emitter. Sandboxing requires Linux and bubblewrap.

@@ -316,7 +316,6 @@ const wsl_configure =
 /// actions are sandboxed.
 fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]engine.Task {
     const cwd = std.Io.Dir.cwd();
-    try engine.refuseLinks(io, log); // again for each request to a server
     // Configuring runs the platform's host code outside the sandbox, so only
     // Six's own platform may take part.
     const platform = planPlatform(try cwd.readFileAlloc(io, "plan.roc", allocator, .limited(max_plan_bytes))) orelse "";
@@ -421,7 +420,8 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build, .pin, .list => {
-            if (windows) try engine.loadTracked(io, scratch);
+            try engine.loadTracked(io, scratch);
+            try engine.claimOutput(io, scratch, if (brief) |b| b.out else log);
             // Plans read their pins, so even a first run needs the file.
             if (kind == .pin) {
                 const file = group[0 .. std.mem.findScalar(u8, group, '\n') orelse return error.BadRequest];
