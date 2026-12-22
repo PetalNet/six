@@ -68,6 +68,20 @@ pub const Action = struct {
     outputs: []const Output,
     /// An output path that receives the tool's standard output instead of the log.
     stdout: ?[]const u8 = null,
+    /// The input directory the tool starts in, instead of the one above them.
+    directory: ?[]const u8 = null,
+
+    /// Leaves an unused directory out, so it is not part of other actions' keys.
+    pub fn jsonStringify(self: Action, w: anytype) !void {
+        try w.beginObject();
+        inline for (@typeInfo(Action).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "directory") or self.directory != null) {
+                try w.objectField(field);
+                try w.write(@field(self, field));
+            }
+        }
+        try w.endObject();
+    }
 };
 pub const Task = struct {
     name: []const u8,
@@ -1029,8 +1043,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try cwd.createDirPath(io, host);
         try command.appendSlice(allocator, &.{ "--bind", if (windows) host else try std.fs.path.join(allocator, &.{ root, host }), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
     };
+    if (action.directory) |directory| try checkPath(directory);
+    const start = if (action.directory) |directory| try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{directory}) else "/tmp/work";
     try command.appendSlice(allocator, &.{
-        "--bind", output_dir, "/tmp/out", "--chdir", "/tmp/work", "--clearenv",
+        "--bind", output_dir, "/tmp/out", "--chdir", start, "--clearenv",
     });
     for (action.env) |entry| try command.appendSlice(allocator, &.{ "--setenv", entry.name, entry.value });
     if (windows) {
@@ -1258,7 +1274,9 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         while (it.next()) |part| try parts.append(allocator, try places.arg(allocator, part));
         try env.put("PATH", try std.mem.join(allocator, ";", parts.items));
     }
-    try runTool(io, allocator, log, stats, task, action, work, argv, "native Windows toolchain, declared inputs copied, network not isolated", .{ .cwd = places.work, .env = &env });
+    if (action.directory) |directory| try checkPath(directory);
+    const start = if (action.directory) |directory| try std.fs.path.join(allocator, &.{ places.work, directory }) else places.work;
+    try runTool(io, allocator, log, stats, task, action, work, argv, "native Windows toolchain, declared inputs copied, network not isolated", .{ .cwd = start, .env = &env });
     for (action.outputs) |output| if (output.mount) |dir| {
         const built = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work, output.path });
         try cwd.deleteTree(io, built);

@@ -5,7 +5,10 @@
 ## a build mentions runs, whether or not its value is used.
 Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	Env : { name : Str, value : Str }
-	Output : { name : Str, path : Str }
+
+	## `mount` is empty, or a directory under the inputs where the tool writes
+	## this output, so that later actions can mount it at the same path.
+	Output : { name : Str, path : Str, mount : Str }
 	Input : [
 		Source({ source : Str, path : Str }),
 		Artifact({ producer : Str, output : Str, path : Str }),
@@ -16,6 +19,10 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 
 		## Saves the tool's standard output as the only output.
 		Capture({ toolchain : Str, argv : List(Str), env : List(Env), inputs : List(Input), output : Str }),
+
+		## Starts the tool in one of its input directories, and saves its
+		## standard output as `stdout` beside the other outputs.
+		RunIn({ directory : Str, stdout : Str, toolchain : Str, argv : List(Str), env : List(Env), inputs : List(Input), outputs : List(Output) }),
 	]
 	Unpack : [File, TarGz({ strip : U8 })]
 
@@ -36,6 +43,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		inputs = match action {
 			Run(spec) => spec.inputs
 			Capture(spec) => spec.inputs
+			RunIn(spec) => spec.inputs
 		}
 		deps = inputs.map(
 			|input| match input {
@@ -75,7 +83,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		Failed(message) => fail(message)
 		Waiting(wait) => {
 			work: build.work,
-			state: Waiting({ reads: wait.reads, origins: wait.origins, parts: wait.parts, next: |texts| (wait.next)(texts).and_then(next) }),
+			state: Waiting({ reads: wait.reads, origins: wait.origins, chooses: Bool.True, parts: wait.parts, next: |texts| (wait.next)(texts).and_then(next) }),
 		}
 	}
 
@@ -92,7 +100,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	with_origins = |build, origins| match build.state {
 		Waiting(wait) => {
 			work: build.work,
-			state: Waiting({ reads: wait.reads, parts: wait.parts, origins: wait.origins.concat(origins), next: |texts| (wait.next)(texts).with_origins(origins) }),
+			state: Waiting({ reads: wait.reads, chooses: wait.chooses, parts: wait.parts, origins: wait.origins.concat(origins), next: |texts| (wait.next)(texts).with_origins(origins) }),
 		}
 		_ => build
 	}
@@ -122,7 +130,11 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	text = |contents, path| Text({ text: contents, path })
 
 	output : Str, Str -> Output
-	output = |name, path| { name, path }
+	output = |name, path| { name, path, mount: "" }
+
+	## A directory that the tool writes at `mount`, under the inputs.
+	mounted : Str, Str -> Output
+	mounted = |name, mount| { name, path: name, mount }
 
 	input_path : Str -> Str
 	input_path = |path| "/tmp/work/${path}"
@@ -136,8 +148,9 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		Failed(Str),
 
 		## `next` takes the contents of `reads`. Each of `parts` can proceed on
-		## its own data, while `next` needs all of it.
-		Waiting({ reads : List(Data), origins : List(Str), parts : List(Step), next : (List(Str) -> build) }),
+		## its own data, while `next` needs all of it. Without `chooses`, the
+		## data only decides the value.
+		Waiting({ reads : List(Data), origins : List(Str), chooses : Bool, parts : List(Step), next : (List(Str) -> build) }),
 	]
 
 	## A build whose value is only the name of its result, or empty.
@@ -185,6 +198,7 @@ waiting = |data, decode| {
 	state: Waiting({
 		reads: [data],
 		origins: [],
+		chooses: Bool.False,
 		parts: [],
 		next: |texts| match texts.map_try(decode) {
 			Ok([value]) => Build.ready(value)
@@ -199,7 +213,7 @@ erase = |build, name| {
 	state = match build.state {
 		Ready(value) => Ready(name(value))
 		Failed(message) => Failed(message)
-		Waiting(wait) => Waiting({ reads: wait.reads, origins: wait.origins, parts: wait.parts, next: |texts| erase((wait.next)(texts), name) })
+		Waiting(wait) => Waiting({ reads: wait.reads, origins: wait.origins, chooses: wait.chooses, parts: wait.parts, next: |texts| erase((wait.next)(texts), name) })
 	}
 	{ work: build.work, state }
 }
@@ -240,7 +254,8 @@ gather = |builds, split| {
 		_ => Waiting({
 			reads: waits.map(|{ wait, .. }| wait.reads).join(),
 			origins: waits.map(|{ wait, .. }| wait.origins).join(),
-			parts: if (!split) [] else if (alone) waits.map(|{ wait, .. }| wait.parts).join() else waits.map(|{ build, .. }| erase(build, |_| "")),
+			parts: if (!split) [] else if (alone) waits.map(|{ wait, .. }| wait.parts).join() else waits.keep_if(|{ wait, .. }| wait.chooses).map(|{ build, .. }| erase(build, |_| "")),
+			chooses: waits.any(|{ wait, .. }| wait.chooses),
 			next: |texts| gather(advance(builds, texts), split and alone),
 		})
 	}

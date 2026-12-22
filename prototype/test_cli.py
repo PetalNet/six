@@ -1519,7 +1519,7 @@ fi
         self.assertNotIn('casual', first)
         warm = self.cli('build', 'crates')
         self.assertNotIn('building //', warm)
-        self.assertEqual(warm.count('cache hit '), 8)
+        self.assertEqual(warm.count('cache hit '), 10)
         self.assertEqual(run(warm), 'Good evening, Six! (3 letters)\n')
 
         # Without a network, the verified crate rebuilds everything else.
@@ -1539,7 +1539,7 @@ fi
         # An unselected crate changes Cargo's input but not its plan.
         casual = self.work / 'examples/cargo/casual/src/lib.rs'
         casual.write_text(casual.read_text().replace('Hey', 'Hiya'))
-        self.assertEqual(re.findall('building (//.*?) ', self.cli('build', 'crates')), ['//cargo:app:plan'])
+        self.assertEqual(sorted(re.findall('building (//.*?) ', self.cli('build', 'crates'))), ['//cargo:app:metadata', '//cargo:app:plan'])
 
         # The discovered dependency decides what runs; the shared crate stays cached.
         manifest, locked = app.read_text(), lock.read_text()
@@ -1559,8 +1559,89 @@ fi
             lock.write_text(wrong)
             self.assertIn(reason, self.cli('build', 'crates', code=1))
         lock.write_text(locked)
-        (self.work / 'examples/cargo/words/build.rs').write_text('fn main() {}\n')
-        self.assertIn('targets are not supported', self.cli('build', 'crates', code=1))
+        workspace = self.work / 'examples/cargo/Cargo.toml'
+        workspace.write_text(workspace.read_text() + '[profile.release]\nlto = true\n')
+        self.assertIn('link-time optimization is not supported', self.cli('build', 'crates', code=1))
+
+    def test_cargo_scripts(self):
+        def crate(name, files, manifest=''):
+            root = self.work / 'ws' / name
+            (root / 'src').mkdir(parents=True)
+            (root / 'Cargo.toml').write_text(f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n{manifest}')
+            for path, text in files.items():
+                (root / path).write_text(textwrap.dedent(text))
+
+        # `level` is built twice: for app, and unoptimized for the macro.
+        crate('level', {'build.rs': 'fn main() { println!("cargo:rustc-env=LEVEL={}", std::env::var("OPT_LEVEL").unwrap()); }',
+                        'src/lib.rs': 'pub const LEVEL: &str = env!("LEVEL");'}, 'description = "says \\"level\\""\n')
+        crate('shout', {'src/lib.rs': """
+            use proc_macro::TokenStream;
+            #[proc_macro]
+            pub fn shout(_: TokenStream) -> TokenStream { format!("\\"macro {}\\"", level::LEVEL).parse().unwrap() }
+            """}, '[lib]\nproc-macro = true\n[dependencies]\nlevel = { path = "../level" }\n')
+        # A native library that the script builds in OUT_DIR, beside its sources.
+        crate('native', {'triple.rs': '#![no_std] #[no_mangle] pub extern "C" fn triple(x: i32) -> i32 { x.wrapping_mul(3) }',
+                         'build.rs': """
+            use std::{env, fs, process::Command};
+            fn main() {
+                let out = env::var("OUT_DIR").unwrap();
+                fs::create_dir(format!("{out}/include")).unwrap();
+                fs::write(format!("{out}/include/note.txt"), "shared").unwrap();
+                let library = format!("{out}/libtriple.a");
+                let rustc = Command::new(env::var("RUSTC").unwrap()).args(["--crate-type=rlib", "triple.rs", "-o", &library]).status();
+                assert!(rustc.unwrap().success());
+                println!("cargo:rustc-link-search=native={out}\\ncargo:rustc-link-lib=static=triple\\ncargo:include-dir={out}/include");
+            }
+            """, 'src/lib.rs': """
+            extern "C" { fn triple(x: i32) -> i32; }
+            pub fn go(x: i32) -> i32 { unsafe { triple(x) } }
+            """}, 'links = "six-native"\n')
+        crate('app', {'build.rs': """
+            use std::{env, fs};
+            fn main() {
+                let note = fs::read_to_string(env::var("DEP_SIX_NATIVE_INCLUDE_DIR").unwrap() + "/note.txt").unwrap();
+                let note = format!("pub const NOTE: &str = \\"{note} {}\\";", env::var("CARGO_CFG_TARGET_ENV").unwrap());
+                fs::write(env::var("OUT_DIR").unwrap() + "/note.rs", note).unwrap();
+                println!("cargo:rustc-cfg=told");
+            }
+            """, 'src/main.rs': """
+            include!(concat!(env!("OUT_DIR"), "/note.rs"));
+            fn main() { println!("{} {} {} {} {}", level::LEVEL, shout::shout!(), native::go(14), NOTE, cfg!(told)); }
+            """}, '[dependencies]\nlevel = { path = "../level" }\nshout = { path = "../shout" }\nnative = { path = "../native" }\n')
+        names = ['app', 'level', 'native', 'shout']
+        needs = {'app': names[1:], 'shout': ['level']}
+        (self.work / 'ws/Cargo.toml').write_text(f'[workspace]\nmembers = {names}\n')
+        (self.work / 'ws/Cargo.lock').write_text('version = 3\n' + ''.join(
+            f'\n[[package]]\nname = "{name}"\nversion = "0.1.0"\n' +
+            (f'dependencies = [\n{"".join(f""" "{need}",{chr(10)}""" for need in needs[name])}]\n' if name in needs else '') for name in names))
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Cargo
+
+            workspace = { name: "//app", root: "ws", sources: ["app", "level", "native", "shout"], member: "app", binary: "app", features: [] }
+
+            plan = [Build.target({ name: "//app", group: "app", outputs: ["app"] }, Cargo.unit_graph(workspace).and_then(|graph| Cargo.compile(graph.root)))]
+            """))
+        binary = '//cargo:app@0.1.0/app:chosen'
+        log = self.cli('build', 'app')
+        built = self.work / log.split(f'artifact {binary}/app: ')[1].splitlines()[0]
+        self.assertEqual(subprocess.check_output([built], text=True), '3 macro 0 42 shared musl true\n')
+        self.assertNotIn('building //', self.cli('build', 'app'))
+
+        # Only what a script says and writes reaches the crates that depend on it.
+        script = self.work / 'ws/level/build.rs'
+        script.write_text(script.read_text() + '// edited\n')
+        log = self.cli('build', 'app')
+        self.assertIn('building //cargo:level@0.1.0/build-script-run', log)
+        self.assertIn(f'cache hit {binary}', log)
+        script.write_text(script.read_text().replace('LEVEL={}', 'LEVEL=O{}'))
+        log = self.cli('build', 'app')
+        built = self.work / log.split(f'artifact {binary}/app: ')[1].splitlines()[0]
+        self.assertEqual(subprocess.check_output([built], text=True), 'O3 macro O0 42 shared musl true\n')
+        script.write_text('fn main() { panic!("no compiler here"); }')
+        self.assertIn('no compiler here', self.cli('build', 'app', code=1))
 
     def test_fetch(self):
         archive = io.BytesIO()

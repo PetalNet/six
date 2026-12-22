@@ -610,9 +610,21 @@ In [examples/cargo](examples/cargo), `app` depends on `formal`, which depends on
 `app/Cargo.toml` and `Cargo.lock`, and `six build crates` compiles `casual` and
 `app`, reuses `words` and `itoa`, and never mentions `formal`. Changing it back
 compiles nothing. An edit to a crate outside the graph reruns only Cargo's
-planning, because the plan it writes is the same. `Cargo.unit_graph` handles
-workspace and crates.io crates without build scripts, procedural macros or
-link-time optimization, and names the crate it refuses.
+planning, because the plan it writes is the same.
+
+Build scripts and procedural macros work too. Cargo plans them as units of
+their own: Six compiles a script, runs it in its package's directory with the
+environment Cargo would give it, and reads the `cargo:` lines it prints before
+it chooses the `rustc` command. `OUT_DIR` has the same path in every action
+that uses it. If an edited script prints and writes the same as before, the
+crates after it stay cached. A crate that both the binary and a macro use, with
+different settings, is built once for each, as `//cargo:NAME` and
+`//cargo:host:NAME`.
+
+Scripts run without a network, and see only their package, the outputs of the
+scripts they depend on, and the Rust toolchain, which has no C compiler.
+`Cargo.unit_graph` names the crate it refuses when a build uses link-time
+optimization, a git dependency or another registry.
 
 A function cannot leave the program that defines it, so each choice becomes an
 ordinary action that runs the configurer itself in the sandbox, as

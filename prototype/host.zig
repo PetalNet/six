@@ -44,10 +44,14 @@ fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
         .value = try copyString(entry.value),
     };
     const outputs = try context.allocator.alloc(engine.Output, spec.outputs.length);
-    for (spec.outputs.items(), outputs) |output, *dest| dest.* = .{
-        .name = try copyString(output.name),
-        .path = try copyString(output.path),
-    };
+    for (spec.outputs.items(), outputs) |output, *dest| {
+        const mount = try copyString(output.mount);
+        dest.* = .{
+            .name = try copyString(output.name),
+            .path = try copyString(output.path),
+            .mount = if (mount.len > 0) mount else null,
+        };
+    }
     const inputs = try context.allocator.alloc(engine.Input, spec.inputs.length);
     for (spec.inputs.items(), inputs) |input, *dest| {
         dest.* = switch (input.tag) {
@@ -70,8 +74,10 @@ fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
         };
     }
     const stdout = try copyString(spec.stdout);
+    const directory = try copyString(spec.directory);
     return .{
         .stdout = if (stdout.len > 0) stdout else null,
+        .directory = if (directory.len > 0) directory else null,
         .toolchain = try copyString(spec.toolchain),
         .argv = try copyStrings(spec.argv),
         .env = env,

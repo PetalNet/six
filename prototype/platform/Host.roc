@@ -10,7 +10,7 @@ Host := [].{
 		target : Str,
 		deps : List(Str),
 		action : [
-			Run({ toolchain : Str, argv : List(Str), env : List(Build.Env), inputs : List(Build.Input), outputs : List(Build.Output), stdout : Str }),
+			Run({ toolchain : Str, argv : List(Str), env : List(Build.Env), inputs : List(Build.Input), outputs : List(Build.Output), stdout : Str, directory : Str }),
 			Fetch({ url : Str, sha256 : Str, unpack : Str, strip : U8 }),
 			Aggregate,
 		],
@@ -100,14 +100,15 @@ remember = |seen, tasks, path| tasks.fold(
 # this same program again on the data that led to it.
 lower : Path, Build.Task -> Host.Task
 lower = |path, task| {
-	run = |spec, stdout| Run({ toolchain: spec.toolchain, argv: spec.argv, env: spec.env, inputs: spec.inputs, outputs: spec.outputs, stdout })
+	run = |spec, stdout, directory| Run({ toolchain: spec.toolchain, argv: spec.argv, env: spec.env, inputs: spec.inputs, outputs: spec.outputs, stdout, directory })
 	plain = |action| { action, chooses: Bool.False, expands: [], origins: [], deps: task.deps }
 	lowered = match task.action {
 		Aggregate => plain(Aggregate)
-		Act(Run(spec)) => plain(run(spec, ""))
+		Act(Run(spec)) => plain(run(spec, "", ""))
 		Act(Capture({ toolchain, argv, env, inputs, output })) => plain(
-			run({ toolchain, argv, env, inputs, outputs: [Build.output(output, output)] }, output),
+			run({ toolchain, argv, env, inputs, outputs: [Build.output(output, output)] }, output, ""),
 		)
+		Act(RunIn(spec)) => plain(run({ ..spec, outputs: spec.outputs.append(Build.output(spec.stdout, spec.stdout)) }, spec.stdout, spec.directory))
 		Fetch({ url, sha256, unpack }) => match unpack {
 			File => plain(Fetch({ url, sha256, unpack: "", strip: 0 }))
 			TarGz({ strip }) => plain(Fetch({ url, sha256, unpack: "tar.gz", strip }))
@@ -130,6 +131,7 @@ lower = |path, task| {
 						inputs: [Build.source(".out/six-configure", "six-configure")].concat(data),
 						outputs: [Build.output("graph.json", "graph.json")],
 					},
+					"",
 					"",
 				),
 				chooses: Bool.True,
