@@ -90,6 +90,10 @@ Pnpm := [].{
 	Config := {
 		node : Build(Str),
 
+		## Where the workspace is: this checkout, or an archive of another
+		## repository that `Build.fetch` unpacks. `pins` stays in this checkout.
+		source : [Checkout, Fetched(Build(Build.Built))] ?? Checkout,
+
 		## The scripts of the root package.
 		root : List(Script) ?? [],
 
@@ -129,7 +133,7 @@ Pnpm := [].{
 	## the install scripts of the packages that the workspace allows, without a
 	## network. The workspace's own hooks, such as `prepare`, do not run.
 	install : Spec -> Build(Workspace)
-	install = |spec| spec.node.and_then(|toolchain| fetch_and_describe(spec, { env: [], inputs: [] }, { root: [], each_package: [], only: [] }, toolchain)).with_origins([npm])
+	install = |spec| spec.node.and_then(|toolchain| fetch_and_describe(spec, { env: [], inputs: [] }, { root: [], each_package: [], only: [], source: Checkout }, toolchain)).with_origins([npm])
 
 	## Runs the build scripts of a member, after those of the members it uses.
 	## The output `files` holds what they wrote, relative to the member.
@@ -143,50 +147,74 @@ Pnpm := [].{
 }
 
 fetch_and_describe : Pnpm.Spec, Pnpm.Given, Tasks, Str -> Build(Pnpm.Workspace)
-fetch_and_describe = |spec, given, tasks, toolchain| Build.all([
-	Build.read_source(under(spec.root, "pnpm-lock.yaml"), |text| Ok(text)),
-	Build.read_source(under(spec.root, "package.json"), |text| Ok(text)),
-	Build.all(spec.config.keep_if(|path| path == ".npmrc" or path == "pnpm-workspace.yaml").map(|path| Build.read_source(under(spec.root, path), |text| Ok(text)))).map(|texts| Str.join_with(texts, "\n")),
-	if (spec.pins == "") Build.ready("") else Build.read_source(spec.pins, |text| Ok(text)),
-	Build.task("${spec.name}:node", "pnpm", Capture({ toolchain, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl') + '\\n' + process.versions.node"], env: [], inputs: [], output: "platform" })).and_then(
-		|built| Build.read(built, "platform", |text| Ok(text.trim())),
-	),
-]).and_then(
-	|texts| match texts {
-		[lock, manifest, settings, pins, probed] => {
-			sources = { registries: registries(settings), pins: { file: spec.pins, text: pins } }
-			(platform_name, version) = match probed.split_first("\n") {
-				Ok({ before, after }) => (before, after)
-				Err(_) => (probed, "")
-			}
-			match (read_lock(documents(lock).main, supported(settings, platform_name), version, sources), pinned_pnpm(manifest, documents(lock).tools, platform_name, sources)) {
-				(Ok(locked), Ok(pnpm)) => Build.all(
-					members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, text, runs: text.contains("\"bin\"") }))),
-				).and_then(
-					|members| match tasks.each_package.find_first(|item| is_script(item) and !members.any(|{ text, .. }| text.contains("\"${item.name}\""))) {
-						Ok(item) => Build.fail("each_package lists the script ${item.name}, but no package has it")
-						Err(_) => match tasks.only.find_first(|path| !members.any(|member| member.path == path)) {
-							Ok(path) => Build.fail("`only` lists ${path}, which is not a package of the workspace")
-							Err(_) => Build.ready(describe(spec, given, tasks, toolchain, default_registry(sources), locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
-						}
-					},
-				)
-				(Err(message), _) => Build.fail(message)
-				(_, Err(message)) => Build.fail(message)
-			}
+fetch_and_describe = |spec, given, planned, toolchain| writable(spec, planned.source, toolchain).and_then(
+	|source| {
+		tasks = { ..planned, source }
+		read = |path| match source {
+			Checkout => Build.read_source(under(spec.root, path), |text| Ok(text))
+			Fetched(copy) => Build.read(copy, "files/${path}", |text| Ok(text))
 		}
-		_ => Build.fail("the workspace is incomplete")
+		Build.all([
+			read("pnpm-lock.yaml"),
+			read("package.json"),
+			Build.all(spec.config.keep_if(|path| path == ".npmrc" or path == "pnpm-workspace.yaml").map(read)).map(|texts| Str.join_with(texts, "\n")),
+			if (spec.pins == "") Build.ready("") else Build.read_source(spec.pins, |text| Ok(text)),
+			Build.task("${spec.name}:node", "pnpm", Capture({ toolchain, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl') + '\\n' + process.versions.node"], env: [], inputs: [], output: "platform" })).and_then(
+				|built| Build.read(built, "platform", |text| Ok(text.trim())),
+			),
+		]).and_then(
+			|texts| match texts {
+				[lock, manifest, settings, pins, probed] => {
+					sources = { registries: registries(settings), pins: { file: spec.pins, text: pins } }
+					(platform_name, version) = match probed.split_first("\n") {
+						Ok({ before, after }) => (before, after)
+						Err(_) => (probed, "")
+					}
+					match (read_lock(documents(lock).main, supported(settings, platform_name), version, sources), pinned_pnpm(manifest, documents(lock).tools, platform_name, sources)) {
+						(Ok(locked), Ok(pnpm)) => Build.all(
+							members_of(locked).map(|path| read("${path}/package.json").map(|text| { path, text, runs: text.contains("\"bin\"") })),
+						).and_then(
+							|members| match tasks.each_package.find_first(|item| is_script(item) and !members.any(|{ text, .. }| text.contains("\"${item.name}\""))) {
+								Ok(item) => Build.fail("each_package lists the script ${item.name}, but no package has it")
+								Err(_) => match tasks.only.find_first(|path| !members.any(|member| member.path == path)) {
+									Ok(path) => Build.fail("`only` lists ${path}, which is not a package of the workspace")
+									Err(_) => Build.ready(describe(spec, given, tasks, toolchain, default_registry(sources), locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
+								}
+							},
+						)
+						(Err(message), _) => Build.fail(message)
+						(_, Err(message)) => Build.fail(message)
+					}
+				}
+				_ => Build.fail("the workspace is incomplete")
+			},
+		)
 	},
 )
+
+## Actions get a download read-only, but scripts may write beside their sources,
+## as they can in a checkout. They get private copies of what a task made.
+writable : Pnpm.Spec, [Checkout, Fetched(Build.Built)], Str -> Build([Checkout, Fetched(Build.Built)])
+writable = |spec, source, toolchain| match source {
+	Checkout => Build.ready(Checkout)
+	Fetched(archive) => Build.task(
+		"${spec.name}:source",
+		"pnpm",
+		Run({ toolchain, argv: ["/bin/sh", "-c", "cp -R source /tmp/out/files"], env: base_env, inputs: [Build.artifact(archive, "source", "source")], outputs: [Build.output("files", "files")] }),
+	).map(|copy| Fetched(copy))
+}
 
 npm = "https://registry.npmjs.org"
 
 ## The scripts that `Pnpm.workspace` lists.
-Tasks : { root : List(Pnpm.Script), each_package : List(Pnpm.Script), only : List(Str) }
+Tasks : { root : List(Pnpm.Script), each_package : List(Pnpm.Script), only : List(Str), source : [Checkout, Fetched(Build.Built)] }
 
 scripts_of : Pnpm.Config -> List(Build(Build.Built))
 scripts_of = |config| {
-	tasks = { root: config.root, each_package: config.each_package, only: config.only }
+	source = match config.source {
+		Checkout => Build.ready(Checkout)
+		Fetched(archive) => archive.map(|built| Fetched(built))
+	}
 	spec = {
 		name: "//workspace",
 		group: "pnpm",
@@ -199,7 +227,12 @@ scripts_of = |config| {
 		outputs: unique(config.each_package.map(|item| item.options.writes).join()),
 		env: config.env,
 	}
-	installed = config.install_scripts.and_then(|given| config.node.and_then(|toolchain| fetch_and_describe(spec, given, tasks, toolchain)))
+	installed = source.and_then(
+		|found| {
+			tasks = { root: config.root, each_package: config.each_package, only: config.only, source: found }
+			config.install_scripts.and_then(|given| config.node.and_then(|toolchain| fetch_and_describe(spec, given, tasks, toolchain)))
+		},
+	)
 
 	# What gives a script its inputs is part of the plan, so that the origins
 	# are its own.
@@ -633,14 +666,18 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 	pnpm_tool = download(pinned.tarball, TarGz({ strip: 1 }))
 	members = members_of(locked)
 	modules = |path| under(path, "node_modules")
-	checkout = |paths| paths.map(|path| Build.source(under(spec.root, path), path))
+	take = |path, exclude| match tasks.source {
+		Checkout => Build.source_without(under(spec.root, path), path, exclude)
+		Fetched(copy) => Build.artifact(copy, "files/${path}", path)
+	}
+	checkout = |paths| paths.map(|path| take(path, []))
 	manifests = ["package.json"].concat(spec.config)
 
 	## A directory without what a local install or build may have left there.
 	clean = |path, extra| {
 		holds = members.keep_if(|member| member.starts_with("${path}/")).map(|member| member.drop_prefix("${path}/"))
 		built = |member| ["node_modules"].concat(if (members.contains(under(path, member))) spec.outputs else []).map(|name| under(member, name))
-		Build.source_without(under(spec.root, path), path, [""].concat(holds).map(built).join().concat(extra))
+		take(path, [""].concat(holds).map(built).join().concat(extra))
 	}
 	member_source = |path| clean(path, members.keep_if(|other| other.starts_with("${path}/")).map(|other| other.drop_prefix("${path}/")))
 

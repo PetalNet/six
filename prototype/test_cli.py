@@ -1748,6 +1748,42 @@ fi
         (repo / 'plan.roc').write_text(plan.replace('only: ["greeting"]', 'only: ["greting"]'))
         self.assertIn('lists greting, which is not a package', self.cli('build', 'show', cwd=repo, code=1))
 
+    def test_pnpm_fetched_source(self):
+        # A workspace in another repository, whose scripts write beside their sources.
+        other = self.work / 'other'
+        shutil.copytree(ROOT / 'examples/pnpm', other, ignore=shutil.ignore_patterns('node_modules', 'dist'))
+        manifest = json.loads((other / 'greeting/package.json').read_text())
+        (other / 'greeting/package.json').write_text(json.dumps(manifest | {'scripts': {'build': 'echo made > src/made.txt && mkdir dist && cp src/* dist'}}))
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            tar.add(other, 'other-1')
+        _, env, base, _ = self.https({'/other.tgz': data.getvalue()})
+        repo = self.work / 'mine'
+        repo.mkdir()
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Pnpm
+
+            other = Build.fetch({ name: "//other", group: "x", url: "BASE/other.tgz", digest: Sha256("HASH"), unpack: TarGz({ strip: 1 }) })
+
+            build = Pnpm.script("build", { writes: ["dist"] })
+
+            start = Pnpm.command("start", ["--silent", "start"], { needs: [build] })
+
+            plan = Pnpm.workspace({ source: Fetched(other), node: Build.ready("node.lock"), root: [start], each_package: [build] })
+            """).replace('BASE', base).replace('HASH', hashlib.sha256(data.getvalue()).hexdigest()))
+        # npm's registry needs the usual certificates beside the local server's.
+        bundle = self.work / 'all.pem'
+        bundle.write_text(Path(ssl.get_default_verify_paths().cafile or '/etc/ssl/certs/ca-certificates.crt').read_text() + (self.out / 'cert.pem').read_text())
+        env['CURL_CA_BUNDLE'] = str(bundle)
+        log = self.cli('build', cwd=repo, env=env)
+        self.assertIn('Hello, pnpm! 3 is odd.', (repo / log.split('artifact //workspace/.:run:start/log: ')[1].splitlines()[0]).read_text())
+        files = repo / log.split('artifact //workspace/greeting:run:build/files: ')[1].splitlines()[0]
+        self.assertEqual((files / 'dist/made.txt').read_text(), 'made\n')
+        self.assertNotIn('building //', self.cli('build', cwd=repo, env=env))
+
     def test_pnpm_install_scripts(self):
         # Only packages that the workspace lists run install scripts, without a
         # network, but with what the plan gives them.

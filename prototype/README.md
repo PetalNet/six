@@ -126,6 +126,8 @@ no_attw = Pnpm.command("no-attw", ["run", "build", "--no-attw"], { writes: ["dis
 
 `only: ["apps/slide"]` runs the scripts in `each_package` just for those packages and
 the ones they use, and `six build slide` builds that one.
+`source: Fetched(archive)` builds a workspace from another repository, where `archive` is
+a `Build.fetch` that unpacks it. `pins` and the plan itself stay in this one.
 [`Pnpm.workspace`](platform/Pnpm.roc) has a few more settings with defaults.
 `Pnpm.install` is the lower level, for a plan that joins pnpm to other builds itself.
 
@@ -134,12 +136,12 @@ Set `config: []` if the repository has no `pnpm-workspace.yaml`, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
-[examples/repositories](examples/repositories) holds complete plans for nine
+[examples/repositories](examples/repositories) holds complete plans for ten
 repositories: a 32-project monorepo of web apps, a 20-member workspace, a
 single package, a Nuxt site's command-line tool and the specs that use its
 packages from JSR, an Elm site whose packages run install scripts, a Dart
-command-line tool, packages for Flutter, a Rust crate with 450 dependencies, and an
-Astro site.
+command-line tool, packages for Flutter, a Rust crate with 450 dependencies, an
+Astro site, and the container images that serve it.
 
 `Node.file` reads the release from `.nvmrc`, `.node-version`, or the
 `pnpm-lock.yaml` of a project that pins Node in `devEngines.runtime`. Without such
@@ -1009,7 +1011,7 @@ workspace. A repository can supply locks for its tasks. Six downloads their arch
 on the host, checks them, and unpacks each in a bubblewrap sandbox, where the
 `install.sh` of a generic `.tar.xz` also runs. That sandbox has no network, sees the
 host's `/usr` but no home directory, and can write only to the new toolchain. Unpacking
-uses the `tar`, `xz`, `zstd` and Bash in `/usr` or `/bin`.
+uses the `tar`, `gzip`, `xz`, `zstd` and Bash in `/usr` or `/bin`.
 
 Six refuses to build if `.out`, or a file or directory that it writes there, is a link,
 which could lead to a file such as `.git/config`.

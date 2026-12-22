@@ -1,0 +1,49 @@
+{
+  admin off
+  auto_https off
+}
+http://resume.lishaduck.dev {
+  root * /srv/resume
+  encode gzip
+  header /_astro/* Cache-Control "public, max-age=31536000, immutable"
+  # Everything else (HTML, favicons) revalidates, so edits show up without a Cloudflare purge.
+  @mutable not path /_astro/*
+  header @mutable Cache-Control "no-cache"
+  # /plain was a comparison copy, now the page itself; its link was shared.
+  redir /plain / 301
+  redir /plain/ / 301
+  file_server
+}
+# Temporary (302) while the resume is the whole site.
+http://lishaduck.dev {
+  # redir sends no body; keep the original hello text on the redirect.
+  header Location https://resume.lishaduck.dev{uri}
+  header Content-Type "text/plain; charset=utf-8"
+  respond "Hello, Brave New World!" 302
+}
+# go.lishaduck.dev: Eli's own PetalGo (short links + click log), data in /services/petalgo-eli.
+# Only the admin pages go to the SvelteKit app; the homepage is a 404, and logout (which
+# redirects to /) lands on /login instead. Any other path is a short link, served and logged
+# by the redirect. cloudflared is the only outside peer on this isolated network, so its
+# CF-Connecting-IP is the visitor; header_up replaces any client-sent X-Real-IP.
+http://go.lishaduck.dev {
+  handle / {
+    respond 404
+  }
+  @ui path /login* /dashboard* /api* /logout* /_app/* /favicon* /robots.txt
+  handle @ui {
+    reverse_proxy go-web:3000 {
+      header_down Location ^/$ /login
+    }
+  }
+  handle {
+    reverse_proxy go-redirect:3001 {
+      header_up X-Real-IP {header.CF-Connecting-IP}
+    }
+  }
+}
+# Any other host (the *.lishaduck.dev wildcard reaches here) is undefined.
+:80 {
+  header Content-Type "text/plain; charset=utf-8"
+  respond "We apologize for the inconvenience" 404
+}
