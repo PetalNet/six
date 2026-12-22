@@ -535,7 +535,7 @@ fn hostPlace(a: std.mem.Allocator, inputs: []const Input, trees: []const ?Tree, 
     return std.fmt.allocPrint(a, "{s}/{d}/{s}", .{ snapshots, i, path[inputs[i].path.len + 1 ..] });
 }
 
-fn statEntry(io: std.Io, path: []const u8) !std.Io.File.Stat {
+pub fn statEntry(io: std.Io, path: []const u8) !std.Io.File.Stat {
     const cwd = std.Io.Dir.cwd();
     // The user may have put the cache itself behind a link.
     const start = if (isCached(path)) cache.len + 1 else 0;
@@ -1157,13 +1157,13 @@ fn fileIdentity(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]const u8 
 
 /// What a build leaves beside the plan: a link to a directory in the store that
 /// holds the group's outputs by name, as Nix does.
-const result_link = "result";
+pub const result_link = "result";
 
 /// An output of the group, and the task that made it.
 pub const Named = struct { task: []const u8, output: Stored };
 
 /// Whether `dir` has a `result` that leads into the store, so that Six made it.
-fn isResultLink(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir) !bool {
+pub fn isResultLink(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir) !bool {
     var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = dir.readLink(io, result_link, &target) catch |err| switch (err) {
         error.FileNotFound, error.NotLink => return false,
@@ -2230,6 +2230,8 @@ pub const Options = struct {
     compile: []const []const u8 = &.{},
     /// Where to write what the build made, for others to download.
     snapshot: ?[]const u8 = null,
+    /// Whether another machine asked for this build.
+    remote: bool = false,
 };
 
 /// What a group built.
@@ -2243,7 +2245,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         if (task.chooses) break true;
     } else false;
     const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
-    var published: prebuilt.Session = .{ .allowed = options.compile };
+    var published: prebuilt.Session = .{ .allowed = options.compile, .remote_six = if (options.remote) try std.process.executablePathAlloc(io, allocator) else null };
     defer published.deinit();
     var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, options);
     defer scheduler.deinit();

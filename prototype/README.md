@@ -12,7 +12,7 @@ the details.
 
 Install Bash, bubblewrap (`bwrap`), curl, GNU tar, xz, zstd, coreutils,
 `cmp` and `flock`. No system Zig or Roc is required. The checks also use
-Python 3.9+, OpenSSL, native Cargo/Rust and a C linker.
+Python 3.9+, OpenSSL, an OpenSSH server, native Cargo/Rust and a C linker.
 
 In an Amp orb, executable [`.agents/setup`](../.agents/setup) installs these
 prerequisites, including native Cargo, and warms the platform and build caches.
@@ -90,6 +90,50 @@ cd prototype
 .out/six status   # pid, plan generation, request and cache counters
 .out/six stop
 ```
+
+### Build on another machine
+
+`--remote HOST` runs the whole build on another Linux machine and brings back what the
+group ends in, which `result` then holds as after a build here:
+
+```text
+$ six build --remote builder@fast.example
+✓ app:server
+    result/six-demo
+0 run, 2 cached, 0.1 s
+```
+
+HOST is anything that your `ssh` accepts, such as an alias from `~/.ssh/config`. That
+machine needs a CPU like this one's, Bash, bubblewrap, curl, `flock`, GNU tar, xz and
+zstd, but not Six. The build there always runs a copy of the `six` that you started,
+which Six sends if that copy is missing, so versions never differ.
+
+In a Git repository, Six sends the files that Git tracks or would add. Files that
+`.gitignore` names stay here, so a plan that reads one fails there. Without Git, Six
+sends everything but `.out` and the `result` links. Downloads use the logins of the remote
+machine, whose `SIX_JOBS` and `SIX_DOWNLOADS` also apply.
+
+The answers to [offers of prebuilt results](#download-prebuilt-results-instead) are the
+remote machine's own too. Yours are never sent, and `six trust` here does not change
+them. A remote build never waits for an answer. It fails, and prints the command that
+answers on that machine.
+
+The remote machine keeps the workspace in `~/.cache/six/remote`, and its results in the
+store there, so the next build on it reuses them. If you stop Six or lose the connection,
+the remote build stops too. The exit status is the build's, or 255 if `ssh` fails.
+
+Six copies the group's outputs to the store here and hashes them itself. It does not
+record their actions as done, so a build here still runs its own. If the group ends in a
+download, that stays on the remote machine, and Six prints it as `HOST:PATH`.
+
+With `--json`, a remote build prints the same [events](#builds-send-events) as one here,
+and what SSH says goes to standard error. `done` comes once the results are here. Only the
+outputs of tasks in its `results` are. Those of other tasks stay on the remote machine,
+although their events have paths in the store here too. If the connection drops during the build, `done` has an `error`. If the build
+never starts there, such as when SSH cannot connect, there are no events.
+
+`--remote` works while `six serve` is running and does not use it. It does not work on
+Windows.
 
 ## Adopt Six in a repository
 
@@ -1300,7 +1344,8 @@ non-deterministic tools still matter. Six trusts the user cache, and does not ha
 stored output or an unpacked toolchain again on later runs. So do not edit files through
 `result`: every repository would get the change. Restore a cache in CI only if trusted
 builds saved it. Keep the cache outside every repository. There is no
-scoped lockfile, remote execution, OS activation, or CI emitter. Sandboxing requires Linux and bubblewrap.
+scoped lockfile, remote execution of single actions, OS activation, or CI emitter. Sandboxing
+requires Linux and bubblewrap.
 
 Keep `.out` and the user cache private. Their advisory locks cover cooperating executors
 of one user. Do not share the store between users or use this server as a multi-user

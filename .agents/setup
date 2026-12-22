@@ -10,7 +10,7 @@ fi
 started=$SECONDS
 echo 'Checking system prerequisites...'
 missing=()
-for package in ca-certificates curl tar xz-utils zstd bubblewrap cargo build-essential util-linux python3; do
+for package in ca-certificates curl tar xz-utils zstd bubblewrap cargo build-essential util-linux python3 openssh-server; do
   if [[ $(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true) != 'install ok installed' ]]; then
     missing+=("$package")
   fi

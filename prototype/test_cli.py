@@ -1266,6 +1266,143 @@ fi
             self.assertIn(f'uses the Roc package {package}, which is outside', log)
             self.assertIn('ForeignPackage', log)
 
+    def test_remote_build(self):
+        # The remote machine is this one behind a real sshd, with a user cache of its own.
+        far = self.work / 'far'
+        (far / 'six/.out').mkdir(parents=True)
+        (far / 'six/.out/toolchains').symlink_to(TOOLCHAINS)
+        for key in ('host', 'user'):
+            subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', self.work / key], check=True)
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            port = free.getsockname()[1]
+        sshd = subprocess.Popen(['/usr/sbin/sshd', '-D', '-e', '-f', '/dev/null', '-p', str(port), '-h', self.work / 'host',
+                                 '-o', 'ListenAddress=127.0.0.1', '-o', 'PidFile=none', '-o', 'StrictModes=no', '-o', 'UsePAM=no',
+                                 '-o', f'AuthorizedKeysFile={self.work}/user.pub', '-o', f'SetEnv=XDG_CACHE_HOME={far}'], stderr=subprocess.DEVNULL)
+        self.addCleanup(sshd.wait)
+        self.addCleanup(sshd.terminate)
+        for _ in range(200):
+            with socket.socket() as client:
+                if client.connect_ex(('127.0.0.1', port)) == 0:
+                    break
+            time.sleep(0.01)
+        ssh = self.work / 'bin/ssh'
+        ssh.parent.mkdir()
+        ssh.write_text(f'#!/bin/sh\nexec {shutil.which("ssh")} -F none -p {port} -i {self.work}/user -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$@"\n')
+        ssh.chmod(0o755)
+        env = dict(os.environ, PATH=f'{ssh.parent}:{os.environ["PATH"]}')
+
+        repo = self.work / 'repo'
+        (repo / 'src').mkdir(parents=True)
+        for name in ('kept', 'secret', 'gone'):
+            (repo / 'src' / name).write_text(name)
+        (repo / '.gitignore').write_text('.out/\nsecret\n')
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            sh = |group, script, outputs| Build.task("//${group}", group, Run({
+                toolchain: "node.lock",
+                argv: ["/bin/sh", "-ec", script],
+                env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                inputs: [Build.source("src", "src")],
+                outputs,
+            }))
+
+            plan : Plan
+            plan = { outputs: [
+                sh("it's", "ls src > /tmp/out/list; ln -s list tree/link", [Build.output("list", "list"), Build.tree("tree", "tree")]),
+                sh("fail", "echo went wrong; exit 3", [Build.output("x", "x")]),
+            ] }
+            """))
+        subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+        subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+        (repo / 'src/gone').unlink()
+        listing, tree = repo / 'result/list', repo / 'result/tree'
+
+        def build(*args, code=0):
+            return self.cli('build', *args, '--remote', 'localhost', code=code, cwd=repo, env=env, brief=True)
+
+        log = build("it's")
+        self.assertIn('    result/list\n    result/tree\n1 run, 0 cached', log)
+        # Only what Git would commit goes there, and only the results come back.
+        self.assertEqual(listing.read_text(), 'kept\n')
+        self.assertEqual(os.readlink(tree / 'link'), 'list')
+        self.assertFalse((repo / '.out').exists())
+        self.assertTrue(listing.resolve().is_relative_to(self.shared / 'store'))
+        # A build here must run its own actions, and nothing else is left behind.
+        self.assertFalse((self.shared / 'actions').exists())
+        self.assertEqual(list((self.shared / 'work').iterdir()), [])
+
+        # The next build reuses the remote machine's results, and does not send `result`.
+        self.assertIn('0 run, 1 cached', build("it's"))
+        there, = far.glob('six/remote/*/source')
+        self.assertFalse((there / 'result').is_symlink())
+        (repo / 'src/new').touch()
+        (repo / 'src/kept').unlink()
+        before = listing.resolve()
+        log = build("it's", '--no-link')
+        self.assertEqual(listing.resolve(), before)
+        self.assertEqual(Path(log.split('✓')[1].splitlines()[1].strip()).read_text(), 'new\n')
+        self.assertIn(str(self.shared / 'store'), log)
+        self.assertNotIn(str(far), log)
+
+        self.assertIn('went wrong', build('fail', code=1))
+        self.assertIn('linked result/list\n', build("it's", '--fail-fast', '--compile', 'a b', '-v'))
+        self.assertEqual(listing.read_text(), 'new\n')
+
+        # What arrives must match its digest.
+        stored = far / 'six/store' / listing.resolve().parent.name / 'list'
+        stored.write_text('altered')
+        self.assertIn('six: RemoteResultsInvalid', build("it's", code=1))
+        self.assertEqual(listing.read_text(), 'new\n')
+        stored.write_text('new\n')
+
+        # Events are the same as here, and `done` names results that have arrived.
+        (repo / 'result').unlink()
+        events = [json.loads(line) for line in build("it's", '--json').splitlines()]
+        self.assertEqual((events[0]['event'], events[-1]['event'], events[-1]['cached']), ('begin', 'done', 1))
+        part, = events[-1]['results'][0]['parts']
+        outputs, = (e['outputs'] for e in events if e['event'] == 'cached' and e['id'] == part)
+        self.assertEqual({o['name']: Path(o['path']).exists() for o in outputs}, {'list': True, 'tree': True})
+        self.assertEqual([link['path'] for link in events[-1]['links']], ['result/list', 'result/tree'])
+        events = [json.loads(line) for line in build('fail', '--json', code=1).splitlines()]
+        self.assertEqual([e['error'] for e in events if e['event'] == 'done'], ['BuildFailed'])
+
+        # An offer of prebuilt results fails the build, and says how to answer there.
+        data = io.BytesIO()
+        recipe = 'Recipe.new({ name: "app", version: "1.0.0", directory: "", build: { toolchain: "node.lock", argv: ["/bin/true"], sources: ["text"] } })'
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            for name, text in {'text': '', 'Recipes.roc': f'import pf.Recipe\n\nRecipes := [].{{\n\tall : Str -> List(Recipe)\n\tall = |_| [{recipe}]\n}}\n',
+                               'six.cache': '{"from":"ghcr.io/acme/tools/six","github":7,"workflow":"acme/six/.github/workflows/publish.yml","ref":"refs/heads/main"}'}.items():
+                info = tarfile.TarInfo(f'top/{name}')
+                info.size = len(text)
+                tar.addfile(info, io.BytesIO(text.encode()))
+        url = 'https://codeload.github.com/acme/tools/tar.gz/' + 'a' * 40
+        digest = hashlib.sha256(data.getvalue()).hexdigest()
+        (far / 'six/sources').mkdir(exist_ok=True)
+        (far / 'six/sources' / digest).write_bytes(data.getvalue())
+        (repo / 'six.pins').write_text(f'{digest} {url}\n')
+        (repo / 'plan.roc').write_text(textwrap.dedent(f"""\
+            app [plan] {{ pf: platform ".out/platform/main.roc", roc: "0.1.0" }}
+
+            import pf.Build
+            import pf.Package
+            import pf.Plan
+
+            resolved = Package.resolve({{ name: "//p", sources: [Project({{ namespace: "acme", url: "{url}", directory: "" }})], needs: [Package.require("acme/app", "^1.0.0")], pins: "six.pins", target: "x86_64-linux-musl" }})
+
+            plan : Plan
+            plan = {{ outputs: [Build.target({{ name: "//app", group: "runtime", outputs: ["result"] }}, resolved.and_then(|all| Package.build(all, "acme/app")))] }}
+            """))
+        log = build(code=1)
+        self.assertRegex(log, rf'on the remote machine.*\n  {far}/six/remote/six-\w+ trust github.com/acme/tools ')
+        self.assertIn('six: Unanswered', log)
+        self.cli('build', '--remote', f'-oProxyCommand=touch {repo}/ran', code=1, cwd=repo, env=env, brief=True)
+        self.assertFalse((repo / 'ran').exists())
+
     def test_artifact_bytes(self):
         self.serve()
         self.assertEqual(self.cli('build').count('building //app:'), 2)

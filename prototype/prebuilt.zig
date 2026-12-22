@@ -222,6 +222,9 @@ pub const Session = struct {
     asked: std.StringArrayHashMapUnmanaged(Str) = .empty,
     /// Packages that the user lets this build compile.
     allowed: []const Str = &.{},
+    /// In a remote build, this executable. The user's answers are on this machine,
+    /// which may have no other Six.
+    remote_six: ?Str = null,
     /// While publishing, what was published before.
     base: ?struct { offer: Offer, snapshot: Snapshot } = null,
 
@@ -329,6 +332,7 @@ pub const Session = struct {
         const a = self.arena.allocator();
         const name = Source.parse(url).?.name;
         const repository = try std.fmt.allocPrint(a, "github.com/{s}", .{name});
+        const program = self.remote_six orelse "six";
         const reason = switch (found) {
             .compile => unreachable,
             .unanswered => |new| {
@@ -340,11 +344,11 @@ pub const Session = struct {
                     \\  signed by  github:{s}#{d} at {s}
                     \\  with       {s}
                     \\
-                    \\  six trust {s}     download them
-                    \\  six decline {s}   always compile from source
+                    \\{s}  {s} trust {s}     download them
+                    \\  {s} decline {s}   always compile from source
                     \\
                     \\
-                , .{ new.offer.from, name, new.offer.github, new.offer.ref, new.offer.workflow, repository, repository });
+                , .{ new.offer.from, name, new.offer.github, new.offer.ref, new.offer.workflow, if (self.remote_six != null) "Run one of these on the remote machine, then build again:\n" else "", program, repository, program, repository });
                 return out.flush();
             },
             .missing => |reason| reason,
@@ -355,7 +359,7 @@ pub const Session = struct {
                 break :other "it did not publish this package";
             },
         };
-        try out.print("\n{s} has no prebuilt result from {s}\n  {s}\n\n  six build --compile {s}     compile it in this build\n  six decline {s}   always compile from source\n\n", .{ std.mem.trimStart(u8, task, "/"), repository, reason, packageName(task), repository });
+        try out.print("\n{s} has no prebuilt result from {s}\n  {s}\n\n  six build --compile {s}     compile it in this build\n  {s} decline {s}   always compile from source{s}\n\n", .{ std.mem.trimStart(u8, task, "/"), repository, reason, packageName(task), program, repository, if (self.remote_six != null) " (run it on the remote machine)" else "" });
         try out.flush();
     }
 

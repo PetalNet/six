@@ -13,6 +13,7 @@ const events = @import("events.zig");
 const View = @import("view.zig").View;
 const Live = @import("live.zig").Live;
 const prebuilt = @import("prebuilt.zig");
+const remote = @import("remote.zig");
 
 const arm = @import("builtin").cpu.arch == .aarch64;
 /// Whether a Windows host builds plans in WSL2, which `SIX_WINDOWS_ACTIONS` sets.
@@ -224,6 +225,8 @@ const State = struct {
     rejected: u32 = 0,
     failed: u32 = 0,
     totals: engine.Stats = .{},
+    /// The file that a remote build lists its final outputs in.
+    results: ?[]const u8 = null,
 };
 
 fn forwardLog(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) !void {
@@ -320,6 +323,8 @@ fn checkoutPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]co
     const lock = @embedFile("bootstrap.lock");
     const tools = try std.fmt.allocPrint(a, "{s}/root", .{try engine.toolchainPath(a, lock)});
     try expectOwn(io, a, log, "bootstrap.lock", lock);
+    // run.sh did this here, but not where a remote build runs.
+    try engine.provision(io, a, log, "bootstrap.lock");
     inline for (platform_files) |name| try expectOwn(io, a, log, "platform/" ++ name, @embedFile("platform/" ++ name));
     for ([_][]const u8{ "x64musl", "x64v1musl" }) |target| {
         try expectOwn(io, a, log, try std.fmt.allocPrint(a, "platform/targets/{s}/libhost.a", .{target}), host_library);
@@ -582,8 +587,9 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             report = .{ .sink = q.sink.?, .detail = q.detail };
             try q.sink.?.emit(.{ .ready = .{ .jobs = state.jobs, .downloads = state.downloads } });
         }
-        const outcome = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items });
+        const outcome = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items, .remote = state.results != null });
         done.results = outcome.results;
+        if (state.results) |file| try remote.list(io, scratch, file, outcome.outputs);
         // `result` is for people, who start builds and not events.
         if (kind == .ci or options.no_link) return;
         var text: std.Io.Writer.Allocating = .init(scratch);
@@ -818,6 +824,7 @@ const usage =
     \\         --fail-fast         start nothing more after a failure
     \\         --no-link           leave the link `result` as it is
     \\         --compile PACKAGE   compile it although its publisher has no result
+    \\         --remote HOST       with `build`, run it on another machine over SSH
     \\
 ;
 
@@ -844,6 +851,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     var kind: Kind = .list;
     var options: Options = .{};
     var json = false;
+    var host: ?[]const u8 = null;
     var group: std.ArrayList(u8) = .empty;
     if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "ci")) {
         kind = std.meta.stringToEnum(Kind, name).?;
@@ -862,6 +870,9 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
             } else if (std.mem.eql(u8, args[i], "--compile") and i + 1 < args.len) {
                 i += 1;
                 try compile.print(a, "\n{s}", .{args[i]});
+            } else if (kind == .build and std.mem.eql(u8, args[i], "--remote") and i + 1 < args.len) {
+                i += 1;
+                host = args[i];
             } else if (std.mem.startsWith(u8, args[i], "-")) {
                 return misuse();
             } else try words.append(a, args[i]);
@@ -888,10 +899,10 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     } else if (args.len != 1) return misuse();
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
-    if (kind == .status or kind == .stop) return perform(io, gpa, kind, options, json, group.items, env);
+    if (kind == .status or kind == .stop or host != null) return perform(io, gpa, kind, options, json, group.items, host, env);
     try prebuilt.openSettings(std.heap.page_allocator, env);
     while (true) {
-        const code = try perform(io, gpa, kind, options, json, group.items, env);
+        const code = try perform(io, gpa, kind, options, json, group.items, null, env);
         if (code != unanswered) return code;
         // Only a person can answer an offer, and only at a terminal.
         if (json or !try std.Io.File.stdin().isTty(io) or !try std.Io.File.stdout().isTty(io)) return 1;
@@ -906,8 +917,9 @@ fn misuse() u8 {
     return 2;
 }
 
-/// Sends a request to the running executor, or else carries it out.
-fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, json: bool, group: []const u8, env: std.process.Environ) !u8 {
+/// Sends a request to the machine `host`, or to the running executor, or else
+/// carries it out.
+fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, json: bool, group: []const u8, host: ?[]const u8, env: std.process.Environ) !u8 {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -915,6 +927,11 @@ fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, jso
     var screen: Screen = .{ .json = json, .out = &stdout.interface, .view = .{ .a = arena.allocator(), .out = &stdout.interface } };
     if (!json and try isInteractive(io, env, stdout.file)) screen.view.live = .init(arena.allocator(), io, stdout.file, &stdout.interface);
     defer if (screen.view.live) |*live| live.stop();
+    const sink: events.Sink = .{ .io = io, .start = .now(io, .awake), .context = &screen, .send = Screen.send };
+    if (host) |machine| {
+        try engine.openCache(io, std.heap.page_allocator, env);
+        return remote.build(io, arena.allocator(), .{ .host = machine, .group = group, .verbose = options.verbose, .fail_fast = options.fail_fast, .no_link = options.no_link }, &stdout.interface, sink);
+    }
     // A starting server holds the lock before it listens, and won't release
     // it until shutdown. Retry both paths instead of blocking on the lock.
     var waiting = false;
@@ -934,9 +951,11 @@ fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, jso
     defer lock.close(io);
     use_wsl = try windowsActions(env);
     try engine.openCache(io, std.heap.page_allocator, env);
-    var state: State = .{ .jobs = try jobLimit(env), .downloads = try downloadLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
+    const results = env.getAlloc(gpa, "SIX_RESULTS") catch |err| if (err == error.EnvironmentVariableMissing) null else return err;
+    defer if (results) |path| gpa.free(path);
+    var state: State = .{ .jobs = try jobLimit(env), .downloads = try downloadLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa), .results = results };
     defer state.plan_arena.deinit();
-    return @intCast(runLogged(io, gpa, &state, kind, options, group, &stdout.interface, .{ .io = io, .start = .now(io, .awake), .context = &screen, .send = Screen.send }));
+    return @intCast(runLogged(io, gpa, &state, kind, options, group, &stdout.interface, sink));
 }
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
