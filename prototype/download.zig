@@ -256,38 +256,46 @@ pub const Download = struct {
         return pinned;
     }
 
-    /// Follows no redirects, so only the URL's own origin can answer. If it
-    /// refuses, asks again with the login that Git has for it, if any.
+    /// Follows no redirects, so only the URL's own origin can answer. Sends the
+    /// login that Git has for it, if any. A server may refuse an expired login
+    /// even for a public file, so then asks without one.
     fn transfer(self: Download, io: std.Io, a: Allocator, tmp: Str) !void {
         const cwd = std.Io.Dir.cwd();
         try cwd.createDirPath(io, ".out/sources");
         try cwd.deleteTree(io, tmp);
-        const refused = switch (try self.request(io, a, tmp, null)) {
+        const host = loginHost(self.url);
+        if (host) |name| if (try login(io, a, name)) |user| switch (try self.attempt(io, a, tmp, user)) {
             .done => return,
-            .failed => false,
-            .refused => true,
+            .failed => return error.SourceFetchFailed,
+            .refused => forget(io, name),
         };
-        if (refused) if (try login(io, a, self.url)) |user| {
-            if (try self.request(io, a, tmp, user) == .done) return;
-        };
-        return error.SourceFetchFailed;
+        if (try self.attempt(io, a, tmp, null) != .done) return error.SourceFetchFailed;
+    }
+
+    /// Repeats a request that fails, but not one that the server refuses.
+    fn attempt(self: Download, io: std.Io, a: Allocator, tmp: Str, user: ?Str) !Answer {
+        for (0..3) |_| {
+            const answer = try self.request(io, a, tmp, user);
+            if (answer != .failed) return answer;
+            try std.Io.sleep(io, .fromMilliseconds(1000), .awake);
+        }
+        return self.request(io, a, tmp, user);
     }
 
     /// `user` is a curl option, which goes to its standard input because other
     /// users of the machine can read arguments.
-    fn request(self: Download, io: std.Io, a: Allocator, tmp: Str, user: ?Str) !enum { done, refused, failed } {
+    fn request(self: Download, io: std.Io, a: Allocator, tmp: Str, user: ?Str) !Answer {
         const status = try output(io, a, &.{
-            try engine.systemTool(a, "curl"),           "-q",            "-fsSL",
-            "--globoff",                                "--proto",       "=https",
-            "--proto-redir",                            "=https",        "--max-redirs",
-            "0",                                        "--retry",       "3",
-            "--retry-all-errors",                       "--retry-delay", "1",
-            "--connect-timeout",                        "20",            "--speed-limit",
-            "1000",                                     "--speed-time",  "30",
-            "--max-time",                               "600",           "--max-filesize",
-            std.fmt.comptimePrint("{d}", .{max_bytes}), "--write-out",   "%{http_code}",
-            "--config",                                 "-",             "-o",
-            tmp,                                        "--",            self.url,
+            try engine.systemTool(a, "curl"), "-q",                                       "-fsSL",
+            "--globoff",                      "--proto",                                  "=https",
+            "--proto-redir",                  "=https",                                   "--max-redirs",
+            "0",                              "--connect-timeout",                        "20",
+            "--speed-limit",                  "1000",                                     "--speed-time",
+            "30",                             "--max-time",                               "600",
+            "--max-filesize",                 std.fmt.comptimePrint("{d}", .{max_bytes}), "--write-out",
+            "%{http_code}",                   "--config",                                 "-",
+            "-o",                             tmp,                                        "--",
+            self.url,
         }, user orelse "", .inherit) orelse return .failed;
         if (status.ok) return .done;
         // GitHub says 404 for a private repository.
@@ -313,14 +321,41 @@ fn output(io: std.Io, a: Allocator, argv: []const Str, input: Str, stderr: std.p
     return .{ .ok = term == .exited and term.exited == 0, .text = text };
 }
 
-/// The login that Git's credential helpers have for a URL's host, as a line of
-/// curl's configuration. Git must not ask the user, who may not be there.
-fn login(io: std.Io, a: Allocator, url: Str) !?Str {
+const Answer = enum { done, refused, failed };
+
+/// The host whose login a URL needs, or null if its name is odd.
+fn loginHost(url: Str) ?Str {
     const rest = url["https://".len..];
     const authority = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
     for (authority) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, ".-:[]", c) == null) return null;
     // GitHub serves archives from a host of their own, with the same logins.
-    const host = if (std.mem.eql(u8, authority, "codeload.github.com")) "github.com" else authority;
+    return if (std.mem.eql(u8, authority, "codeload.github.com")) "github.com" else authority;
+}
+
+/// What Git answered for each host, so that a build asks once.
+var logins: std.StringHashMapUnmanaged(?Str) = .empty;
+var asking: std.Io.Mutex = .init;
+
+fn login(io: std.Io, a: Allocator, host: Str) !?Str {
+    asking.lockUncancelable(io);
+    defer asking.unlock(io);
+    if (logins.get(host)) |known| return if (known) |user| try a.dupe(u8, user) else null;
+    const found = try askGit(io, a, host);
+    const gpa = std.heap.page_allocator;
+    try logins.put(gpa, try gpa.dupe(u8, host), if (found) |user| try gpa.dupe(u8, user) else null);
+    return found;
+}
+
+/// Asks Git again next time, as the login may have expired.
+fn forget(io: std.Io, host: Str) void {
+    asking.lockUncancelable(io);
+    defer asking.unlock(io);
+    _ = logins.remove(host);
+}
+
+/// The login that Git's credential helpers have for a host, as a line of
+/// curl's configuration. Git must not ask the user, who may not be there.
+fn askGit(io: std.Io, a: Allocator, host: Str) !?Str {
     const found = try output(
         io,
         a,

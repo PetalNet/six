@@ -4,7 +4,7 @@ app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 import pf.Build
 import pf.Pnpm
 
-pnpm_report = Pnpm.workspace({
+pnpm_report = Pnpm.install({
 	name: "//pnpm",
 	group: "pnpm",
 	root: "pnpm",

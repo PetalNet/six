@@ -9,7 +9,7 @@ import pf.Pnpm
 
 node = Node.file("pnpm-lock.yaml", Glibc)
 
-dotdev = Pnpm.workspace({
+dotdev = Pnpm.install({
 	name: "//dotdev",
 	group: "dotdev",
 	root: "",

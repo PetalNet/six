@@ -72,32 +72,36 @@ walks up to the nearest one, stopping at a Git or `.out` boundary.
 
 In a repository whose `package.json` pins pnpm 9, 10, 11 or 12 in
 `packageManager`, add this `plan.roc`. It installs with that pnpm, builds each
-member's `build` script as a cached action, then runs the root's `test` script:
+package, then runs the root's `test` script:
 
 ```roc
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
-import pf.Build
 import pf.Node
 import pf.Pnpm
 
-tests = Pnpm.workspace({
-	name: "//app",
-	group: "app",
-	root: "",
-	node: Node.file(".nvmrc", Musl),
-	pins: "",
-	config: ["pnpm-workspace.yaml"],
-	sources: [],
-	scripts: ["build"],
-	outputs: ["dist"],
-	env: [],
-}).and_then(|workspace| Pnpm.run(workspace, { name: "//app:test", group: "app", member: ".", args: ["test"], modules: Shared, sources: [], inputs: [], outputs: [] }))
+build = Pnpm.script("build", { writes: ["dist"] })
 
-plan = [Build.target({ name: "//test", group: "runtime", outputs: ["log"] }, tests)]
+test = Pnpm.script("test", { needs: [build], reads: ["tsconfig.json"] })
+
+plan = Pnpm.workspace({
+	node: Node.file(".nvmrc", Musl),
+	root: [test],
+	each_package: [build],
+})
 ```
 
-Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
+Each script is an action with its own sandbox and cache entry. It sees the packages
+it can use, the files in `reads`, and what the scripts in `needs` wrote. A script in
+`each_package` runs after all of those in the packages that its own package uses.
+`writes` lists the paths to keep, relative to where the script runs, so a script
+that needs another only sees what that one declares.
+
+`six build test` runs one script and what it needs, and `six build` runs them all.
+[`Pnpm.workspace`](platform/Pnpm.roc) has a few more settings with defaults.
+`Pnpm.install` gives a plan more control, such as over a script's arguments.
+
+Set `config: []` if the repository has no `pnpm-workspace.yaml`, and add
 `.out/` to `.gitignore`. Then `six build` runs it. [How pnpm plans
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
@@ -418,8 +422,8 @@ Six has no notion of a registry here. `Cargo.unit_graph` reads `Cargo.lock` with
 crates.io entry's name, version and checksum into a fetch. It mounts the crates,
 and Cargo's own action links them into the layout that `cargo vendor` writes. Git dependencies and other registries are refused.
 
-If a server answers 401, 403 or 404, Six asks `git credential` for a login to that
-host and tries once more. Whatever Git is set up with works, such as `gh auth
+Six asks `git credential` once for a login to each host, and sends it if there is
+one. If the server refuses that login, Six tries once without it. Whatever Git is set up with works, such as `gh auth
 setup-git`, a keychain or a token file, and Git never prompts. A login for
 `github.com` also covers the archives on `codeload.github.com`. No action sees the
 login, no key or log holds it, and the file must still match its digest.
@@ -475,13 +479,13 @@ A Zig program that links a Rust library names the system libraries `c` and
 
 ### A plan can install and build a pnpm workspace
 
-[`Pnpm.workspace`](platform/Pnpm.roc) runs the pnpm that `packageManager` pins.
+[`Pnpm.install`](platform/Pnpm.roc) runs the pnpm that `packageManager` pins.
 Six downloads pnpm and each tarball in `pnpm-lock.yaml`, checks them against
 their hashes, and serves them to `pnpm install --frozen-lockfile` inside the
 sandbox, which has no network. pnpm itself lays out `node_modules`:
 
 ```roc
-report = Pnpm.workspace({
+report = Pnpm.install({
 	name: "//pnpm",
 	group: "pnpm",
 	root: "examples/pnpm",
@@ -523,12 +527,12 @@ another npm registry. List `.npmrc` or `pnpm-workspace.yaml` in `config` if it n
 registries, and add each server but npm's to the plan:
 
 ```roc
-Pnpm.workspace({ ... }).with_origins(["https://npm.jsr.io", "https://codeload.github.com"])
+Pnpm.install({ ... }).with_origins(["https://npm.jsr.io", "https://codeload.github.com"])
 ```
 
 A server must send the file itself, because Six follows no redirects. A `github:`
-dependency works, as pnpm locks it to an archive. If a server refuses, Six asks again
-with the login that [Git has for it](#a-plan-can-fetch-pinned-files). It does not read
+dependency works, as pnpm locks it to an archive. Six sends the
+login that [Git has for a server](#a-plan-can-fetch-pinned-files), if any. It does not read
 the tokens in `.npmrc`.
 
 If the lockfile says `type: git`, pnpm would clone the repository, as it does for
@@ -554,12 +558,12 @@ scripts, so Six runs none for it. The workspace's own hooks, such as `prepare`, 
 not run during the install. Name them in `scripts`, or call them with `Pnpm.run`.
 
 A script that downloads a native module fails, unless the plan supplies the module.
-`Pnpm.workspace_with` gives install scripts environment variables and inputs. For
+`Pnpm.install_with` gives install scripts environment variables and inputs. For
 `better-sqlite3` 12, that is the variable `npm_config_better_sqlite3_local_prebuilds`
 and a directory with an archive that Six built:
 
 ```roc
-petalnet = sqlite.and_then(|built| Pnpm.workspace_with({ ... }, {
+petalnet = sqlite.and_then(|built| Pnpm.install_with({ ... }, {
 	env: [{ name: "npm_config_better_sqlite3_local_prebuilds", value: Build.input_path("prebuilds") }],
 	inputs: [Build.artifact(built, "prebuilds", "prebuilds")],
 }))

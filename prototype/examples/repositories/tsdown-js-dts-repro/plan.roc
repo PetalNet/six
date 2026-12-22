@@ -6,7 +6,7 @@ app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 import pf.Build
 import pf.Pnpm
 
-repro = Pnpm.workspace({
+repro = Pnpm.install({
 	name: "//repro",
 	group: "repro",
 	root: "",

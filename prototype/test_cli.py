@@ -109,7 +109,7 @@ class Six(unittest.TestCase):
             def do_GET(self):
                 requests.append(self.path)
                 sent = self.headers.get('Authorization')
-                if self.path not in files or self.path.startswith('/private/') and sent != login:
+                if self.path not in files or sent not in (None, login) or self.path.startswith('/private/') and sent != login:
                     self.send_error(404)
                     return
                 payload = files[self.path]
@@ -1004,7 +1004,7 @@ fi
             import pf.Node
             import pf.Pnpm
 
-            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: Node.release("24.24.0", Musl), pins: "pnpm.pins", config: [".npmrc", "pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] }).with_origins(["https://npm.jsr.io", "https://codeload.github.com", "https://registry.yarnpkg.com"])
+            app_ = Pnpm.install({ name: "//app", group: "app", root: "", node: Node.release("24.24.0", Musl), pins: "pnpm.pins", config: [".npmrc", "pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] }).with_origins(["https://npm.jsr.io", "https://codeload.github.com", "https://registry.yarnpkg.com"])
 
             plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
             """)
@@ -1145,7 +1145,7 @@ fi
             import pf.Node
             import pf.Pnpm
 
-            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: NODE, pins: "", config: [], sources: [], scripts: [], outputs: [], env: [] })
+            app_ = Pnpm.install({ name: "//app", group: "app", root: "", node: NODE, pins: "", config: [], sources: [], scripts: [], outputs: [], env: [] })
 
             plan = [Build.target({ name: "//version", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:version", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
             """)
@@ -1199,6 +1199,52 @@ fi
         (repo / 'plan.roc').write_text(plan.replace('NODE', 'Node.release("24.10.0", Musl)'))
         self.assertIn("pnpm-lock.yaml pins Node 24.9.0, but the plan's Node is 24.10.0", self.cli('build', cwd=repo, code=1))
 
+    def test_pnpm_script_objects(self):
+        # Scripts say what they need, and the workspace says where they run.
+        repo = self.work / 'objects'
+        shutil.copytree(ROOT / 'examples/pnpm', repo)
+
+        def scripts(path, scripts):
+            manifest = json.loads((repo / path).read_text())
+            (repo / path).write_text(json.dumps(manifest | {'scripts': scripts}))
+
+        scripts('greeting/package.json', {'typegen': 'echo kind > src/kind.txt', 'build': 'test -f src/kind.txt && mkdir -p dist && cp src/index.js dist'})
+        scripts('app/package.json', {'build': 'mkdir -p dist && node src/build.js > dist/main.js'})
+        scripts('package.json', {'bundle': 'mkdir out && cat greeting/src/kind.txt notes.txt > out/all.txt && node app/dist/main.js >> out/all.txt', 'check': 'cat out/all.txt && test ! -e notes.txt'})
+        (repo / 'notes.txt').write_text('notes\n')
+        plan = textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Pnpm
+
+            typegen = Pnpm.script("typegen", { writes: ["src/kind.txt"] })
+
+            build = Pnpm.script("build", { needs: [typegen], writes: ["dist"] })
+
+            bundle = Pnpm.script("bundle", { needs: [build], reads: ["notes.txt"], writes: ["out"] })
+
+            check = Pnpm.script("check", { needs: [bundle] })
+
+            plan = Pnpm.workspace({ node: Build.ready("node.lock"), root: [bundle, check], each_package: [typegen, build] })
+            """)
+        (repo / 'plan.roc').write_text(plan)
+
+        def build(name):
+            log = self.cli('build', name, cwd=repo)
+            return log, set(re.findall(r'^building //workspace/(\S+)', log, re.M))
+
+        log, ran = build('check')
+        self.assertTrue((repo / log.split('artifact //workspace/.:run:check/log: ')[1].splitlines()[0]).read_text().endswith('kind\nnotes\nHello, pnpm! 3 is odd.\n'))
+        self.assertIn('greeting:run:typegen', ran)
+        self.assertEqual(build('check')[1], set())
+        (repo / 'notes.txt').write_text('edited\n')
+        self.assertEqual(build('check')[1], {'.:run:bundle', '.:run:check'})
+        self.assertEqual(build('build')[1], set())
+        for old, new, message in [('[typegen, build]', '[build]', 'needs typegen, which the workspace does not list'), ('Pnpm.script("typegen"', 'Pnpm.script("typgen"', 'lists the script typgen, but no package has it')]:
+            (repo / 'plan.roc').write_text(plan.replace(old, new))
+            self.assertIn(message, self.cli('build', 'check', cwd=repo, code=1))
+
     def test_pnpm_install_scripts(self):
         # Only packages that the workspace lists run install scripts, without a
         # network, but with what the plan gives them.
@@ -1246,7 +1292,7 @@ fi
             import pf.Node
             import pf.Pnpm
 
-            app_ = Pnpm.workspace_with(
+            app_ = Pnpm.install_with(
                 { name: "//app", group: "app", root: "", node: Node.release("24.9.0", Musl), pins: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] },
                 { env: [{ name: "npm_config_listed_module", value: Build.input_path("given/module") }], inputs: [Build.text(" with a module", "given/module")] },
             )
@@ -1606,7 +1652,7 @@ fi
             import pf.Build
             import pf.Pnpm
 
-            all = Pnpm.workspace({
+            all = Pnpm.install({
                 name: "//local",
                 group: "x",
                 root: "",
@@ -1750,10 +1796,10 @@ fi
             self.assertFalse((self.out / f'sources/{good}-1').exists())
 
     def test_private_downloads(self):
-        # Git's login for the host goes only to a server that refuses to do without.
+        # Git's login for a host goes with each request, and Six asks Git once.
         user, password = 'me', 'to"k\\en'
         basic = 'Basic ' + base64.b64encode(f'{user}:{password}'.encode()).decode()
-        files = {'/private/data.txt': b'secret', '/open.txt': b'open'}
+        files = {'/private/data.txt': b'secret', '/private/more.txt': b'more', '/open.txt': b'open'}
         server, env, base, requests = self.https(files, basic)
         helper = self.work / 'helper'
         config = self.work / 'gitconfig'
@@ -1765,26 +1811,31 @@ fi
             helper.write_text(f"#!/bin/sh\necho \"$1\" >>{asked}\ncat <<'END'\nusername={user}\npassword={password}\nEND\n")
             helper.chmod(0o755)
 
-        def plan(path):
+        def plan(*paths):
             self.plan.write_text(textwrap.dedent("""\
                 app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
                 import pf.Build
 
-                plan = [Build.fetch({ name: "//file", group: "file", url: "URL", digest: Sha256("DIGEST"), unpack: File })]
-                """).replace('URL', base + path).replace('DIGEST', hashlib.sha256(files[path]).hexdigest()))
+                plan = [FETCHES]
+                """).replace('FETCHES', ', '.join(
+                f'Build.fetch({{ name: "//file{path}", group: "file", url: "{base}{path}", digest: Sha256("{hashlib.sha256(files[path]).hexdigest()}"), unpack: File }})' for path in paths)))
 
-        write(password)
+        # A refused login does not keep public files from downloading, and a
+        # refusal is not worth repeating.
+        write('wrong')
         plan('/open.txt')
         self.cli('build', 'file', env=env)
-        self.assertFalse(asked.exists())
-        plan('/private/data.txt')
-        write('wrong')
+        self.assertEqual(len(requests), 2)
+        plan('/private/data.txt', '/private/more.txt')
         self.assertIn('SourceFetchFailed', self.cli('build', 'file', env=env, code=1))
+        asked.unlink()
+        requests.clear()
         write(password)
         log = self.cli('build', 'file', env=env)
-        self.assertIn('fetched //file', log)
+        self.assertEqual(log.count('fetched //file'), 2)
         self.assertNotIn(password, log)
+        self.assertEqual((asked.read_text(), len(requests)), ('get\n', 2))
         # Without a login, it fails instead of asking for one.
         shutil.rmtree(self.out / 'sources')
         config.write_text('')

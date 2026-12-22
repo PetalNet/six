@@ -86,7 +86,7 @@ zig_program = Cargo.library_graph({ name: "//interop:text", root: interop, sourc
 
 # The pnpm that package.json pins installs from tarballs that Six downloads,
 # then each member's scripts run as cached actions.
-pnpm_report = Pnpm.workspace({
+pnpm_report = Pnpm.install({
 	name: "//pnpm",
 	group: "pnpm",
 	root: "examples/pnpm",

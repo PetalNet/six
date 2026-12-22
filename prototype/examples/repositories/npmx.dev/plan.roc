@@ -7,7 +7,7 @@ import pf.Build
 import pf.Node
 import pf.Pnpm
 
-npmx = Pnpm.workspace({
+npmx = Pnpm.install({
 	name: "//npmx",
 	group: "npmx",
 	root: "",

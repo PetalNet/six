@@ -9,7 +9,7 @@ import pf.Pnpm
 node = Node.file("pnpm-lock.yaml", Glibc)
 
 petalnet = sqlite.and_then(
-	|built| Pnpm.workspace_with(
+	|built| Pnpm.install_with(
 		{
 			name: "//petalnet",
 			group: "petalnet",

@@ -6,7 +6,7 @@ import pf.Build
 import pf.Node
 import pf.Pnpm
 
-resume = Pnpm.workspace({
+resume = Pnpm.install({
 	name: "//resume",
 	group: "resume",
 	root: "",
