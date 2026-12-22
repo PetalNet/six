@@ -956,6 +956,15 @@ fi
                 (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', f'Node.release("24", {libc})'))
                 if version == '12.30.1' and libc == 'Musl':
                     self.assertIn(f'pnpm-lock.yaml does not pin @pnpm/exe.linux-{cpu}-musl@12.30.1', build(six, 1))
+                    # `pmOnFail: ignore` leaves pnpm out of the lockfile, so a file of pins has it.
+                    unpinned = (repo / 'plan.roc').read_text()
+                    (repo / 'plan.roc').write_text(unpinned.replace('pins: ""', 'pins: "pnpm.pins"'))
+                    workspace = (repo / 'pnpm-workspace.yaml').read_text()
+                    (repo / 'pnpm-workspace.yaml').write_text(workspace + 'pmOnFail: ignore\n')
+                    subprocess.run([six, 'pin', 'pnpm.pins'], cwd=repo, check=True, capture_output=True, timeout=900)
+                    self.assertIn(f'/@pnpm/exe.linux-{cpu}-musl/-/', (repo / 'pnpm.pins').read_text())
+                    (repo / 'plan.roc').write_text(unpinned)
+                    (repo / 'pnpm-workspace.yaml').write_text(workspace)
                     (repo / 'pnpm-lock.yaml').write_text(PNPM_12_PIN + locked)
                 path = build(six).split('artifact //pnpm:start/log: ')[1].splitlines()[0]
                 self.assertEqual((repo / path).read_text(), f'Hello, pnpm! 3 is odd.\n{cpu}\nwatcher-linux-{cpu}-{libc.lower()}\n')

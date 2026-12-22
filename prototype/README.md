@@ -102,8 +102,8 @@ Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
-[examples/repositories](examples/repositories) holds complete plans for six public
-repositories: a 20-member workspace, a single package, a Nuxt site's command-line tool
+[examples/repositories](examples/repositories) holds complete plans for seven public
+repositories: a 32-project monorepo of web apps, a 20-member workspace, a single package, a Nuxt site's command-line tool
 and the specs that use its packages from JSR, an Elm site whose packages run install
 scripts, a Dart command-line tool, and packages for Flutter.
 
@@ -521,7 +521,7 @@ them in `scripts`, or call them with `Pnpm.run`.
 pnpm 11 needs Node 22.13 or later. The x86-64 `node.lock` that Six carries is
 older, so name a release with `Node.release` or `Node.file`. pnpm 12 is a native
 executable, and Six takes its hash from the lockfile, where `pnpm install`
-records it. Packages always go in `node_modules`, even if the project sets
+records it, or from `pins` if the workspace sets `pmOnFail: ignore`. Packages always go in `node_modules`, even if the project sets
 `enableGlobalVirtualStore`. pnpm 11 and 12 also check each locked package's age and
 publisher against the registry. Six turns those checks off, because the sandbox
 has no network, so run `pnpm install` with them on when the lockfile changes.

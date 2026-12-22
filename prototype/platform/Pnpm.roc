@@ -432,9 +432,14 @@ pinned_pnpm = |manifest, tools, platform_name, sources| {
 	} else if major == "12" {
 		# The pnpm package only finds a native executable, which has its own.
 		executable = "@pnpm/exe.linux-${platform_name.replace_each(" glibc", "").replace_each(" ", "-")}"
+		described = |tarball| { tarball, command: |directory| ["${directory}/pnpm"], flags: newer }
 		match locked(executable) {
-			Ok(tarball) => Ok({ tarball, command: |directory| ["${directory}/pnpm"], flags: newer })
-			Err(_) => Err("pnpm-lock.yaml does not pin ${executable}@${version}; run `pnpm install` with pnpm ${version} and commit the lockfile")
+			Ok(tarball) => Ok(described(tarball))
+			# A lockfile lacks them if the workspace sets `pmOnFail: ignore`.
+			Err(_) => match in_registry(executable, version, "", sources) {
+				Ok(tarball) => Ok(described(tarball))
+				Err(_) => Err("pnpm-lock.yaml does not pin ${executable}@${version}. Run `pnpm install` with pnpm ${version} and commit the lockfile. If the workspace sets `pmOnFail: ignore`, name a file in the plan's `pins` instead, such as pnpm.pins, and run `six pin` with it.")
+			}
 		}
 	} else {
 		described = |tarball| {
