@@ -125,7 +125,7 @@ host_object = glue.and_then(
 	|abi| bootstrap(
 		"host-object",
 		["/zig", "build-obj", "host.zig", "-fPIC", "-fcompiler-rt", "-femit-bin=/tmp/out/host.o"].concat(zig_flags),
-		sources(["host.zig", "engine.zig", "download.zig", "patch.zig"]).concat([Build.artifact(abi, "roc_platform_abi.zig", ".out/roc_platform_abi.zig")]),
+		sources(["host.zig", "engine.zig", "download.zig"]).concat([Build.artifact(abi, "roc_platform_abi.zig", ".out/roc_platform_abi.zig")]),
 		"host.o",
 	),
 )
@@ -145,7 +145,7 @@ executor = host.and_then(
 		"executor",
 		["/zig", "build-exe", "executor.zig", "-femit-bin=/tmp/out/six"].concat(zig_flags),
 		platform_files.append(Build.artifact(library, "libhost.a", "platform/targets/x64musl/libhost.a")).concat(
-			sources(["executor.zig", "engine.zig", "packages.zig", "download.zig", "pnpm.zig", "patch.zig", "packlist.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "bootstrap-riscv64.lock", "toolchain.lock", "windows-x86_64.lock", "windows-aarch64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
+			sources(["executor.zig", "engine.zig", "packages.zig", "download.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "bootstrap-riscv64.lock", "toolchain.lock", "windows-x86_64.lock", "windows-aarch64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
 		),
 		"six",
 	),

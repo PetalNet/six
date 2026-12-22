@@ -75,157 +75,6 @@ identical sources produce the same action keys in every clone. `six fetch`
 fills the toolchain and source caches; `six package --frozen` never downloads
 and asks for `six fetch` when a toolchain is missing.
 
-### Adopt a pnpm project
-
-In a repository with `package.json` and a pnpm 9 or 10 `pnpm-lock.yaml`:
-
-```sh
-six import pnpm        # writes six.json, node.lock and .gitignore
-six lock               # fetches and verifies every tarball
-six package --locked   # runs the build script
-six run lint --locked  # runs any other package.json script
-```
-
-The import sets `"pnpm": "pnpm-lock.yaml"` in the root package's `six.json`.
-Whenever Six loads that package, it reads the lockfile and turns each locked
-package into a download pinned by its npm `integrity`, unpacked at
-`node_modules/.pnpm/<id>/node_modules/<name>` as pnpm would, and each
-dependency edge into a link. The sandbox creates those symlinks, so Node
-resolves every package's dependencies from its real path, exactly as with
-pnpm's isolated layout. Each importer's `node_modules/.bin` holds a shim for
-every executable its direct dependencies declare in `package.json`. Each
-store entry's `node_modules/.bin` holds the executables of its dependencies
-other than `link:` ones, and its own when it is a `file:` directory or when
-`packageManager` pins pnpm 12 or later or pins nothing. As with
-pnpm, the shim runs the target through the interpreter its `#!` line names,
-or `node` for JavaScript without one, so the target needs no execute bit.
-Hoisting follows `hoist`, `hoistPattern`, `publicHoistPattern`,
-`shamefullyHoist` and `hoistWorkspacePackages` from `pnpm-workspace.yaml` or
-`.npmrc`, linking packages into `node_modules/.pnpm/node_modules` or the root
-`node_modules` in pnpm's order. Six refuses a `nodeLinker` other than
-`isolated` and a custom `virtualStoreDir`.
-Optional
-packages for other platforms are dropped; actions run on Linux x86-64 with
-the C library of the Node build `node.lock` pins, musl by default.
-
-Some native packages, such as `@duckdb/node-api` 1.x, publish only glibc
-builds, which fail to load on musl with "Error loading shared library
-ld-linux-x86-64.so.2". `six import pnpm --glibc` writes `node.lock` from
-`node-glibc.lock` instead: the official Node build with glibc, libgcc and
-libstdc++ from pinned Arch Linux packages, and busybox, so no host library
-reaches the sandbox. Optional packages then follow glibc, and every action
-keys apart from its musl counterpart. An existing `node.lock` decides the C
-library; remove it to switch.
-
-On an ARM64 Linux host, or ARM64 WSL2, actions run ARM64 Node from
-`node-aarch64.lock`, which the import writes beside `node.lock` for the same
-C library. It copies Six's `node-aarch64.lock` (Node 22.21.1, the first musl
-build of Node 22 for ARM64) or `node-glibc-aarch64.lock` (Node 22.12.0 with
-glibc 2.36, libgcc and libstdc++ from pinned Debian 12 packages). Any toolchain lock
-`NAME.lock` has an ARM64 sibling `NAME-aarch64.lock`, and an x86-64 Node lock
-without one fails on ARM64. The layout then
-picks ARM64 native packages, and `six lock` records them in `six.lock` beside
-the x86-64 downloads when they differ, so one `six.lock` serves both hosts and
-x86-64 keys stay as they were. A `six.lock` without ARM64 entries needs
-`six lock` once before an ARM64 host can use it. The lockfile stays the source of truth: after `pnpm add` or
-`pnpm update`, run `six lock`, and `--locked` rejects a lockfile that changed
-since.
-
-Without a `six.json`, the import starts a root package from `package.json`.
-The `build` script becomes the build recipe, and its `dist` directory becomes
-the result. Every other script becomes a task whose result is its standard
-output. Scripts run with busybox `sh`, `node_modules/.bin` on `PATH`, and every
-top-level entry as a source except `.git`, `dist`, names `.gitignore` lists,
-and Six's own files. When
-`.nvmrc` or `.node-version` names an exact version, `node.lock` pins that Node
-release from `unofficial-builds.nodejs.org`, or `nodejs.org` with `--glibc`,
-by its published SHA-256.
-
-A recipe's `"output"` names a directory, such as `dist`, that the tool writes
-in place of copying it from the sources. Six publishes it as the result and
-never touches the checkout's copy.
-
-When `packageManager` pins pnpm with a hash, as in
-`"pnpm@10.27.0+sha512.<hex>"`, that pnpm tarball is mounted and linked into
-`node_modules/.bin`, so tools such as turbo can run member scripts through it.
-The import sets `pnpm_config_verify_deps_before_run=false`, because Six
-installs `node_modules` and pnpm must not reinstall it.
-
-In a pnpm workspace, the import lays out every importer's `node_modules`, links
-`workspace:` dependencies to the other member's directory, and lists those
-`node_modules` directories under `ignore` so a local install never leaks in.
-
-Each workspace member with a `build` script also becomes its own cached
-package, named after its npm name, such as `eslint-deputy-config` for
-`@eslint-deputy/config`. Its action runs in the member's directory: first
-the same-package scripts that `turbo.json`'s `build` task depends on, such as
-`typegen`, then `build`. Its `dist` is the result. Its sources are the
-workspace's top-level files, the dependency store and the directories of the
-members it reaches through `workspace:` links. Each built member among them
-is a dependency whose result mounts at that member's `dist`. The root package
-depends on every built member, so `six package` and every `six run` task see
-each `dist` in place, never the checkout's. Editing one member rebuilds it and
-the members downstream of it; the rest stay cached.
-
-A member also publishes what those earlier scripts write elsewhere in its
-directory, and every action that sees the member's directory gets those files
-in place. When `turbo.json` lists `outputs` for such a task, as in
-`"typegen": {"outputs": ["src/typegen.d.ts"]}`, those paths are published;
-they must stay inside the member and not name `dist` or `node_modules`.
-Without `outputs`, the member publishes the `.d.ts` files the action creates
-or changes, outside `dist` and `node_modules`. Checkout copies never become
-inputs: not declared outputs, not a built member's `dist`, and not `.d.ts`
-files in any member that `.gitignore` covers. A stale checkout therefore
-shares cache entries with a clean clone.
-
-Two repositories show the result from a fresh clone, with no edits after
-`six import pnpm`:
-
-- `lishaduck/tsdown-js-dts-repro`: the build fails on the same ATTW
-  resolution error that native `tsdown` reports, which is the bug the
-  repository reproduces. With `tsdown --no-attw`, `dist` matches the native
-  build byte for byte, using Rolldown's native musl binding from its tarball.
-- `lishaduck/deputy`: 20 importers become 561 tarballs and 1,194 links, and
-  13 members become cached packages, on Node 25.2.1 from `.nvmrc`.
-  `six run typecheck` builds them in dependency order, then runs `tsc -b`
-  against their `dist` and generated `src/typegen.d.ts` with no errors.
-  Editing `define-config` rebuilds it and its 11 dependents while `typegen`
-  stays cached, and editing `html` rebuilds only `html`. With a stale `dist`
-  and `typegen.d.ts` in every member, every action is a cache hit.
-  `six run prepare` still runs `turbo run typegen build` in one action, and
-  all 24 turbo tasks succeed.
-
-The import never runs install scripts. Tarballs come from `registry.npmjs.org`
-unless the lockfile records a `tarball` URL.
-
-Local dependencies resolve as pnpm resolves them, at any depth. A `link:`
-dependency is a symlink to its directory. A `file:` directory is copied into
-the store with the files pnpm packs: `files`, else `.npmignore` or
-`.gitignore`, with negations, `**`, classes, braces, brace ranges such as
-`{1..3}`, extended globs such as `@(a|b)` and `!(x)`, and the ignore files of
-nested directories. pnpm 10 picks them as npm-packlist 5.1.3 does and drops
-every symlink. pnpm 11 uses npm-packlist 10's rules, which differ in how
-anchored patterns reach directories and how `files` negations apply, and keep
-each symlink that resolves to a file inside the directory, as a relative link.
-pnpm 12 ports those rules, but its globs also match an empty path segment, so
-`src/!(x)` leaves out all of `src`. Six follows the pnpm that `packageManager`
-pins, or pnpm 12 without a pin. Like pnpm in a fresh checkout,
-`bundleDependencies` adds nothing when the directory has no `node_modules`;
-Six refuses bundled packages a local install put there. A `file:` tarball is pinned
-by the lockfile's integrity like a download, and Six fails with "run pnpm
-install" once the file no longer matches. Each workspace member's action sees
-only the local directories its dependencies reach, so editing one rebuilds the
-members that use it. Paths outside the workspace are refused.
-
-`pnpm patch` output applies as pnpm applies it. Six reads each patched
-release's hash from `patchedDependencies` and its file from the lockfile
-(pnpm 9), `pnpm-workspace.yaml`, or `package.json`'s `pnpm` field, checks the
-file's SHA-256 against the lockfile, and applies the git-style diff to the
-unpacked tarball before any action sees it. The patched tree has its own cache
-entry. A patch edited since `pnpm install` fails with `PatchChecksumMismatch`,
-and one that no longer applies fails with `PatchDoesNotApply`; Six refuses
-rename, copy and binary patches.
-
 `six add NAME@VERSION` adds a direct dependency to the local workspace root
 package. The release must be available in the workspace or its pinned registry.
 For example, in `prototype/`, `six add world@^0.2.0` makes `world` available
@@ -233,6 +82,50 @@ to `welcome` directly. Six resolves and runs discovery before writing the
 manifest and refreshing the entire lockfile. `six update` refreshes the same
 graph without editing the manifest, just like `six lock`. Neither command
 changes the registry digest.
+
+### Adopt a pnpm project
+
+In a repository whose `package.json` pins pnpm 9 or 10 in `packageManager`, add
+this `plan.roc`. It installs with that pnpm, builds each member's `build` script
+as a cached action, then runs the root's `test` script:
+
+```roc
+app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+import pf.Build
+import pf.Pnpm
+
+tests = Pnpm.workspace({
+	name: "//app",
+	group: "app",
+	root: "",
+	node: "node.lock",
+	integrity: "",
+	config: ["pnpm-workspace.yaml"],
+	sources: [],
+	scripts: ["build"],
+	outputs: ["dist"],
+	env: [],
+}).and_then(|workspace| Pnpm.run(workspace, { name: "//app:test", group: "app", member: ".", args: ["test"], sources: [], outputs: [] }))
+
+plan = [Build.target({ name: "//test", group: "runtime", outputs: ["log"] }, tests)]
+```
+
+Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
+`.out/` to `.gitignore`. Then `six build` runs it. [How pnpm plans
+work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
+sees.
+
+`node.lock` means Six's own Node 22.12.0 with musl. Some native packages, such as
+`@duckdb/node-api` 1.x, publish only glibc builds; `node-glibc.lock` runs the
+official Node with glibc from pinned Arch Linux packages. Either way, pnpm
+installs the native packages for that C library and CPU.
+
+To use another Node release, commit a `node.lock`: copy
+[Six's](node.lock) and replace its first line with the SHA-256 and URL of that
+release's tarball. The checksums are in `SHASUMS256.txt` beside each release at
+`unofficial-builds.nodejs.org`, or at `nodejs.org` for `node-glibc.lock`. ARM64
+hosts read the same change from [`node-aarch64.lock`](node-aarch64.lock).
 
 ## Run Windows tools natively
 
@@ -279,19 +172,18 @@ same Linux output as on Linux and shares its cache entries. Roc plans and the
 server require Linux.
 
 A Windows drive records no execute bits, and WSL may report its files as
-0644, so Six marks files executable inside the sandbox itself: its
-`node_modules/.bin` shims; entries an npm tarball packs with the execute bit,
-such as turbo's native binary; and copied files git tracks as executable,
+0644, so Six marks files executable inside the sandbox itself: entries a
+tarball packs with the execute bit, and copied files git tracks as executable,
 such as `./scripts/typegen.ts`. Six reads those modes from `.git/index`
 directly, so it needs no Git installation, and the same commit keys the same
 actions as on Linux. Outside a Git checkout, or for untracked files, a file is
 executable when it starts with `#!`. Six
-passes bwrap's options through a file, since a pnpm layout's mounts exceed
+passes bwrap's options through a file, since a large graph's mounts exceed
 Windows' 32,767-character command line, and removes each action's input
 copies from inside WSL, so Windows never handles the Linux symlinks bwrap
-leaves there. A layout's links and `.bin` shims reach the sandbox as one
-directory rather than one bwrap option each, since bwrap accepts at most 9000
-arguments; on Windows, WSL unpacks them from a tar into its own `/tmp`.
+leaves there. Links reach the sandbox as one directory rather than one bwrap
+option each, since bwrap accepts at most 9000 arguments; on Windows, WSL unpacks
+them from a tar into its own `/tmp`.
 
 Use a local drive accessible to WSL2. In the default distribution, install
 the Linux prerequisites above and enable unprivileged user namespaces for

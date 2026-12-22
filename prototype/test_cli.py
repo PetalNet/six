@@ -295,647 +295,6 @@ class Six(unittest.TestCase):
             (project / 'six.json').write_text(json.dumps(manifest))
             self.assertIn('InvalidChecksum', self.cli('package', cwd=project, env=env, code=1))
 
-    def test_pnpm_import(self):
-        def tarball(files):
-            data = io.BytesIO()
-            with tarfile.open(fileobj=data, mode='w:gz') as tar:
-                for name, body in files.items():
-                    info = tarfile.TarInfo('package/' + name)
-                    info.size = len(body)
-                    tar.addfile(info, io.BytesIO(body))
-            return data.getvalue()
-
-        files = {}
-        _, env, base, _ = self.https(files)
-        releases = {'a@1.0.0': 'a', '@s/b@2.0.0': 'b', 'c-musl@1.0.0': 'musl', 'c-glibc@1.0.0': 'glibc', 'win@1.0.0': 'win'}
-        meta = {'c-musl@1.0.0': "\n    libc: [musl]", 'c-glibc@1.0.0': "\n    libc: [glibc]", 'win@1.0.0': "\n    os: [win32]\n    cpu: ['!arm']",
-                'a@1.0.0': "\n    hasBin: true", '@s/b@2.0.0': "\n    hasBin: true"}
-        # Executables: a map with names that must not escape, and a bare string.
-        bins = {'a@1.0.0': {'package.json': json.dumps({'name': 'a', 'bin': {'a-cli': 'bin/cli.js', '../up': 'bin/cli.js', 'out': '../../../x'}}).encode(),
-                            'bin/cli.js': b'#!/usr/bin/env node\nconsole.log(1)\n'},
-                '@s/b@2.0.0': {'package.json': json.dumps({'name': '@s/b', 'bin': './b.js'}).encode(), 'b.js': b'console.log(2)\n'}}
-        packages = []
-        for release, text in releases.items():
-            url = f'/{release.replace("/", "+")}.tgz'
-            files[url] = tarball({'index.txt': text.encode(), './extra/./note.txt': b'dot components\n', **bins.get(release, {})})
-            sri = 'sha512-' + base64.b64encode(hashlib.sha512(files[url]).digest()).decode()
-            packages.append(f"  '{release}':\n    resolution: {{integrity: {sri}, tarball: {base}{url}}}{meta.get(release, '')}\n")
-        lock = textwrap.dedent("""\
-            lockfileVersion: '9.0'
-
-            settings:
-              autoInstallPeers: true
-
-            importers:
-
-              .:
-                dependencies:
-                  a:
-                    specifier: ^1.0.0
-                    version: 1.0.0(@s/b@2.0.0)
-                  bee:
-                    specifier: npm:@s/b@^2
-                    version: '@s/b@2.0.0'
-                optionalDependencies:
-                  win:
-                    specifier: ^1.0.0
-                    version: 1.0.0
-
-              packages/web:
-                dependencies:
-                  a:
-                    specifier: ^1.0.0
-                    version: 1.0.0(@s/b@2.0.0)
-                  lib:
-                    specifier: workspace:*
-                    version: link:../lib
-
-            packages:
-
-            """) + '\n'.join(packages) + textwrap.dedent("""
-            snapshots:
-
-              a@1.0.0(@s/b@2.0.0):
-                dependencies:
-                  '@s/b': 2.0.0
-                optionalDependencies:
-                  c-glibc: 1.0.0
-                  c-musl: 1.0.0
-                transitivePeerDependencies:
-                  - supports-color
-
-              '@s/b@2.0.0': {}
-
-              c-glibc@1.0.0: {}
-
-              c-musl@1.0.0: {}
-
-              win@1.0.0: {}
-            """)
-        project = self.work / 'pnpm'
-        (project / 'packages/web/node_modules').mkdir(parents=True)
-        (project / 'packages/lib').mkdir()
-        (project / 'packages/lib/index.txt').write_text('lib')
-        (project / 'packages/lib/package.json').write_text(json.dumps({'name': 'lib', 'bin': {'lib-tool': 'index.txt'}}))
-        (project / 'packages/web/dist').mkdir()
-        (project / 'packages/web/dist/stale.txt').write_text('local build')
-        # A local install's symlinks are ignored, not read.
-        (project / 'packages/web/node_modules/stale').symlink_to('/etc')
-        subprocess.run(['git', 'init', '-q', project], check=True)
-        (project / 'pnpm-lock.yaml').write_text(lock)
-        (project / 'coverage').mkdir()
-        (project / '.gitignore').write_text('/coverage/\n')
-        (project / 'package.json').write_text(json.dumps({'name': '@me/App', 'version': '1.2.3', 'scripts': {'build': 'tsdown', 'lint': 'eslint .'}}))
-        self.assertIn('six.json now reads pnpm-lock.yaml: 3 npm packages and 8 links', self.cli('import', 'pnpm', cwd=project))
-        manifest = json.loads((project / 'six.json').read_text())
-        self.assertEqual((manifest['name'], manifest['version'], manifest['build']['toolchain'], manifest['pnpm']),
-                         ('me-app', '1.2.3', 'node.lock', 'pnpm-lock.yaml'))
-        sources = ['.gitignore', 'node_modules', 'package.json', 'packages', 'pnpm-lock.yaml']
-        # Scripts run through busybox sh with the dependencies' executables on PATH.
-        env_vars = [{'name': 'HOME', 'value': '/tmp'}, {'name': 'PATH', 'value': '/tmp/work/node_modules/.bin:/usr/local/bin:/usr/bin:/bin'},
-                    {'name': 'pnpm_config_verify_deps_before_run', 'value': 'false'}]
-        self.assertEqual(manifest['build'], {'toolchain': 'node.lock', 'argv': ['/bin/sh', '-c', 'tsdown'], 'sources': sources, 'env': env_vars, 'output': 'dist'})
-        self.assertEqual(manifest['tasks'], {'lint': {'toolchain': 'node.lock', 'argv': ['/bin/sh', '-c', 'eslint .'], 'sources': sources, 'env': env_vars, 'stdout': True}})
-        self.assertEqual((manifest['downloads'], manifest['links']), ([], []))
-        self.assertEqual((project / 'node.lock').read_bytes(), (ROOT / 'node.lock').read_bytes())
-        self.assertEqual((project / '.gitignore').read_text(), '/coverage/\n.out/\n')
-
-        # Resolve the way Node does: a package's dependencies sit beside its real path.
-        (project / 'check.c').write_text(textwrap.dedent("""\
-            #include <stdio.h>
-            #include <stdlib.h>
-            #include <string.h>
-            static void cat(FILE *out, const char *path, size_t hide) {
-              char line[64] = "missing";
-              FILE *f = fopen(path, "r");
-              if (f) {
-                if (!fgets(line, sizeof line, f)) line[0] = 0;
-                line[strcspn(line, "\\n")] = 0;
-                fclose(f);
-              }
-              fprintf(out, "%s: %s\\n", path + hide, line);
-            }
-            #include <sys/stat.h>
-            /* A .bin shim: its mode inside the sandbox and the line that runs the target. */
-            static void shim(FILE *out, const char *path) {
-              char line[256] = "missing";
-              struct stat st;
-              FILE *f = fopen(path, "r");
-              if (f) {
-                if (!fgets(line, sizeof line, f) || !fgets(line, sizeof line, f)) line[0] = 0;
-                line[strcspn(line, "\\n")] = 0;
-                fclose(f);
-              }
-              fprintf(out, "%s: %o %s\\n", path, stat(path, &st) ? 0 : st.st_mode & 0777, line);
-            }
-            int main(int argc, char **argv) {
-              FILE *out = fopen(argc > 1 ? argv[1] : "/tmp/out/result", "w");
-              char real[4096], path[4200];
-              cat(out, "node_modules/a/index.txt", 0);
-              cat(out, "node_modules/bee/index.txt", 0);
-              if (!realpath("node_modules/a", real)) return 1;
-              for (const char **dep = (const char *[]){"@s/b", "c-musl", "c-glibc", 0}; *dep; dep++) {
-                snprintf(path, sizeof path, "%s/../%s/index.txt", real, *dep);
-                cat(out, path, sizeof "/tmp/work/node_modules/.pnpm" - 1);
-              }
-              cat(out, "node_modules/win/index.txt", 0);
-              cat(out, "node_modules/a/extra/note.txt", 0);
-              cat(out, "packages/web/node_modules/a/index.txt", 0);
-              cat(out, "packages/web/node_modules/lib/index.txt", 0);
-              cat(out, "packages/web/node_modules/stale/hostname", 0);
-              for (const char **dep = (const char *[]){"@s/b", "a", "bee", "c-glibc", "c-musl", "lib", "win", 0}; *dep; dep++) {
-                snprintf(path, sizeof path, "node_modules/.pnpm/node_modules/%s/index.txt", *dep);
-                cat(out, path, 0);
-              }
-              shim(out, "node_modules/.bin/a-cli");
-              shim(out, "node_modules/.bin/b");
-              shim(out, "packages/web/node_modules/.bin/a-cli");
-              shim(out, "packages/web/node_modules/.bin/lib-tool");
-              shim(out, "node_modules/.bin/out");
-              cat(out, "packages/web/dist/stale.txt", 0);
-              FILE *beside = fopen("packages/web/written.txt", "w");
-              fprintf(out, "writable copy: %s\\n", beside && fputs("x", beside) >= 0 ? "yes" : "no");
-              return 0;
-            }
-            """))
-        shutil.copy(ROOT / 'bootstrap.lock', project)
-        manifest['build'] = {'toolchain': 'bootstrap.lock', 'sources': ['check.c', 'packages', 'node_modules'],
-                             'env': [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}],
-                             'argv': ['/zig', 'run', '-target', 'x86_64-linux-musl', '-lc', 'check.c']}
-        (project / 'six.json').write_text(json.dumps(manifest))
-        self.cli('lock', cwd=project, env=env)
-        pnpm = 'node_modules/.pnpm/'
-        self.assertEqual([d['path'] for d in json.loads((project / 'six.lock').read_text())['packages'][0]['downloads']], [
-            pnpm + '@s+b@2.0.0/node_modules/@s/b', pnpm + 'a@1.0.0_@s+b@2.0.0/node_modules/a', pnpm + 'c-musl@1.0.0/node_modules/c-musl'])
-        log = self.cli('package', '--frozen', cwd=project)
-        result = project / log.split('artifact me-app@1.2.3/result: ')[1].splitlines()[0]
-        self.assertEqual(result.read_text().splitlines(), [
-            'node_modules/a/index.txt: a', 'node_modules/bee/index.txt: b',
-            '/a@1.0.0_@s+b@2.0.0/node_modules/a/../@s/b/index.txt: b',
-            '/a@1.0.0_@s+b@2.0.0/node_modules/a/../c-musl/index.txt: musl',
-            '/a@1.0.0_@s+b@2.0.0/node_modules/a/../c-glibc/index.txt: missing',
-            'node_modules/win/index.txt: missing', 'node_modules/a/extra/note.txt: dot components',
-            'packages/web/node_modules/a/index.txt: a', 'packages/web/node_modules/lib/index.txt: lib',
-            'packages/web/node_modules/stale/hostname: missing',
-            # Packages other than the root's direct dependencies are hoisted
-            # by their own names.
-            'node_modules/.pnpm/node_modules/@s/b/index.txt: b', 'node_modules/.pnpm/node_modules/a/index.txt: missing',
-            'node_modules/.pnpm/node_modules/bee/index.txt: missing', 'node_modules/.pnpm/node_modules/c-glibc/index.txt: missing',
-            'node_modules/.pnpm/node_modules/c-musl/index.txt: musl', 'node_modules/.pnpm/node_modules/lib/index.txt: missing',
-            'node_modules/.pnpm/node_modules/win/index.txt: missing',
-            # The 0644 targets run through their #! interpreter, or node for bare JavaScript.
-            'node_modules/.bin/a-cli: 755 exec node "$(dirname "$0")/../.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a/bin/cli.js" "$@"',
-            'node_modules/.bin/b: 755 exec node "$(dirname "$0")/../.pnpm/@s+b@2.0.0/node_modules/@s/b/b.js" "$@"',
-            'packages/web/node_modules/.bin/a-cli: 755 exec node "$(dirname "$0")/../../../../node_modules/.pnpm/a@1.0.0_@s+b@2.0.0/node_modules/a/bin/cli.js" "$@"',
-            'packages/web/node_modules/.bin/lib-tool: 755 exec "$(dirname "$0")/../../../lib/index.txt" "$@"',
-            'node_modules/.bin/out: 0 missing',
-            'packages/web/dist/stale.txt: local build', 'writable copy: yes'])
-
-        # An output directory replaces the copied source there and stays out of the checkout.
-        manifest['build']['output'] = 'packages/web/dist'
-        manifest['build']['argv'] = manifest['build']['argv'] + ['--', 'packages/web/dist/report.txt']
-        (project / 'six.json').write_text(json.dumps(manifest))
-        log = self.cli('package', '--frozen', cwd=project)
-        built = project / log.split('artifact me-app@1.2.3/result: ')[1].splitlines()[0]
-        self.assertEqual(os.listdir(built), ['report.txt'])
-        self.assertIn('packages/web/dist/stale.txt: missing', (built / 'report.txt').read_text())
-        self.assertEqual(os.listdir(project / 'packages/web/dist'), ['stale.txt'])
-        del manifest['build']['output']
-        manifest['build']['argv'] = manifest['build']['argv'][:-2]
-        (project / 'six.json').write_text(json.dumps(manifest))
-        self.assertFalse((project / 'packages/web/written.txt').exists())
-
-        # The lockfile stays the source of truth: changing it stales six.lock.
-        self.cli('import', 'pnpm', cwd=project)
-        self.assertEqual(json.loads((project / 'six.json').read_text()), manifest)
-        (project / 'pnpm-lock.yaml').write_text(lock.replace("      c-musl: 1.0.0\n", ""))
-        self.assertIn('StaleLock', self.cli('package', '--locked', cwd=project, code=1))
-        (project / 'pnpm-lock.yaml').write_text(lock.replace("  '@s/b@2.0.0': {}", "  '@s/b@2.0.0':\n    dependencies:\n      x: link:../x"))
-        self.assertIn('UnsupportedPnpmDependency', self.cli('import', 'pnpm', cwd=project, code=1))
-        (project / 'pnpm-lock.yaml').write_text(lock.replace("lockfileVersion: '9.0'", "lockfileVersion: '6.0'"))
-        self.assertIn('UnsupportedPnpmLockVersion', self.cli('import', 'pnpm', cwd=project, code=1))
-
-    def test_pnpm_glibc(self):
-        # A native package built for each CPU and C library, as napi-rs and DuckDB publish them.
-        files = {}
-        _, env, base, _ = self.https(files)
-        packages, lines = {'n@1.0.0': ''}, []
-        for libc in ['musl', 'glibc']:
-            packages[f'n-{libc}@1.0.0'] = f"\n    os: [linux]\n    cpu: [x64]\n    libc: [{libc}]"
-            packages[f'n-arm64-{libc}@1.0.0'] = f"\n    os: [linux]\n    cpu: [arm64]\n    libc: [{libc}]"
-        for release, meta in packages.items():
-            data = io.BytesIO()
-            with tarfile.open(fileobj=data, mode='w:gz') as tar:
-                body = json.dumps({'name': release.split('@')[0], 'version': '1.0.0'}).encode()
-                info = tarfile.TarInfo('package/package.json')
-                info.size = len(body)
-                tar.addfile(info, io.BytesIO(body))
-            files[f'/{release}.tgz'] = data.getvalue()
-            sri = 'sha512-' + base64.b64encode(hashlib.sha512(data.getvalue()).digest()).decode()
-            lines.append(f"  '{release}':\n    resolution: {{integrity: {sri}, tarball: {base}/{release}.tgz}}{meta}\n")
-        lock = textwrap.dedent("""\
-            lockfileVersion: '9.0'
-
-            importers:
-
-              .:
-                dependencies:
-                  n:
-                    specifier: 1.0.0
-                    version: 1.0.0
-
-            packages:
-
-            """) + '\n'.join(lines) + textwrap.dedent("""
-            snapshots:
-
-              n@1.0.0:
-                optionalDependencies:
-                  n-arm64-glibc: 1.0.0
-                  n-arm64-musl: 1.0.0
-                  n-glibc: 1.0.0
-                  n-musl: 1.0.0
-
-              n-arm64-glibc@1.0.0:
-                optional: true
-
-              n-arm64-musl@1.0.0:
-                optional: true
-
-              n-glibc@1.0.0:
-                optional: true
-
-              n-musl@1.0.0:
-                optional: true
-            """)
-        project = self.work / 'glibc'
-        project.mkdir()
-        (project / 'pnpm-lock.yaml').write_text(lock)
-        (project / 'package.json').write_text(json.dumps({'name': 'glibc', 'version': '1.0.0', 'scripts': {'build':
-            'mkdir -p dist && { ls node_modules/.pnpm; node -p "process.report.getReport().header.glibcVersionRuntime"; } > dist/out.txt'}}))
-        subprocess.run(['git', 'init', '-q', project], check=True)
-
-        def result(log):
-            found = re.search(r'^(?:artifact|cache hit) glibc@1.0.0(?:/result)?: (\S+?)(?:/result)?$', log, re.M)
-            return found[1], (project / found[1] / 'result/out.txt').read_text()
-
-        # ARM64 hosts run the same six.lock under qemu-user when it is registered.
-        emulated = EMULATED
-        arm = self.arm64() if emulated else None
-
-        def build(*flags):
-            for name in ['node.lock', 'node-aarch64.lock']:
-                (project / name).unlink(missing_ok=True)
-            self.cli('import', 'pnpm', *flags, cwd=project)
-            self.cli('lock', cwd=project, env=env)
-            entry = json.loads((project / 'six.lock').read_text())['packages'][0]
-            self.assertEqual([[d['path'].split('/')[2] for d in entry[key]] for key in ['downloads', 'aarch64']],
-                             [[f'n-{flags and "glibc" or "musl"}@1.0.0', 'n@1.0.0'], [f'n-arm64-{flags and "glibc" or "musl"}@1.0.0', 'n@1.0.0']])
-            x64 = result(self.cli('package', '--locked', cwd=project, env=env))
-            if not emulated:
-                return x64, None
-            run = subprocess.run([arm, 'package', '--locked'], cwd=project, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
-            self.assertEqual(run.returncode, 0, run.stdout)
-            return x64, result(run.stdout)
-        # The glibc toolchain runs the official Node build on its own pinned
-        # glibc and lays out the glibc package instead of the musl one.
-        glibc, arm_glibc = build('--glibc')
-        for name, embedded in [('node.lock', 'node-glibc.lock'), ('node-aarch64.lock', 'node-glibc-aarch64.lock')]:
-            self.assertEqual((project / name).read_bytes(), (ROOT / embedded).read_bytes())
-        self.assertEqual(glibc[1], 'n-glibc@1.0.0\nn@1.0.0\nnode_modules\n2.44\n')
-        musl, arm_musl = build()
-        for name in ['node.lock', 'node-aarch64.lock']:
-            self.assertEqual((project / name).read_bytes(), (ROOT / name).read_bytes())
-        self.assertEqual(musl[1], 'n-musl@1.0.0\nn@1.0.0\nnode_modules\nundefined\n')
-        self.assertNotEqual(glibc[0], musl[0])
-        if emulated:
-            self.assertEqual(arm_glibc[1], 'n-arm64-glibc@1.0.0\nn@1.0.0\nnode_modules\n2.36\n')
-            self.assertEqual(arm_musl[1], 'n-arm64-musl@1.0.0\nn@1.0.0\nnode_modules\nundefined\n')
-            self.assertEqual(len({glibc[0], musl[0], arm_glibc[0], arm_musl[0]}), 4)
-        # An existing node.lock decides the C library.
-        self.assertIn('node.lock pins Node\'s musl build; remove it to import with --glibc', self.cli('import', 'pnpm', '--glibc', cwd=project, code=1))
-
-    def test_pnpm_patches(self):
-        data = io.BytesIO()
-        with tarfile.open(fileobj=data, mode='w:gz') as tar:
-            for name, body in {'index.txt': b'one\ntwo\nthree\n', 'gone.txt': b'old\n'}.items():
-                info = tarfile.TarInfo('package/' + name)
-                info.size = len(body)
-                tar.addfile(info, io.BytesIO(body))
-        files = {'/p.tgz': data.getvalue()}
-        _, env, base, _ = self.https(files)
-        sri = 'sha512-' + base64.b64encode(hashlib.sha512(files['/p.tgz']).digest()).decode()
-        diff = textwrap.dedent("""\
-            diff --git a/index.txt b/index.txt
-            --- a/index.txt
-            +++ b/index.txt
-            @@ -1,3 +1,3 @@
-             one
-            -two
-            +patched
-             three
-            diff --git a/gone.txt b/gone.txt
-            deleted file mode 100644
-            --- a/gone.txt
-            +++ /dev/null
-            @@ -1 +0,0 @@
-            -old
-            diff --git a/run.sh b/run.sh
-            new file mode 100755
-            --- /dev/null
-            +++ b/run.sh
-            @@ -0,0 +1,2 @@
-            +#!/bin/sh
-            +echo added
-            """)
-        project = self.work / 'patched'
-        (project / 'patches').mkdir(parents=True)
-        subprocess.run(['git', 'init', '-q', project], check=True)
-        (project / 'package.json').write_text(json.dumps({'name': 'pp', 'version': '1.0.0'}))
-
-        def pin(text, entry):
-            (project / 'patches/p@1.0.0.patch').write_text(text)
-            h = hashlib.sha256(text.encode()).hexdigest()
-            (project / 'pnpm-lock.yaml').write_text(textwrap.dedent("""\
-                lockfileVersion: '9.0'
-
-                patchedDependencies:
-                  p@1.0.0:ENTRY
-
-                importers:
-
-                  .:
-                    dependencies:
-                      p:
-                        specifier: 1.0.0
-                        version: 1.0.0(patch_hash=HASH)
-
-                packages:
-
-                  p@1.0.0:
-                    resolution: {integrity: SRI, tarball: BASE/p.tgz}
-
-                snapshots:
-
-                  p@1.0.0(patch_hash=HASH): {}
-                """).replace('ENTRY', entry.format(h=h)).replace('HASH', h).replace('SRI', sri).replace('BASE', base))
-
-        def build():
-            log = self.cli('package', '--locked', cwd=project, env=env)
-            found = re.search(r'^(?:artifact pp@1.0.0/result|cache hit pp@1.0.0): (\S+?)(?:/result)?$', log, re.M)
-            return log, (project / found[1] / 'result').read_text()
-
-        # pnpm 9 records the patch path in the lockfile.
-        pin(diff, "\n    hash: {h}\n    path: patches/p@1.0.0.patch")
-        self.cli('import', 'pnpm', cwd=project)
-        manifest = json.loads((project / 'six.json').read_text())
-        manifest['build']['argv'] = ['/bin/sh', '-c', 'cd node_modules/p && { cat index.txt; ls; ./run.sh; } > /tmp/out/result']
-        (project / 'six.json').write_text(json.dumps(manifest))
-        self.cli('lock', cwd=project, env=env)
-        log, result = build()
-        self.assertEqual(result, 'one\npatched\nthree\nindex.txt\nrun.sh\nadded\n')
-
-        # Later pnpm keeps the path in pnpm-workspace.yaml.
-        pin(diff, " {h}")
-        (project / 'pnpm-workspace.yaml').write_text('patchedDependencies:\n  p@1.0.0: patches/p@1.0.0.patch\n')
-        self.cli('lock', cwd=project, env=env)
-        self.assertEqual(build()[1], result)
-
-        # A patch edited after pnpm install no longer matches the lockfile.
-        (project / 'patches/p@1.0.0.patch').write_text(diff.replace('+patched', '+tampered'))
-        self.assertIn('PatchChecksumMismatch', self.cli('package', '--locked', cwd=project, env=env, code=1))
-
-        # A pinned patch whose context is missing from the package fails the fetch.
-        pin(diff.replace(' three', ' four'), " {h}")
-        failed = self.cli('lock', cwd=project, env=env, code=1)
-        self.assertIn('patch patches/p@1.0.0.patch does not apply to node_modules/.pnpm/p@1.0.0_patch_hash=', failed)
-        self.assertIn('PatchDoesNotApply', failed)
-
-    def test_pnpm_local_dependencies(self):
-        project = self.work / 'local'
-        files = {
-            'packages/app/package.json': {'name': 'app', 'version': '1.0.0', 'scripts': {'build':
-                'mkdir -p dist && d=$(realpath node_modules/dir-a) && { cat $d/lib/a.txt $d/../link-b/b.txt; cd $d; find . -mindepth 1 | sort; readlink lib/alias.txt;'
-                ' ls -A /tmp/work/packages/app/node_modules/.bin /tmp/work/node_modules/.pnpm/node_modules; } > /tmp/work/packages/app/dist/out.txt'}},
-            'packages/other/package.json': {'name': 'other', 'version': '1.0.0', 'scripts': {'build': 'mkdir -p dist && cat node_modules/tgz-c/c.txt > dist/out.txt'}},
-            'vendor/dir-a/package.json': {'name': 'dir-a', 'version': '1.0.0', 'files': ['lib', '!lib/drop.txt'], 'bin': {'@x/a': 'lib/a.js'},
-                                          'bundleDependencies': ['link-b']},
-            'vendor/link-b/package.json': {'name': 'link-b', 'version': '1.0.0', 'bin': {'b': 'b.sh'}},
-            'package.json': {'name': 'local', 'version': '1.0.0'},
-        }
-        for path, info in files.items():
-            (project / path).parent.mkdir(parents=True, exist_ok=True)
-            (project / path).write_text(json.dumps(info))
-        (project / 'vendor/dir-a/lib').mkdir()
-        (project / 'vendor/dir-a/lib/a.txt').write_text('a1\n')
-        (project / 'vendor/dir-a/notes.txt').write_text('not packed\n')
-        (project / 'vendor/link-b/b.txt').write_text('b1\n')
-        (project / 'vendor/link-b/b.sh').write_text('#!/bin/sh\n')
-        # npm-packlist 10's rules: negated `files`, nested ignore files, `**`,
-        # extended globs, and symlinks that stay inside the package. Nothing
-        # is installed to bundle.
-        (project / 'vendor/dir-a/lib/a.js').write_text('#!/bin/sh\n')
-        (project / 'vendor/dir-a/lib/drop.txt').write_text('')
-        (project / 'vendor/dir-a/lib/.npmignore').write_text('**/*.@(tmp|bak)\n')
-        (project / 'vendor/dir-a/lib/deep').mkdir()
-        for name in ['lib/x.tmp', 'lib/y.bak', 'lib/deep/k.tmp', 'lib/deep/k.txt']:
-            (project / 'vendor/dir-a' / name).write_text('')
-        (project / 'vendor/dir-a/lib/alias.txt').symlink_to('a.txt')
-        # Links out of the workspace and a nested install never reach the copy.
-        (project / 'vendor/dir-a/evil').symlink_to('/etc')
-        (project / 'vendor/dir-a/lib/host').symlink_to('/etc/hostname')
-        (project / 'vendor/dir-a/node_modules/x').mkdir(parents=True)
-        (project / 'vendor/dir-a/node_modules/x/y').write_text('')
-        data = io.BytesIO()
-        with tarfile.open(fileobj=data, mode='w:gz') as tar:
-            for name, body in {'package.json': b'{"name":"tgz-c","version":"1.0.0"}', 'c.txt': b'c1\n'}.items():
-                info = tarfile.TarInfo('package/' + name)
-                info.size = len(body)
-                tar.addfile(info, io.BytesIO(body))
-        (project / 'vendor/c.tgz').write_bytes(data.getvalue())
-        sri = 'sha512-' + base64.b64encode(hashlib.sha512(data.getvalue()).digest()).decode()
-        # pnpm writes `file:` and nested `link:` paths relative to the lockfile.
-        lock = textwrap.dedent("""\
-            lockfileVersion: '9.0'
-
-            importers:
-
-              .: {}
-
-              packages/app:
-                dependencies:
-                  dir-a:
-                    specifier: file:../../vendor/dir-a
-                    version: file:vendor/dir-a
-
-              packages/other:
-                dependencies:
-                  tgz-c:
-                    specifier: file:../../vendor/c.tgz
-                    version: file:vendor/c.tgz
-
-            packages:
-
-              dir-a@file:vendor/dir-a:
-                resolution: {directory: vendor/dir-a, type: directory}
-
-              tgz-c@file:vendor/c.tgz:
-                resolution: {integrity: SRI, tarball: file:vendor/c.tgz}
-                version: 1.0.0
-
-            snapshots:
-
-              dir-a@file:vendor/dir-a:
-                dependencies:
-                  link-b: link:vendor/link-b
-
-              tgz-c@file:vendor/c.tgz: {}
-            """).replace('SRI', sri)
-        (project / 'pnpm-lock.yaml').write_text(lock)
-        (project / 'pnpm-workspace.yaml').write_text('packages:\n  - packages/*\n')
-        subprocess.run(['git', 'init', '-q', project], check=True)
-        (project / '.gitignore').write_text('dist/\n')
-        self.cli('import', 'pnpm', cwd=project)
-        manifest = json.loads((project / 'six.json').read_text())
-        manifest['build']['argv'] = ['/bin/sh', '-c', 'cat packages/app/dist/out.txt packages/other/dist/out.txt > /tmp/out/result']
-        manifest['build']['sources'] = [s for s in manifest['build']['sources'] if s != 'vendor']
-        (project / 'six.json').write_text(json.dumps(manifest))
-        self.assertIn('locked 3 packages', self.cli('lock', cwd=project))
-
-        def build():
-            log = self.cli('package', '--locked', cwd=project)
-            found = re.search(r'^(?:artifact local@1.0.0/result|cache hit local@1.0.0): (\S+?)(?:/result)?$', log, re.M)
-            return sorted(re.findall(r'^building (\w+)@', log, re.M)), (project / found[1] / 'result').read_text()
-        # The copy holds what pnpm 12 packs, without node_modules or links
-        # that leave it. As with pnpm, the store entry's `.bin` holds its own
-        # executable, by its unscoped name, but not those of `link:`
-        # dependencies, and every package but link-b is hoisted.
-        self.assertEqual(build(), (['app', 'local', 'other'], 'a1\nb1\n./lib\n./lib/a.js\n./lib/a.txt\n./lib/alias.txt\n./lib/deep\n./lib/deep/k.txt\n'
-                                   './node_modules\n./node_modules/.bin\n./node_modules/.bin/a\n./package.json\na.txt\n'
-                                   '/tmp/work/node_modules/.pnpm/node_modules:\n.bin\napp\ndir-a\nother\ntgz-c\n\n/tmp/work/packages/app/node_modules/.bin:\na\nc1\n'))
-        # Each member rebuilds for the local files it reaches and no others.
-        (project / 'vendor/dir-a/notes.txt').write_text('still not packed\n')
-        self.assertEqual(build()[0], [])
-        (project / 'vendor/link-b/b.txt').write_text('b2\n')
-        built, result = build()
-        self.assertEqual((built, result.splitlines()[:2]), (['app', 'local'], ['a1', 'b2']))
-        (project / 'vendor/dir-a/lib/a.txt').write_text('a2\n')
-        built, result = build()
-        self.assertEqual((built, result.splitlines()[:2]), (['app', 'local'], ['a2', 'b2']))
-
-        # A local tarball edited since pnpm install no longer matches the lockfile.
-        (project / 'vendor/c.tgz').write_bytes(data.getvalue() + b'\0')
-        self.assertIn('vendor/c.tgz does not match pnpm-lock.yaml; run pnpm install', self.cli('package', '--locked', cwd=project, code=1))
-        (project / 'vendor/c.tgz').write_bytes(data.getvalue())
-
-        # Paths outside the workspace are refused.
-        for old, new in [('directory: vendor/dir-a', 'directory: ../outside'), ('link-b: link:vendor/link-b', 'link-b: link:../outside'),
-                         ('link-b: link:vendor/link-b', 'link-b: link:/etc'), ('tarball: file:vendor/c.tgz', 'tarball: file:../c.tgz')]:
-            (project / 'pnpm-lock.yaml').write_text(lock.replace(old, new))
-            self.assertIn('UnsupportedPnpmDependency', self.cli('lock', cwd=project, code=1), new)
-
-    def test_pnpm_many_links(self):
-        # More links than bwrap accepts as arguments.
-        project = self.work / 'many'
-        (project / 'vendor/x').mkdir(parents=True)
-        (project / 'vendor/x/package.json').write_text('{"name":"x","version":"1.0.0"}')
-        (project / 'package.json').write_text('{"name":"many","version":"1.0.0"}')
-        deps = ''.join(f'      p{i}:\n        specifier: link:vendor/x\n        version: link:vendor/x\n' for i in range(5000))
-        (project / 'pnpm-lock.yaml').write_text(f"lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n{deps}")
-        subprocess.run(['git', 'init', '-q', project], check=True)
-        self.cli('import', 'pnpm', cwd=project)
-        manifest = json.loads((project / 'six.json').read_text())
-        manifest['build']['argv'] = ['/bin/sh', '-c', 'ls node_modules | wc -l > /tmp/out/result; cat node_modules/p4999/package.json >> /tmp/out/result']
-        (project / 'six.json').write_text(json.dumps(manifest))
-        self.cli('lock', cwd=project)
-        log = self.cli('package', '--locked', cwd=project)
-        found = re.search(r'^artifact many@1.0.0/result: (\S+)$', log, re.M)
-        self.assertEqual((project / found[1]).read_text(), '5000\n{"name":"x","version":"1.0.0"}')
-
-    def test_pnpm_member_builds(self):
-        project = self.work / 'members'
-        lock = textwrap.dedent("""\
-            lockfileVersion: '9.0'
-
-            importers:
-
-              .:
-                dependencies:
-                  app:
-                    specifier: workspace:*
-                    version: link:packages/app
-
-              packages/app:
-                dependencies:
-                  mid:
-                    specifier: workspace:*
-                    version: link:../mid
-
-              packages/base: {}
-
-              packages/mid:
-                dependencies:
-                  base:
-                    specifier: workspace:*
-                    version: link:../base
-            """)
-        # base generates a declaration in src and a file in generated/ before
-        # its build; app reads both through mid, which has no build script.
-        members = {'app': {'name': '@x/app', 'version': '1.0.0', 'scripts': {
-                       'build': 'mkdir -p dist && for f in ../base/src/gen.d.ts ../base/generated/note.txt ../base/dist/out.txt; do cat $f || echo missing; done > dist/seen.txt'}},
-                   'mid': {'name': '@x/mid', 'version': '0.0.0'},
-                   'base': {'name': '@x/base', 'version': '2.0.0', 'scripts': {
-                       'typegen': 'mkdir -p generated && echo fresh-decl > src/gen.d.ts && echo fresh-note > generated/note.txt',
-                       'build': 'mkdir -p dist && echo fresh-dist > dist/out.txt'}}}
-        for name, info in members.items():
-            (project / 'packages' / name / 'src').mkdir(parents=True)
-            (project / 'packages' / name / 'package.json').write_text(json.dumps(info))
-            (project / 'packages' / name / 'src/index.js').write_text('')
-        subprocess.run(['git', 'init', '-q', project], check=True)
-        (project / '.gitignore').write_text('dist/\ngen.d.ts\n')
-        (project / 'pnpm-lock.yaml').write_text(lock)
-        turbo = {'tasks': {'build': {'dependsOn': ['typegen', '^build'], 'outputs': ['dist/**']}, 'typegen': {'dependsOn': ['^build']}}}
-        (project / 'turbo.json').write_text(json.dumps(turbo))
-        (project / 'package.json').write_text(json.dumps({'name': 'ws', 'version': '0.1.0'}))
-        self.cli('import', 'pnpm', cwd=project)
-        manifest = json.loads((project / 'six.json').read_text())
-        manifest['build']['argv'] = ['/bin/sh', '-c', 'cat packages/base/src/gen.d.ts packages/app/dist/seen.txt > /tmp/out/result']
-        (project / 'six.json').write_text(json.dumps(manifest))
-        self.assertIn('locked 3 packages', self.cli('lock', cwd=project))
-        # Each member with a build script is a package; app reaches base through
-        # mid, which has none. The owner depends on every member.
-        self.assertEqual({p['id']: p['dependencies'] for p in json.loads((project / 'six.lock').read_text())['packages']}, {
-            'x-base@2.0.0': [], 'x-app@1.0.0': ['x-base@2.0.0'], 'ws@0.1.0': ['x-app@1.0.0', 'x-base@2.0.0']})
-        self.assertEqual(json.loads((project / 'six.json').read_text()), manifest)
-
-        # A stale checkout: its generated files never reach an action.
-        stale = {'packages/base/src/gen.d.ts': 'stale-decl\n', 'packages/base/dist/out.txt': 'stale-dist\n'}
-        for path, text in stale.items():
-            (project / path).parent.mkdir(parents=True, exist_ok=True)
-            (project / path).write_text(text)
-        def build():
-            log = self.cli('package', '--locked', cwd=project)
-            found = re.search(r'^(?:artifact ws@0.1.0/result|cache hit ws@0.1.0): (\S+?)(?:/result)?$', log, re.M)
-            return log, (project / found[1] / 'result').read_text()
-        # Without declared typegen outputs, base publishes the .d.ts it wrote, not generated/.
-        log, result = build()
-        self.assertEqual(result, 'fresh-decl\nfresh-decl\nmissing\nfresh-dist\n')
-        turbo['tasks']['typegen']['outputs'] = ['generated/**', 'src/gen.d.ts']
-        (project / 'turbo.json').write_text(json.dumps(turbo))
-        log, result = build()
-        self.assertEqual(result, 'fresh-decl\nfresh-decl\nfresh-note\nfresh-dist\n')
-        self.assertEqual({path: (project / path).read_text() for path in stale}, stale)
-        self.assertFalse((project / 'packages/base/generated').exists())
-        # The clean checkout has the same keys.
-        for path in stale:
-            (project / path).unlink()
-        log, again = build()
-        self.assertEqual((again, log.count('cache hit'), log.count('building ')), (result, 3, 0))
-        # Outputs must stay inside the member.
-        turbo['tasks']['typegen']['outputs'] = ['../app/src']
-        (project / 'turbo.json').write_text(json.dumps(turbo))
-        self.assertIn('UnsupportedTurboOutput', self.cli('lock', cwd=project, code=1))
-
     def test_tasks_and_captured_output(self):
         project = self.work / 'tasks'
         for name in ('app', 'dep'):
@@ -961,7 +320,19 @@ class Six(unittest.TestCase):
         (project / 'app/six.json').write_text(json.dumps({
             'name': 'app', 'version': '1.0.0', 'discover': run('scan.c'),
             'build': dict(zig, argv=['/zig', 'cc', '-E', '-P', 'check.c', '-o', '/tmp/out/result'], sources=['check.c']),
-            'tasks': {'check': run('check.c'), 'fail': run('fail.c')}}))
+            'links': [{'path': 'web/node_modules/lib', 'target': '../lib'}], 'ignore': ['web/node_modules'],
+            'tasks': {'check': run('check.c'), 'fail': run('fail.c'), 'site': {
+                'toolchain': 'node.lock', 'sources': ['web'], 'output': 'web/dist',
+                'argv': ['/bin/sh', '-ec', 'ls web/node_modules > web/dist/modules; cat web/node_modules/lib/a.txt > web/dist/a.txt']}}}))
+        # Stale local copies of what a link or an output directory replaces.
+        for path in ('lib/a.txt', 'node_modules/lib/a.txt', 'node_modules/other/a.txt', 'dist/old.txt'):
+            (project / 'app/web' / path).parent.mkdir(parents=True, exist_ok=True)
+            (project / 'app/web' / path).write_text(path)
+
+        log = self.cli('run', 'site', cwd=project)
+        site = project / log.split('artifact app@1.0.0:site/result: ')[1].splitlines()[0]
+        self.assertEqual({path.name: path.read_text() for path in site.iterdir()}, {'modules': 'lib\n', 'a.txt': 'lib/a.txt'})
+        self.assertEqual((project / 'app/web/dist/old.txt').read_text(), 'dist/old.txt')
 
         log = self.cli('run', 'check', cwd=project / 'app')
         result = project / log.split('artifact app@1.0.0:check/result: ')[1].splitlines()[0]
@@ -1884,32 +1255,47 @@ fi
             lock.write_text(text.replace(old, new))
             self.assertIn(reason, build(1)[0])
 
-    @unittest.skipUnless(EMULATED, 'needs qemu-user registered for ARM64')
-    def test_pnpm_arm64(self):
+    def test_pnpm_platforms(self):
+        # One plan and lockfile pick each CPU's and C library's own Node and native packages.
         repo = self.work / 'elsewhere'
         shutil.copytree(ROOT / 'examples/pnpm', repo)
+        native = {
+            'arm64-glibc': 'sha512-yHRqS2owEXe6Hic9z6Mh1ECsCd+ODVOGvZDyciqRd21+v+o+DnXMOrw50DSpIG2sb8GPEaPPmfeCAWKPJdq46g==',
+            'arm64-musl': 'sha512-WhB2e/V7rqdHHWZusBSPuy5Ei8S6lSz6FE5TKKQz5h3a0O+C+mhY7vxU9b/stqvMb8beLnPY82ZrFTLKs+SrKA==',
+            'x64-glibc': 'sha512-ulGE6x6Oz6iAwg75T8YQSoguBWasniIbX+QWpaYPcCnDOpdWX3k+4xbEYPZVLxOuoJI+svJJPD3sEj8G7lrQ3A==',
+            'x64-musl': 'sha512-tkBYKt7YQrjIJWYDnto2YgO8MRkjlMTSNoRHzsXinBqbLdeOM3L32wPZJvIZxqaLMfSlS/4sUjH/6STVP/XDLw==',
+        }
+        name = '@parcel/watcher-linux-'
+        manifest = json.loads((repo / 'package.json').read_text())
+        manifest['optionalDependencies'] = {name + key: '2.6.0' for key in native}
+        manifest['scripts']['start'] += ' && node -p "process.arch" && ls node_modules/@parcel && node -e "require(\'@parcel/\' + fs.readdirSync(\'node_modules/@parcel\')[0])"'
+        (repo / 'package.json').write_text(json.dumps(manifest))
+        lock = (repo / 'pnpm-lock.yaml').read_text().replace('  .: {}\n', '  .:\n    optionalDependencies:\n' + ''.join(
+            f"      '{name}{key}':\n        specifier: 2.6.0\n        version: 2.6.0\n" for key in native))
+        lock = lock.replace('packages:\n', 'packages:\n' + ''.join(
+            f"\n  '{name}{key}@2.6.0':\n    resolution: {{integrity: {sri}}}\n    engines: {{node: '>= 10.0.0'}}\n"
+            f"    cpu: [{key.split('-')[0]}]\n    os: [linux]\n    libc: [{key.split('-')[1]}]\n" for key, sri in native.items()))
+        lock = lock.replace('snapshots:\n', 'snapshots:\n' + ''.join(f"\n  '{name}{key}@2.6.0':\n    optional: true\n" for key in native))
+        (repo / 'pnpm-lock.yaml').write_text(lock)
         example = self.plan.read_text().split('pnpm_report = ')[1].split('\n\n')[0].replace('examples/pnpm', '')
-        plan = 'app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Pnpm\n\nreport = ' + example + '\n\nplan = [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)]\n'
-        arm = self.arm64()
+        plan = ('app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Pnpm\n\nreport = ' + example +
+                '\n\nplan = [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)]\n')
 
-        def build(code=0):
-            result = subprocess.run([arm, 'build'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+        def build(six, code=0):
+            result = subprocess.run([six, 'build'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
             self.assertEqual(result.returncode, code, result.stdout)
             return result.stdout
 
-        # The plan names the same locks as on x86-64, and Six picks their ARM64 siblings.
-        script = 'node -p "process.arch + (process.report.getReport().header.glibcVersionRuntime ? \' glibc\' : \' musl\')"'
-        manifest = repo / 'package.json'
-        manifest.write_text(re.sub(r'"start": "(.*)"', lambda found: '"start": ' + json.dumps(found[1] + ' && ' + script), manifest.read_text()))
-        for lock, libc in [('node.lock', 'musl'), ('node-glibc.lock', 'glibc')]:
-            (repo / 'plan.roc').write_text(plan.replace('node.lock', lock))
-            log = build()
-            self.assertIn('building //pnpm/app:build', log)
-            path = log.split('artifact //pnpm:start/log: ')[1].splitlines()[0]
-            self.assertEqual((repo / path).read_text(), f'Hello, pnpm! 3 is odd.\narm64 {libc}\n')
-            self.assertNotIn('building //', build())
-        shutil.copy(ROOT / 'node.lock', repo / 'node-glibc.lock')
-        self.assertIn('node-glibc.lock pins x86-64 tools; add node-glibc-aarch64.lock', build(1))
+        for cpu, six in [('x64', SIX)] + ([('arm64', self.arm64())] if EMULATED else []):
+            for node, libc in [('node.lock', 'musl'), ('node-glibc.lock', 'glibc')]:
+                (repo / 'plan.roc').write_text(plan.replace('node.lock', node))
+                log = build(six)
+                path = log.split('artifact //pnpm:start/log: ')[1].splitlines()[0]
+                self.assertEqual((repo / path).read_text(), f'Hello, pnpm! 3 is odd.\n{cpu}\nwatcher-linux-{cpu}-{libc}\n')
+                self.assertNotIn('building //', build(six))
+            if cpu == 'arm64':
+                shutil.copy(ROOT / 'node.lock', repo / 'node-glibc.lock')
+                self.assertIn('node-glibc.lock pins x86-64 tools; add node-glibc-aarch64.lock', build(six, 1))
 
     def test_pnpm_local_paths(self):
         repo = self.work / 'local'

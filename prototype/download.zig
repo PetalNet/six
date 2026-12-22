@@ -1,9 +1,8 @@
 //! Downloads pinned by digest: verified, cached in `.out/sources`, and
-//! optionally unpacked and patched.
+//! optionally unpacked.
 const std = @import("std");
 const builtin = @import("builtin");
 const engine = @import("engine.zig");
-const patch = @import("patch.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
@@ -28,10 +27,6 @@ pub const Download = struct {
     unpack: ?Str = null,
     /// Leading path components to drop from each archive entry.
     strip: ?u8 = null,
-    /// A git-style diff applied to the unpacked tree, such as a pnpm patch,
-    /// relative to the workspace root and pinned by its SHA-256.
-    patch: ?Str = null,
-    patch_sha256: ?Str = null,
 
     /// Names the pinned bytes: the SHA-256 hex digest, or `sha512-` and hex.
     fn key(self: Download, a: Allocator) !Str {
@@ -60,17 +55,13 @@ pub const Download = struct {
     /// What recipes mount at `path`: the file, or the tree unpacked from it.
     pub fn sourcePath(self: Download, a: Allocator) !Str {
         if (self.unpack == null) return self.cachePath(a);
-        if (self.patch_sha256) |hash| return std.fmt.allocPrint(a, ".out/sources/{s}-{d}-patch-{s}", .{ try self.key(a), self.strip orelse 0, hash });
         return std.fmt.allocPrint(a, ".out/sources/{s}-{d}", .{ try self.key(a), self.strip orelse 0 });
     }
 
     /// Names the verified bytes, and the unpacked tree derived from them.
     pub fn identity(self: Download, a: Allocator) !Str {
         const pin = if (self.sha256 != null) try std.fmt.allocPrint(a, "sha256:{s}", .{try self.key(a)}) else try self.key(a);
-        if (self.unpack) |format| {
-            const patched = if (self.patch_sha256) |hash| try std.fmt.allocPrint(a, " patch=sha256:{s} patch-v1", .{hash}) else "";
-            return std.fmt.allocPrint(a, "{s} {s} strip={d} unpack-v1{s}", .{ pin, format, self.strip orelse 0, patched });
-        }
+        if (self.unpack) |format| return std.fmt.allocPrint(a, "{s} {s} strip={d} unpack-v1", .{ pin, format, self.strip orelse 0 });
         return pin;
     }
 
@@ -78,21 +69,7 @@ pub const Download = struct {
         return std.mem.eql(u8, self.path, other.path) and std.mem.eql(u8, self.url, other.url) and
             std.mem.eql(u8, self.sha256 orelse "", other.sha256 orelse "") and
             std.mem.eql(u8, self.integrity orelse "", other.integrity orelse "") and (self.strip orelse 0) == (other.strip orelse 0) and
-            std.mem.eql(u8, self.unpack orelse "", other.unpack orelse "") and
-            std.mem.eql(u8, self.patch orelse "", other.patch orelse "") and std.mem.eql(u8, self.patch_sha256 orelse "", other.patch_sha256 orelse "");
-    }
-
-    /// The patch file's bytes, after checking them against `patch_sha256`.
-    pub fn patchText(self: Download, io: std.Io, a: Allocator) !?Str {
-        const path = self.patch orelse return if (self.patch_sha256 != null) error.InvalidPatchPin else null;
-        const hash = self.patch_sha256 orelse return error.InvalidPatchPin;
-        try engine.checkPath(path);
-        if (self.unpack == null) return error.PatchWithoutUnpack;
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
-        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), hash)) return error.PatchChecksumMismatch;
-        return text;
+            std.mem.eql(u8, self.unpack orelse "", other.unpack orelse "");
     }
 
     /// Unpacks the verified archive into a fresh tree, then renames it into
@@ -169,15 +146,6 @@ pub const Download = struct {
                 },
             }
         }
-        if (try self.patchText(io, a)) |text| {
-            engine.forking.lockSharedUncancelable(io);
-            defer engine.forking.unlockShared(io);
-            const added = patch.apply(io, a, root, text) catch |err| {
-                try log.print("patch {s} does not apply to {s}\n", .{ self.patch.?, self.path });
-                return err;
-            };
-            for (added) |name| try exec_list.print(a, "{s}\n", .{name});
-        }
         try cwd.rename(tmp, cwd, tree, io);
         var staged = try cwd.createFileAtomic(io, modes, .{ .replace = true });
         defer staged.deinit(io);
@@ -214,25 +182,15 @@ pub const Download = struct {
     }
 
     /// Makes the verified source available at `sourcePath`. Returns whether it
-    /// had to be copied or downloaded. `strict` allows neither redirects nor
-    /// workspace files, so only the URL's own origin can answer.
+    /// had to be downloaded. `strict` allows no redirects, so only the URL's own
+    /// origin can answer.
     pub fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool, strict: bool) !bool {
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(self.path);
-        // `file:` names an archive in the workspace, such as a pnpm `file:` tarball.
-        const local = if (std.mem.startsWith(u8, self.url, "file:")) self.url[5..] else null;
-        if (local) |path| {
-            if (strict) return error.InvalidSourceUrl;
-            try engine.checkPath(path);
-        } else if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
+        if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
         _ = try self.key(a);
         if (self.unpack) |format| if (!std.mem.eql(u8, format, "tar.gz")) return error.UnsupportedArchive;
         if (self.unpack == null and self.strip != null) return error.StripWithoutUnpack;
-        // A workspace archive must still match its pin, even when cached.
-        if (local) |path| self.verify(io, path) catch |err| {
-            try log.print("{s} does not match pnpm-lock.yaml; run pnpm install\n", .{path});
-            return err;
-        };
         const dest = try self.cachePath(a);
         if (self.verify(io, dest)) |_| {
             if (self.unpack != null) try self.extract(io, a, log);
@@ -242,7 +200,7 @@ pub const Download = struct {
             error.SourceChecksumMismatch, error.StreamTooLong => if (offline) return err, // else replaced below
             else => return err,
         }
-        if (offline and local == null) {
+        if (offline) {
             try log.print("missing cached source {s}: {s}\n", .{ self.path, dest });
             return error.OfflineCacheMiss;
         }
@@ -252,13 +210,6 @@ pub const Download = struct {
         const tmp = try std.fmt.allocPrint(a, ".out/sources/.partial-{x}", .{id});
         try cwd.deleteTree(io, tmp);
         defer cwd.deleteFile(io, tmp) catch {};
-        if (local) |path| {
-            try cwd.copyFile(path, cwd, tmp, io, .{});
-            try self.verify(io, tmp);
-            try cwd.rename(tmp, cwd, dest, io);
-            if (self.unpack != null) try self.extract(io, a, log);
-            return true;
-        }
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
         var child = try engine.spawn(io, .{

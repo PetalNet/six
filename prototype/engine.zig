@@ -35,8 +35,8 @@ pub const Input = struct {
     /// A relative symlink created inside the sandbox, such as a package
     /// manager's layout. Only sandboxed tools resolve it; the host never does.
     link: ?[]const u8 = null,
-    /// An executable file with these bytes, such as a `node_modules/.bin`
-    /// shim. Six writes it, so it runs even where mounts drop the execute bit.
+    /// An executable file with these bytes, such as a script in a plan. Six
+    /// writes it, so it runs even where mounts drop the execute bit.
     script: ?[]const u8 = null,
     /// Files in a pinned unpacked archive whose entries had the execute bit,
     /// which a Windows drive loses. On Windows they are marked executable
@@ -1196,8 +1196,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try cwd.deleteTree(io, snapshots);
     try cwd.createDirPath(io, snapshots);
     defer cwd.deleteTree(io, snapshots) catch {};
-    // Links and scripts outside copied trees, such as a pnpm layout, live in
-    // one directory bound as /tmp/work: bwrap takes at most 9000 arguments,
+    // Links and scripts outside copied trees live in one
+    // directory bound as /tmp/work: bwrap takes at most 9000 arguments,
     // fewer than a large layout's links would need one by one. On Windows,
     // WSL unpacks them from a tar into its own /tmp, where Linux symlinks and
     // execute bits work.
