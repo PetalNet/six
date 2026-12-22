@@ -23,6 +23,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 SIX = ROOT / '.out/six'
+EMULATED = Path('/proc/sys/fs/binfmt_misc/qemu-aarch64').exists()
 
 
 class Six(unittest.TestCase):
@@ -58,6 +59,17 @@ class Six(unittest.TestCase):
                                 stderr=subprocess.STDOUT, text=True, timeout=180)
         self.assertEqual(result.returncode, code, result.stdout)
         return result.stdout
+
+    def arm64(self):
+        """Cross-compiles an executor that runs under qemu-user."""
+        flags = ['-target', 'aarch64-linux-musl', '-O', 'ReleaseSafe', '-fstrip']
+        host = self.work / 'platform/targets/arm64musl/libhost.a'
+        host.parent.mkdir(exist_ok=True)
+        shutil.copy(ROOT / '.out/roc_platform_abi.zig', self.out)
+        for args in (['build-lib', 'host.zig', *flags, '-fPIC', '-fcompiler-rt', f'-femit-bin={host}'],
+                     ['build-exe', 'executor.zig', *flags, f'-femit-bin={self.out}/six-aarch64']):
+            subprocess.run([ROOT / '.out/zig', *args], cwd=self.work, check=True)
+        return self.out / 'six-aarch64'
 
     def serve(self, cwd=None):
         server = subprocess.Popen([SIX, 'serve'], cwd=cwd or self.work, umask=0)
@@ -571,11 +583,8 @@ class Six(unittest.TestCase):
             return found[1], (project / found[1] / 'result/out.txt').read_text()
 
         # ARM64 hosts run the same six.lock under qemu-user when it is registered.
-        emulated = Path('/proc/sys/fs/binfmt_misc/qemu-aarch64').exists()
-        arm = self.out / 'six-aarch64'
-        if emulated:
-            subprocess.run([ROOT / '.out/zig', 'build-exe', 'executor.zig', '-target', 'aarch64-linux-musl', '-O', 'ReleaseSafe',
-                            f'-femit-bin={arm}'], cwd=ROOT, check=True)
+        emulated = EMULATED
+        arm = self.arm64() if emulated else None
 
         def build(*flags):
             for name in ['node.lock', 'node-aarch64.lock']:
@@ -1793,7 +1802,7 @@ fi
             path.write_text(re.sub(r'"start": ".*"', lambda _: f'"start": {json.dumps(command)}', path.read_text()))
 
         log, ran = build()
-        self.assertEqual(ran, [':libc', ':install', '/greeting:build', '/app:build', ':start'])
+        self.assertEqual(ran, [':node', ':install', '/greeting:build', '/app:build', ':start'])
         self.assertEqual(output(log, 'log').read_text(), 'Hello, pnpm! 3 is odd.\n')
         self.assertEqual(build()[1], [])
         # Local installs and builds never reach an action.
@@ -1825,6 +1834,33 @@ fi
             self.assertIn(old, text)
             lock.write_text(text.replace(old, new))
             self.assertIn(reason, build(1)[0])
+
+    @unittest.skipUnless(EMULATED, 'needs qemu-user registered for ARM64')
+    def test_pnpm_arm64(self):
+        repo = self.work / 'elsewhere'
+        shutil.copytree(ROOT / 'examples/pnpm', repo)
+        example = self.plan.read_text().split('pnpm_report = ')[1].split('\n\n')[0].replace('examples/pnpm', '')
+        plan = 'app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Pnpm\n\nreport = ' + example + '\n\nplan = [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)]\n'
+        arm = self.arm64()
+
+        def build(code=0):
+            result = subprocess.run([arm, 'build'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+            self.assertEqual(result.returncode, code, result.stdout)
+            return result.stdout
+
+        # The plan names the same locks as on x86-64, and Six picks their ARM64 siblings.
+        script = 'node -p "process.arch + (process.report.getReport().header.glibcVersionRuntime ? \' glibc\' : \' musl\')"'
+        manifest = repo / 'package.json'
+        manifest.write_text(re.sub(r'"start": "(.*)"', lambda found: '"start": ' + json.dumps(found[1] + ' && ' + script), manifest.read_text()))
+        for lock, libc in [('node.lock', 'musl'), ('node-glibc.lock', 'glibc')]:
+            (repo / 'plan.roc').write_text(plan.replace('node.lock', lock))
+            log = build()
+            self.assertIn('building //pnpm/app:build', log)
+            path = log.split('artifact //pnpm:start/log: ')[1].splitlines()[0]
+            self.assertEqual((repo / path).read_text(), f'Hello, pnpm! 3 is odd.\narm64 {libc}\n')
+            self.assertNotIn('building //', build())
+        shutil.copy(ROOT / 'node.lock', repo / 'node-glibc.lock')
+        self.assertIn('node-glibc.lock pins x86-64 tools; add node-glibc-aarch64.lock', build(1))
 
     def test_pnpm_local_paths(self):
         repo = self.work / 'local'

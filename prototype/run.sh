@@ -10,15 +10,20 @@ install_six() {
   echo "Installed ${1:-$HOME/.local/bin}/six"
 }
 
-# The Roc platform and Cargo toolchain are pinned for x86-64. Package
-# execution only needs the native Zig distribution.
+# This checkout's own plan builds on x86-64 only. Elsewhere the native tools
+# build the executor, which on ARM64 embeds the host library for Roc plans.
 arch=$(uname -m)
 if [[ $arch != x86_64 ]]; then
   if [[ $# == 0 ]]; then set -- package; fi
-  [[ $1 == package || $1 == install ]] || { echo 'Only the package executor is available on this host. Run bash run.sh package.' >&2; exit 1; }
-  lock=$(sha256sum "bootstrap-$arch.lock" | cut -d ' ' -f 1)
-  zig=".out/toolchains/$lock/root/zig"
-  "$zig" build-exe executor.zig -target "$arch-linux-musl" -O ReleaseSafe -fstrip -femit-bin=.out/six
+  [[ $1 == package || $1 == install ]] || { echo 'This checkout builds only its executor on this host. Run bash run.sh install, then six build in your workspace.' >&2; exit 1; }
+  tools=".out/toolchains/$(sha256sum "bootstrap-$arch.lock" | cut -d ' ' -f 1)/root"
+  flags=(-target "$arch-linux-musl" -O ReleaseSafe -fstrip)
+  if [[ $arch == aarch64 ]]; then
+    "$tools/roc" glue "$tools/ZigGlue.roc" .out platform/main.roc
+    mkdir -p platform/targets/arm64musl
+    "$tools/zig" build-lib host.zig "${flags[@]}" -fPIC -fcompiler-rt -femit-bin=platform/targets/arm64musl/libhost.a
+  fi
+  "$tools/zig" build-exe executor.zig "${flags[@]}" -femit-bin=.out/six
   if [[ $1 == install ]]; then install_six "${@:2}"; exit; fi
   exec .out/six "$@"
 fi

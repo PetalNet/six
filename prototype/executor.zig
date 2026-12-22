@@ -10,6 +10,8 @@ const linux = std.os.linux;
 const engine = @import("engine.zig");
 const packages = @import("packages.zig");
 
+const arm = @import("builtin").cpu.arch == .aarch64;
+
 const socket_path = ".out/executor.sock";
 const lock_path = ".out/executor.lock";
 const configurer_path = ".out/six-configure";
@@ -217,14 +219,15 @@ fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
 fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
     const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Host.roc", "Pnpm.roc", "Zig.roc" };
     const cwd = std.Io.Dir.cwd();
-    const lock = try engine.toolchainLock(io, "bootstrap.lock");
+    const lock = try engine.toolchainLock(io, a, log, "bootstrap.lock");
     try engine.provision(io, a, log, lock, false);
     const pins = try cwd.readFileAlloc(io, lock, a, .limited(2048));
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(pins);
     const tools = try std.fmt.allocPrint(a, ".out/toolchains/{s}/root", .{std.fmt.bytesToHex(hash.peek(), .lower)});
     inline for (files) |name| hash.update(@embedFile("platform/" ++ name));
-    const host = @embedFile("platform/targets/x64musl/libhost.a");
+    const musl = if (arm) "arm64musl" else "x64musl";
+    const host = @embedFile("platform/targets/" ++ musl ++ "/libhost.a");
     hash.update(host);
     const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
     const roc = try std.fmt.allocPrint(a, "{s}/roc", .{tools});
@@ -233,11 +236,11 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
         if (std.mem.eql(u8, text, &digest)) return roc;
     } else |_| {}
     try cwd.deleteTree(io, ".out/platform");
-    inline for (.{ "x64musl", "x64v1musl" }) |target| {
+    inline for (if (arm) .{"arm64musl"} else .{ "x64musl", "x64v1musl" }) |target| {
         const dir = ".out/platform/targets/" ++ target;
         try cwd.createDirPath(io, dir);
         for ([_][]const u8{ "rcrt1.o", "libc.a" }) |name|
-            try cwd.copyFile(try std.fmt.allocPrint(a, "{s}/targets/x64musl/{s}", .{ tools, name }), cwd, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }), io, .{});
+            try cwd.copyFile(try std.fmt.allocPrint(a, "{s}/targets/{s}/{s}", .{ tools, musl, name }), cwd, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }), io, .{});
         try cwd.writeFile(io, .{ .sub_path = dir ++ "/libhost.a", .data = host });
     }
     inline for (files) |name| try cwd.writeFile(io, .{ .sub_path = ".out/platform/" ++ name, .data = @embedFile("platform/" ++ name) });
@@ -360,7 +363,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build => {
-            if (windows or comptime !std.mem.eql(u8, engine.native, "linux-x86_64")) return error.UnsupportedRocHost;
+            if (windows or comptime !(std.mem.eql(u8, engine.native, "linux-x86_64") or arm)) return error.UnsupportedRocHost;
             try replace(io, gpa, scratch, state, log);
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },

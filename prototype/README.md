@@ -123,7 +123,7 @@ C library. It copies Six's `node-aarch64.lock` (Node 22.21.1, the first musl
 build of Node 22 for ARM64) or `node-glibc-aarch64.lock` (Node 22.12.0 with
 glibc 2.36, libgcc and libstdc++ from pinned Debian 12 packages). Any toolchain lock
 `NAME.lock` has an ARM64 sibling `NAME-aarch64.lock`, and an x86-64 Node lock
-without one fails with `MissingAarch64NodeLock` on ARM64. The layout then
+without one fails on ARM64. The layout then
 picks ARM64 native packages, and `six lock` records them in `six.lock` beside
 the x86-64 downloads when they differ, so one `six.lock` serves both hosts and
 x86-64 keys stay as they were. A `six.lock` without ARM64 entries needs
@@ -323,8 +323,9 @@ per workspace: the Windows and Linux store locks are independent.
 
 From the repository root, `bash prototype/run.sh package --locked` installs
 the executor and builds the example for the host. The package executor has
-Linux x86-64, ARM64 and RISC-V 64 bootstrap paths. The Roc platform, Cargo
-demo, self-build and full check suite require Linux x86-64.
+Linux x86-64, ARM64 and RISC-V 64 bootstrap paths. Roc plans build on Linux
+x86-64 and ARM64. The Cargo and Zig libraries, the self-build and the full check
+suite require Linux x86-64.
 
 From `prototype/`, select a target for the package graph:
 
@@ -354,8 +355,8 @@ graph, `--locked` rejects the mismatch. Use `six lock --target PLATFORM` to
 replace the workspace lock for that graph.
 
 The recipe name `bootstrap.lock` selects the host's pinned compiler. ARM64 and
-RISC-V hosts use `bootstrap-aarch64.lock` and `bootstrap-riscv64.lock`, which
-contain Zig only. `six init` writes all three, so each host provisions its own
+RISC-V hosts use `bootstrap-aarch64.lock` and `bootstrap-riscv64.lock`; the
+RISC-V one has no Roc. `six init` writes all three, so each host provisions its own
 compiler. The executor hashes the actual compiler lock and task platforms
 into each action key.
 
@@ -808,6 +809,12 @@ Six writes to `.out`, and a lock of the same name in the repository wins:
 ```roc
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 ```
+
+The same plan runs on ARM64 Linux, where `NAME.lock` means its ARM64 sibling
+`NAME-aarch64.lock`. Six carries siblings for `bootstrap.lock`, `node.lock` and
+`node-glibc.lock`. A repository with its own lock needs its own sibling, or the
+build fails there. Install `six` on ARM64 with `bash prototype/run.sh install`.
+`Pnpm` plans work on both CPUs from one `pnpm-lock.yaml`.
 
 The custom [`platform/main.roc`](platform/main.roc) requires
 `List(Build(Build.Built))` and hands it to the Zig host through a structured hosted

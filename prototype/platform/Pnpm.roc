@@ -50,12 +50,12 @@ Pnpm := [].{
 	workspace = |spec| Build.all([
 		Build.read_source(under(spec.root, "pnpm-lock.yaml"), |text| Ok(text)),
 		Build.read_source(under(spec.root, "package.json"), |text| Ok(text)),
-		Build.task("${spec.name}:libc", "pnpm", Capture({ toolchain: spec.node, argv: [node_path, "-p", "process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl'"], env: [], inputs: [], output: "libc" })).and_then(
-			|built| Build.read(built, "libc", |text| Ok(text.trim())),
+		Build.task("${spec.name}:node", "pnpm", Capture({ toolchain: spec.node, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl')"], env: [], inputs: [], output: "platform" })).and_then(
+			|built| Build.read(built, "platform", |text| Ok(text.trim())),
 		),
 	]).and_then(
 		|texts| match texts {
-			[lock, manifest, libc] => match (read_lock(lock, libc), pinned_pnpm(manifest, spec.integrity)) {
+			[lock, manifest, platform_name] => match (read_lock(lock, platform_name), pinned_pnpm(manifest, spec.integrity)) {
 				(Ok(locked), Ok(pnpm)) => Build.all(
 					members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
 				).map(|members| describe(spec, locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
@@ -163,7 +163,7 @@ unquote : Str -> Str
 unquote = |text| text.drop_prefix("'").drop_suffix("'")
 
 read_lock : Str, Str -> Try(Locked, Str)
-read_lock = |text, libc| {
+read_lock = |text, platform_name| {
 	if !text.starts_with("lockfileVersion: '9.0'") {
 		return Err("pnpm-lock.yaml does not have version 9.0, which pnpm 9 and 10 write")
 	}
@@ -194,7 +194,7 @@ read_lock = |text, libc| {
 			})
 		},
 	)?
-	found = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, libc)).map_try(|{ key, lines }| locate(key, lines))?
+	found = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, platform_name)).map_try(|{ key, lines }| locate(key, lines))?
 	Ok({
 		importers,
 		tarballs: found.map(
@@ -234,9 +234,9 @@ resolve = |from, link| {
 	if (parts.is_empty()) "." else Str.join_with(parts, "/")
 }
 
-## Whether a package is for this platform. pnpm skips the others.
+## Whether a package is for a platform, such as `x64 musl`. pnpm skips the others.
 installs : List(Str), Str -> Bool
-installs = |lines, libc| [("os", "linux"), ("cpu", "x64"), ("libc", libc)].all(
+installs = |lines, platform_name| [("os", "linux"), ("cpu", (platform_name.split_first(" ").map_ok(|{ before, .. }| before) ?? "")), ("libc", (platform_name.split_first(" ").map_ok(|{ after, .. }| after) ?? ""))].all(
 	|(field, ours)| match lines.find_first(|line| line.starts_with("${field}: [")) {
 		Err(_) => Bool.True
 		Ok(line) => {

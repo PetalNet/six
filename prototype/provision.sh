@@ -91,7 +91,10 @@ assemble() (
         tar --zstd -xf "$archive" -C "$root" --exclude='.[A-Z]*' --exclude=usr/include --exclude=usr/share
         [[ -e $root/lib64 || ! -e $root/usr/lib/ld-linux-x86-64.so.2 ]] || ln -s usr/lib "$root/lib64" ;;
       *.tar.zst)
-        tar --zstd -xf "$archive" -C "$root" targets/x64musl/{rcrt1.o,libc.a} ;;
+        # Roc's link inputs, for the CPU whose Roc the lock pins.
+        musl=x64musl
+        ! grep -q '/roc-linux_arm64-' "$staging/lock" || musl=arm64musl
+        tar --zstd -xf "$archive" -C "$root" "targets/$musl"/{rcrt1.o,libc.a} ;;
       ZigGlue.roc) cp "$archive" "$root/" ;;
       node-v*-linux-*.tar.xz)
         mkdir -p "$root/usr/local"

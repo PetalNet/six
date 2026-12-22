@@ -5,9 +5,6 @@ Host := [].{
 	Task : {
 		name : Str,
 		group : Str,
-		build : Str,
-		host : Str,
-		target : Str,
 		deps : List(Str),
 		action : [
 			Run({ toolchain : Str, argv : List(Str), env : List(Build.Env), inputs : List(Build.Input), outputs : List(Build.Output), stdout : Str, directory : Str }),
@@ -156,9 +153,6 @@ lower = |path, task| {
 	{
 		name: task.name,
 		group: task.group,
-		build: platform_name,
-		host: platform_name,
-		target: platform_name,
 		deps: lowered.deps,
 		action: lowered.action,
 		chooses: lowered.chooses,
@@ -166,5 +160,3 @@ lower = |path, task| {
 		origins: lowered.origins,
 	}
 }
-
-platform_name = "linux-x86_64"

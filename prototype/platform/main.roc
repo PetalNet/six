@@ -14,6 +14,7 @@ platform "six prototype"
 		inputs_dir: "targets/",
 		x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
 		x64v1musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+		arm64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
 	}
 
 import Build

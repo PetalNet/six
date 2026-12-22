@@ -896,13 +896,29 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
 
 var provisioning: std.Io.Mutex = .init;
 
-/// The workspace's lock at `path`, or else Six's own lock of that name, so a
-/// plan can use Six's libraries without copying their locks.
-pub fn toolchainLock(io: std.Io, path: []const u8) ![]const u8 {
+/// The lock that a plan's toolchain `path` means on this host: on ARM64, its
+/// `-aarch64` sibling, such as node-aarch64.lock. The workspace's own lock comes
+/// first, then Six's lock of that name, so a plan can use Six's libraries
+/// without copying their locks.
+pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, path: []const u8) ![]const u8 {
     try checkPath(path);
     const cwd = std.Io.Dir.cwd();
-    if (cwd.access(io, path, .{})) |_| return path else |err| if (err != error.FileNotFound) return err;
-    inline for (.{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock" }) |name| if (std.mem.eql(u8, path, name)) {
+    const arm = builtin.cpu.arch == .aarch64 and std.mem.endsWith(u8, path, ".lock") and !std.mem.endsWith(u8, path, "-aarch64.lock");
+    const sibling = if (arm) try std.fmt.allocPrint(a, "{s}-aarch64.lock", .{path[0 .. path.len - ".lock".len]}) else path;
+    for ([_][]const u8{ sibling, path }) |found| {
+        cwd.access(io, found, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
+        const text = try cwd.readFileAlloc(io, found, a, .limited(2048));
+        if (arm and (std.mem.find(u8, text, "x86_64") != null or std.mem.find(u8, text, "-x64") != null)) {
+            try log.print("{s} pins x86-64 tools; add {s} for this ARM64 host\n", .{ found, sibling });
+            return error.MissingAarch64Lock;
+        }
+        return found;
+    }
+    const own = if (builtin.cpu.arch == .aarch64)
+        .{ "bootstrap-aarch64.lock", "node-aarch64.lock", "node-glibc-aarch64.lock" }
+    else
+        .{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock" };
+    inline for (own) |name| if (std.mem.eql(u8, sibling, name)) {
         provisioning.lockUncancelable(io);
         defer provisioning.unlock(io);
         const copy = ".out/locks/" ++ name;
@@ -913,6 +929,7 @@ pub fn toolchainLock(io: std.Io, path: []const u8) ![]const u8 {
         try staged.replace(io);
         return copy;
     };
+    try log.print("missing toolchain lock {s}\n", .{sibling});
     return error.FileNotFound;
 }
 
@@ -952,7 +969,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     action.inputs = inputs_built;
 
     if (action.argv.len == 0 or action.outputs.len == 0) return error.InvalidAction;
-    const lock = try toolchainLock(io, action.toolchain);
+    const lock = try toolchainLock(io, allocator, log, action.toolchain);
     const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, lock, allocator, .limited(2048));
     var toolchain_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(toolchain, &toolchain_digest, .{});
