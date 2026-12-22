@@ -1509,8 +1509,32 @@ fi
         (repo / 'plan.roc').write_text(plan.replace('"pnpm.pins"', '""'))
         self.assertIn('has no SHA-512 integrity', self.cli('build', cwd=repo, code=1))
         (repo / 'plan.roc').write_text(plan)
-        (repo / 'pnpm-lock.yaml').write_text(locked.replace(f'{{tarball: {archive}}}', '{commit: 1c6264b, repo: git@example.com:ms.git, type: git}'))
-        self.assertIn('needs git to fetch it. Depend on its archive instead', self.cli('build', cwd=repo, code=1))
+
+        # pnpm clones what other hosts keep in git, so it gets their archives of
+        # the commit instead. Two packages here share one.
+        commit = '1c6264b795492e8fdecbc82cb8802fcfbfc08d26'
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            for name, text in {f'{part}/{file}': text for part in ('one', 'two') for file, text in {
+                    'package.json': json.dumps({'name': part, 'version': '1.0.0'}), 'index.js': f'module.exports = "{part}"'}.items()}.items():
+                info = tarfile.TarInfo(f'repo-{commit}/{name}')
+                info.size = len(text)
+                tar.addfile(info, io.BytesIO(text.encode()))
+        _, env, origin, requests = self.https({f'/me/repo/archive/{commit}.tar.gz': data.getvalue()})
+        (repo / 'package.json').write_text(json.dumps({
+            'packageManager': ten.split('+')[0], 'scripts': {'start': 'node -p "require(\'one\') + require(\'two\')"'},
+            'dependencies': {part: f'git+{origin}/me/repo.git#{commit}&path:/{part}' for part in ('one', 'two')}}))
+        locked = f"lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n" + ''.join(
+            f'      {part}:\n        specifier: git+{origin}/me/repo.git#{commit}&path:/{part}\n        version: git+{origin}/me/repo.git#{commit}&path:/{part}\n' for part in ('one', 'two')) + '\npackages:\n' + ''.join(
+            f'\n  {part}@git+{origin}/me/repo.git#{commit}&path:/{part}:\n    resolution: {{commit: {commit}, path: /{part}, repo: {origin}/me/repo.git, type: git}}\n    version: 1.0.0\n' for part in ('one', 'two')) + '\nsnapshots:\n' + ''.join(
+            f'\n  {part}@git+{origin}/me/repo.git#{commit}&path:/{part}: {{}}\n' for part in ('one', 'two'))
+        (repo / 'pnpm-lock.yaml').write_text(locked)
+        (repo / 'plan.roc').write_text(plan.replace('https://npm.jsr.io', origin))
+        log = self.cli('pin', 'pnpm.pins', cwd=repo, env=env)
+        self.assertEqual((repo / log.split('artifact //app:ran/log: ')[1].splitlines()[0]).read_text(), 'onetwo\n')
+        self.assertEqual(len(requests), 1)
+        (repo / 'pnpm-lock.yaml').write_text(locked.replace(f'repo: {origin}', 'repo: file:///srv'))
+        self.assertIn('is in a git repository without an https address: file:///srv/me/repo.git', self.cli('build', cwd=repo, code=1, env=env))
 
     def test_pnpm_platforms(self):
         # One plan and lockfile pick each CPU's and C library's own Node and native packages.

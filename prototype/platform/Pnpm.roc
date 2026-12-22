@@ -17,8 +17,8 @@ Pnpm := [].{
 
 		## A file with the hashes that package.json and the lockfile lack, which
 		## `six pin FILE` writes, or empty. They are pnpm's own, if
-		## `packageManager` has none, and those of GitHub archives, if
-		## pnpm 9 or 10 wrote the lockfile.
+		## `packageManager` has none, those of GitHub archives, if pnpm 9 or 10
+		## wrote the lockfile, and those of git repositories elsewhere.
 		pins : Str,
 
 		## Files besides package.json that pnpm reads to install, such as
@@ -106,7 +106,7 @@ under : Str, Str -> Str
 under = |root, path| if (root == "" or root == ".") path else if (path == "." or path == "") root else "${root}/${path}"
 
 ## A tarball, and where pnpm finds it under `.six`: in `registry` if npm's is the
-## default registry and has it, or else in `hosts`.
+## default registry and has it, in `git` if pnpm would clone it, or else in `hosts`.
 Tarball : { id : Str, url : Str, path : Str, digest : Build.Digest }
 
 ## Each registry with its scope, which is empty for the default one.
@@ -263,12 +263,14 @@ read_lock = |text, platform_name, node_version, sources| {
 	}
 	Ok({
 		importers,
-		tarballs: found.map(
-			|place| match place {
-				Remote(pin) => [pin]
-				_ => []
+		# Packages in directories of one repository share its archive.
+		tarballs: found.fold(
+			{ pins: [], seen: Set.empty() },
+			|{ pins, seen }, place| match place {
+				Remote(pin) if !seen.contains(pin.path) => { pins: pins.append(pin), seen: seen.insert(pin.path) }
+				_ => { pins, seen }
 			},
-		).join(),
+		).pins,
 		local: found.map(
 			|place| match place {
 				Local(path) => [path]
@@ -327,10 +329,47 @@ locate = |id, lines, sources| if id.starts_with("node@runtime:") {
 	match (field("directory"), field("tarball"), id.split_last("@")) {
 		(Ok(directory), _, _) => local_path(id, directory)
 		(_, Ok(file), _) if file.starts_with("file:") and sha512 => local_path(id, file.drop_prefix("file:"))
-		_ if field("type") == Ok("git") => Err("pnpm-lock.yaml: ${id} needs git to fetch it. Depend on its archive instead, such as https://codeload.github.com/OWNER/REPO/tar.gz/COMMIT")
+		_ if field("type") == Ok("git") => {
+			commit = field("commit") ?? ""
+			match archive(field("repo") ?? "", commit) {
+				Ok(url) => remote(id, url, "git/${commit}", "", sources).map_ok(|tarball| Remote(tarball))
+				Err(message) => Err("pnpm-lock.yaml: ${id} ${message}")
+			}
+		}
 		(_, Ok(url), _) if url.starts_with("https://") => remote(id, url, "hosts/${url.drop_prefix("https://")}", field("integrity") ?? "", sources).map_ok(|tarball| Remote(tarball))
 		(_, Err(_), Ok({ before: package_name, after: version })) => in_registry(package_name, version, field("integrity") ?? "", sources).map_ok(|tarball| Remote(tarball))
 		_ => Err("pnpm-lock.yaml: ${id} is not a local path or a tarball with an https URL")
+	}
+}
+
+## Where the host of a git repository serves a commit as an archive. Most hosts,
+## such as Codeberg, SourceHut and others that run Forgejo, share one form.
+archive : Str, Str -> Try(Str, Str)
+archive = |repo, commit| {
+	# Either SCHEME://USER@HOST/PATH or USER@HOST:PATH.
+	(scheme, address) = match (repo.split_first("://"), repo.split_first(":")) {
+		(Ok({ before, after }), _) => (before, after)
+		(_, Ok({ before, after })) => ("ssh", "${before}/${after}")
+		_ => ("", "")
+	}
+	(server, directory) = match address.split_first("/") {
+		Ok({ before, after }) => (before.split_last("@").map_ok(|{ after: name, .. }| name) ?? before, after.drop_suffix("/").drop_suffix(".git"))
+		Err(_) => ("", "")
+	}
+	# The port of another protocol is not that of https.
+	host = if (scheme == "https") server else server.split_first(":").map_ok(|{ before, .. }| before) ?? server
+	if !["https", "http", "ssh", "git"].contains(scheme) or host == "" or directory == "" {
+		Err("is in a git repository without an https address: ${repo}")
+	} else if commit.count_utf8_bytes() != 40 or !commit.to_utf8().all(|byte| (byte >= 48 and byte <= 57) or (byte >= 97 and byte <= 102)) {
+		Err("names no commit")
+	} else if host == "github.com" {
+		Ok("https://codeload.github.com/${directory}/tar.gz/${commit}")
+	} else if host.starts_with("gitlab.") {
+		Ok("https://${host}/${directory}/-/archive/${commit}.tar.gz")
+	} else if host == "bitbucket.org" {
+		Ok("https://bitbucket.org/${directory}/get/${commit}.tar.gz")
+	} else {
+		Ok("https://${host}/${directory}/archive/${commit}.tar.gz")
 	}
 }
 
@@ -476,7 +515,7 @@ describe = |spec, toolchain, registry, locked, pinned, running| {
 							manifests.append("pnpm-lock.yaml").concat(members.map(|path| "${path}/package.json")).drop_if(|path| covers(install_local, path)),
 						).concat(install_local.map(|path| clean(path, []))).concat(bins).concat(
 							tarballs.map_with_index(|{ path, .. }, i| Build.artifact(fetched.get(i) ?? pnpm, "source", ".six/${path}")),
-						).concat([Build.artifact(pnpm, "source", ".six/pnpm"), Build.text(install_script, ".six/install.mjs")]),
+						).concat([Build.artifact(pnpm, "source", ".six/pnpm"), Build.text(install_script, ".six/install.mjs")]).concat(if (tarballs.any(|{ path, .. }| path.starts_with("git/"))) [Build.text(git_script, ".six/bin/git")] else []),
 						outputs: importers.map(|{ path, .. }| Build.tree(modules(path), modules(path))),
 					}),
 				),
@@ -587,6 +626,26 @@ bin_script = Str.join_with(
 	"\n",
 )
 
+## Stands in for git when pnpm fetches a commit, with the archive that Six
+## downloaded. A commit names its files, whichever repository it is in.
+git_script : Str
+git_script = Str.join_with(
+	[
+		"#!/bin/sh",
+		"case \"\$1 \$2\" in",
+		"  clone\\ *) for directory; do :; done; mkdir -p \"\$directory/.git\" ;;",
+		"  init\\ *) mkdir -p .git ;;",
+		"  remote\\ add | fetch\\ --depth) ;;",
+		"  checkout\\ *) tar -xzf \"\${0%/*}/../git/\$2\" --strip-components=1 && echo \"\$2\" >.git/HEAD ;;",
+		"  rev-parse\\ HEAD) cat .git/HEAD ;;",
+		"  config\\ --*) exit 1 ;;",
+		"  *) echo \"Six gives pnpm an archive of the commit, not a repository, so it cannot run: git \$*\" >&2; exit 128 ;;",
+		"esac",
+		"",
+	],
+	"\n",
+)
+
 ## Serves the downloaded tarballs to pnpm on this sandbox's own loopback, then
 ## drops the files where pnpm records the time of the install. If the lockfile
 ## pins Node, pnpm gets a package that runs the toolchain's copy of it, so the
@@ -689,6 +748,7 @@ install_script = Str.join_with(
 		"    first.unshift(\"--require\", process.cwd() + \"/.six/tunnel.cjs\");",
 		"  }",
 		"}",
+		"process.env.PATH = process.cwd() + \"/.six/bin:\" + process.env.PATH;",
 		"server.listen(4873, \"127.0.0.1\", () => {",
 		"  spawn(pnpm, [...first, \"install\", ...flags], { stdio: \"inherit\" }).on(\"exit\", (code) => {",
 		"    for (const path of missing) console.error(\"Six did not download \" + path);",

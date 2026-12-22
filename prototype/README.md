@@ -712,12 +712,21 @@ Pnpm.workspace({ ... }).with_origins(["https://npm.jsr.io", "https://codeload.gi
 
 A server must send the file itself, because Six follows no redirects. It sends no
 credentials either, so private registries do not work. A `github:` dependency works,
-as pnpm locks it to an archive. If the lockfile says `type: git`, pnpm would need git
-to fetch the package, and Six refuses it.
+as pnpm locks it to an archive.
 
-pnpm 9 and 10 record no hash for GitHub archives, and `packageManager` may lack
-pnpm's own. For these, name a file such as `pnpm.pins` in `pins`, run `six pin
-pnpm.pins`, and [commit it](#a-plan-can-pin-what-no-lockfile-hashes).
+If the lockfile says `type: git`, pnpm would clone the repository, as it does for
+Codeberg or an `ssh` address. Six gives it the host's archive of that commit
+instead, over `https`. GitHub, GitLab, Bitbucket, SourceHut and any Forgejo or
+Gitea server have such archives, and need their origin in the plan. An archive
+lacks the files that the repository marks `export-ignore`. It lacks submodules too,
+so pnpm 11 and 12 refuse a package that has any. A package with a `prepare` script
+needs the workspace's permission, as it does for pnpm itself, and the script has no
+network to install `devDependencies` from.
+
+The lockfile holds no hash for these packages. pnpm 9 and 10 record none for GitHub
+archives either, and `packageManager` may lack pnpm's own. For all of them, name a
+file such as `pnpm.pins` in `pins`, run `six pin pnpm.pins`, and
+[commit it](#a-plan-can-pin-what-no-lockfile-hashes).
 
 pnpm runs the install scripts of the packages that the workspace lists in
 `onlyBuiltDependencies` or `allowBuilds`, and of no others, even if it sets
