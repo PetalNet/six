@@ -59,7 +59,7 @@ bootstrap() (
     .out/seed build self
   )
 
-  # A fresh store has exactly one producer for each of these names. A missing
+  # A fresh store has exactly one output with each of these names. A missing
   # or ambiguous output fails installation rather than picking an old artifact.
   for name in six six-configure libhost.a host.o roc_platform_abi.zig; do
     cp -T "$seed"/.out/store/*/"$name" "$seed/$name"

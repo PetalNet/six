@@ -847,16 +847,23 @@ read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
 runs the declared command. On a miss the executor mounts private, writable
 copies of the bytes it hashed, so tools may write beside their sources, and
-gives the action fresh output space. It copies named outputs to
-`.out/store/.pending`, syncs the files, directories and receipt, then publishes
-the whole directory by rename to `.out/store/<input-key>` and syncs the store.
-A failed collection publishes nothing. The next publication clears abandoned staging.
+gives the action fresh output space.
 
-The key includes the task/action specification, toolchain lockfile, a versioned
-execution policy, and framed bytes of each source or dependency artifact. A
-consumer hashes the **artifact bytes it uses**, not its producer's action key
-or unrelated graph nodes. Artifact inputs must name outputs of explicit
-prerequisites. No live host `/usr` is mounted. Both `test` and `docs` run a
+The store is content-addressed. Six stages the named outputs in
+`.out/store/.pending`, hashes each one, syncs it, and renames it to
+`.out/store/<digest>/<name>`, where the digest covers the output's name, bytes and
+execute bits. Then it writes `.out/actions/<key>`, which lists the outputs that the
+action made. Actions that make the same output share one copy. A failed collection
+publishes nothing. The next publication clears abandoned staging. If an output is
+missing from the store, the action that made it runs again.
+
+The key covers what the tool can see: its command, environment, input paths and
+their bytes, declared outputs, toolchain lockfile and a versioned execution policy. It
+leaves out the names of tasks and of files outside the sandbox, so renaming a task
+runs nothing. A task that chooses others does read their names. A consumer hashes the
+**artifact bytes it uses**, not its producer's action key, so a producer that runs
+again and makes the same bytes stops the rebuild there. Artifact inputs must name
+outputs of explicit prerequisites. No live host `/usr` is mounted. Both `test` and `docs` run a
 private copy of the runtime binary in the sandbox. The test compares its output
 with the uppercased source and publishes `test.txt` on success. The docs action
 captures the actual output in a standalone `README.md`.

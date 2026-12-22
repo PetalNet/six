@@ -167,7 +167,7 @@ class Six(unittest.TestCase):
             return log, re.findall(r'^building //p:(\S+)', log, re.M)
 
         def result(log, id):
-            return self.work / re.search(rf'^(?:artifact //p:{re.escape(id)}/result|cache hit //p:{re.escape(id)}): (\S{{75}})', log, re.M)[1] / 'result'
+            return self.work / log.split(f'artifact //p:{id}/result: ')[1].splitlines()[0]
 
         write('Local("")', 'welcome', '^1.0.0')
         log, ran = build()
@@ -342,6 +342,54 @@ fi
         self.assertIn('building //app:generate', log)
         self.assertIn('cache hit //app:server', log)
 
+    def test_content_addressed_store(self):
+        def plan(tasks):
+            self.plan.write_text(textwrap.dedent("""\
+                app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+                import pf.Build
+
+                sh = |name, script, inputs, outputs| Build.task(name, "runtime", Run({
+                    toolchain: "node.lock",
+                    argv: ["/bin/sh", "-ec", script],
+                    env: [{ name: "PATH", value: "/bin" }],
+                    inputs,
+                    outputs: [Build.output("text", "text")].concat(outputs),
+                }))
+
+                make = |name, script| sh(name, "${script} echo leaf > tree/leaf", [], [Build.tree("tree", "tree")])
+
+                use = |name, built| sh(name, "cat text tree/leaf > /tmp/out/text", [Build.artifact(built, "text", "text"), Build.artifact(built, "tree", "tree")], [])
+
+                plan = [TASKS]
+                """).replace('TASKS', tasks))
+
+        entries = lambda: sorted(path.name for path in (self.out / 'store').iterdir())
+        ran = lambda log: re.findall(r'^building (\S+)', log, re.M)
+        plan('make("//a", "echo same > /tmp/out/text;").and_then(|built| use("//use", built))')
+        self.assertEqual(ran(self.cli('build')), ['//a', '//use'])
+        first = entries()
+        self.assertEqual(len(first), 3)
+
+        # Names of tasks are not part of a key.
+        plan('make("//b", "echo same > /tmp/out/text;").and_then(|built| use("//other", built))')
+        self.assertEqual(ran(self.cli('build')), [])
+
+        # Another action with the same outputs shares them, and what follows does not run.
+        plan('make("//b", "echo sa > text; echo same > /tmp/out/text;").and_then(|built| use("//other", built))')
+        self.assertEqual(ran(self.cli('build')), ['//b'])
+        self.assertEqual(entries(), first)
+
+        # Only a different output adds an entry, whatever else the action made.
+        plan('make("//b", "echo new > /tmp/out/text;")')
+        self.assertEqual(ran(self.cli('build')), ['//b'])
+        self.assertEqual(len(entries()), 4)
+
+        # An action whose outputs are gone runs again.
+        shutil.rmtree(self.out / 'store')
+        self.assertEqual(ran(self.cli('build')), ['//b'])
+        self.assertEqual(len(entries()), 2)
+
     def test_demo_groups(self):
         self.serve()
         log = self.cli('build', 'test')
@@ -365,9 +413,8 @@ fi
         lock = self.work / 'examples/cargo/Cargo.lock'
         crates = lambda log, verb: sorted(re.findall(rf'{verb} //cargo:(\w+)@', log))
 
-        def run(log):
-            binary = self.work / log.split('//cargo:app@0.1.0/app: ')[1].splitlines()[0]
-            return subprocess.check_output([binary / 'app' if binary.is_dir() else binary], text=True)
+        binary = lambda log: self.work / log.split('artifact //cargo:app@0.1.0/app/app: ')[1].splitlines()[0]
+        run = lambda log: subprocess.check_output([binary(log)], text=True)
 
         first = self.cli('build', 'crates')
         self.assertEqual(crates(first, 'building'), ['app', 'formal', 'itoa', 'words'])
@@ -415,7 +462,7 @@ fi
             self.assertIn(reason, self.cli('build', 'crates', code=1))
         lock.write_text(locked)
         workspace = self.work / 'examples/cargo/Cargo.toml'
-        size = lambda log: (self.work / log.split('//cargo:app@0.1.0/app: ')[1].splitlines()[0] / 'app').stat().st_size
+        size = lambda log: binary(log).stat().st_size
         self.cli('build', 'crates')
         separate = size(self.cli('build', 'crates'))
         workspace.write_text(workspace.read_text() + '[profile.release]\nlto = true\n')
@@ -654,8 +701,8 @@ fi
 
         def build():
             log = self.cli('build', 'app')
-            store = re.findall(r'(?://app|//app/app): (\.out/store/[0-9a-f]+)', log)[-1]
-            return sorted(re.findall('building (//.*?) ', log)), subprocess.run([self.work / store / 'app'], capture_output=True, text=True, check=True).stderr
+            binary = self.work / log.split('artifact //app/app: ')[1].splitlines()[0]
+            return sorted(re.findall('building (//.*?) ', log)), subprocess.run([binary], capture_output=True, text=True, check=True).stderr
 
         self.assertEqual(build(), (['//app', '//half', '//half:object'], 'hello 42 7\n'))
         self.assertEqual(build(), ([], 'hello 42 7\n'))
@@ -671,8 +718,8 @@ fi
         built = lambda log: sorted(re.findall('building (//.*?) ', log))
 
         def run(log, name):
-            store = re.findall(rf'(?:/{name}|/link): (\.out/store/[0-9a-f]+)(?:/{name})?$', log, flags=re.M)
-            result = subprocess.run([self.work / store[-1] / name], capture_output=True, text=True, check=True)
+            binary = self.work / re.findall(rf'^artifact //.*/{name}: (.*)$', log, re.M)[-1]
+            result = subprocess.run([binary], capture_output=True, text=True, check=True)
             return result.stdout + result.stderr
 
         log = self.cli('build', 'interop')
@@ -776,7 +823,7 @@ fi
 
         def read():
             log = self.cli('build', 'read')
-            return re.findall(r'^building (\S+)', log, re.M), (self.work / re.search(r'^(?:artifact|cache hit) //read(?:/text)?: (\S{75})', log, re.M)[1] / 'text').read_text()
+            return re.findall(r'^building (\S+)', log, re.M), (self.work / log.split('artifact //read/text: ')[1].splitlines()[0]).read_text()
 
         self.assertEqual(read(), (['//read'], '\n'.join(links.values()) + '\nfilefile\n'))
         # What a link names on the host is no input, but the link itself is.
@@ -1238,7 +1285,7 @@ fi
             f'https://codeload.github.com/elm/{name}/legacy.zip/refs/tags/{version}' for name, version in [('core', '1.0.5'), ('json', '1.1.3'), ('json', '1.1.4')]])
         log = self.cli('build', cwd=repo)
         self.assertNotIn('building //elm:home', log)
-        packages = repo / log.split('cache hit //elm:home: ')[1].splitlines()[0] / 'home/0.19.1/packages'
+        packages = repo / log.split('artifact //elm:home/home: ')[1].splitlines()[0] / '0.19.1/packages'
         self.assertEqual(json.loads((packages / 'elm/json/1.1.3/elm.json').read_text())['version'], '1.1.3')
         # Elm reads names by length, then the newest version before the others.
         self.assertEqual((packages / 'registry.dat').read_bytes(),
@@ -1312,10 +1359,10 @@ fi
             (repo / path).write_text('stale')
         log = self.cli('build', cwd=repo)
         self.assertNotIn('building //pub', log)
-        result = lambda name: repo / log.split(f'cache hit {name}: ')[1].splitlines()[0]
-        self.assertEqual((result('//pub:app') / 'log').read_text(), 'HELLO/WORLD\n')
-        self.assertEqual((result('//pub:say') / 'log').read_text(), "[a b, it's]\n")
-        self.assertEqual((result('//pub:say') / 'files/made/out.txt').read_text(), 'made')
+        result = lambda output: (repo / log.split(f'artifact {output}: ')[1].splitlines()[0])
+        self.assertEqual(result('//pub:app/log').read_text(), 'HELLO/WORLD\n')
+        self.assertEqual(result('//pub:say/log').read_text(), "[a b, it's]\n")
+        self.assertEqual((result('//pub:say/files') / 'made/out.txt').read_text(), 'made')
         # Only the command that reads a file runs again.
         (repo / 'bin/app.dart').write_text(files['bin/app.dart'].replace('shout(greet())', 'greet()'))
         log = self.cli('build', cwd=repo)
@@ -1459,7 +1506,7 @@ fi
 
         def build():
             log = self.cli('build', cwd=repo)
-            text = (repo / re.search(r'^(?:artifact|cache hit) //local:all(?:/log)?: (\S{75})', log, re.M)[1] / 'log').read_text()
+            text = (repo / log.split('artifact //local:all/log: ')[1].splitlines()[0]).read_text()
             return set(re.findall(r'^building //local(\S+)', log, re.M)), text
 
         self.assertEqual(build()[1], 'tool ran\na1\nl1\na.txt\nc1\n// patched\n')
@@ -1554,8 +1601,9 @@ fi
 
         # The digest names the source, so a chosen graph reuses the cached one.
         self.assertIn('cache hit //file', self.cli('build', 'chosen', env=env))
-        # The plan already states this one, so no origin needs declaring.
-        self.assertIn('building //again', self.cli('build', 'declared', env=env))
+        # The plan already states this one, so no origin needs declaring. `//shown`
+        # is the same action, so its result serves here too.
+        self.assertIn('cache hit //again', self.cli('build', 'declared', env=env))
         self.assertEqual(len(requests), 2)
 
         for group in ('undeclared', 'prefix', 'widen'):
@@ -1603,7 +1651,7 @@ exec {shutil.which('bwrap')} "$@"
 ''')
         wrapper.chmod(0o755)
         env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='2')
-        for name in ('held', 'unrelated', 'a', 'b'):
+        for name in ('held', 'unrelated', 'quick', 'a', 'b'):
             (self.work / f'{name}.txt').write_text(name)
         self.plan.write_text(textwrap.dedent("""\
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
@@ -1646,7 +1694,7 @@ exec {shutil.which('bwrap')} "$@"
                 { name: "//branches", group: "share", outputs: ["text"] },
                 join("//joined", "x", [
                     read(held).and_then(|_| join("//after", "x", [choose("//inner", "x", |_| cat("//slow", "x", [file("b")]))])),
-                    read(cat("//quick", "x", [file("a")])).and_then(|_| cat("//unrelated", "x", [file("unrelated")])),
+                    read(cat("//quick", "x", [file("quick")])).and_then(|_| cat("//unrelated", "x", [file("unrelated")])),
                 ]),
             )
 
@@ -1734,7 +1782,7 @@ exec {shutil.which('bwrap')} "$@"
         self.plan.write_text(original)
         self.cli('build', 'internal')
         entry, = (self.out / 'store').iterdir()
-        self.assertEqual({p.name for p in entry.iterdir()}, {'.complete', 'message'})
+        self.assertEqual([p.name for p in entry.iterdir()], ['message'])
 
     def test_stalled_and_incompatible_clients(self):
         self.serve()

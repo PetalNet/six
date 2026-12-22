@@ -179,12 +179,31 @@ pub const Plan = struct {
 /// A finished task's outputs: a directory in the store that holds each by
 /// name, or, with a digest, one verified source to mount in place.
 pub const Built = struct {
-    path: []const u8,
+    /// A fetched source, which `digest` identifies, or empty for an action.
+    path: []const u8 = "",
     digest: ?[]const u8 = null,
+    outputs: []const Stored = &.{},
 
     /// Where the output `name`, or a path inside it, is.
     fn find(self: Built, a: std.mem.Allocator, name: []const u8) ![]const u8 {
-        return std.fs.path.join(a, &.{ self.path, if (self.digest == null) name else name["source".len..] });
+        if (self.digest != null) return std.fs.path.join(a, &.{ self.path, name["source".len..] });
+        for (self.outputs) |output| {
+            if (Task.holds(output.name, name)) return std.fmt.allocPrint(a, ".out/store/{s}/{s}", .{ output.entry, name });
+        }
+        return error.UnknownOutput;
+    }
+};
+
+/// An output in the store. `entry` is a digest of its name and contents, so
+/// actions that make the same output share it.
+const Stored = struct {
+    name: []const u8,
+    entry: []const u8,
+    /// The digest that `hashTree` gives a kept tree.
+    tree: ?[]const u8 = null,
+
+    fn path(self: Stored, a: std.mem.Allocator) ![]const u8 {
+        return std.fmt.allocPrint(a, ".out/store/{s}/{s}", .{ self.entry, self.name });
     }
 };
 
@@ -788,68 +807,113 @@ fn hashTree(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
-/// Moves a kept tree into the store and writes its digest beside it. One sync
-/// of the file system is far cheaper than one for each of its files.
-fn publishTree(io: std.Io, allocator: std.mem.Allocator, built: []const u8, pending: []const u8, name: []const u8) !void {
+/// Moves a kept tree to `root` and returns its digest. One sync of the file
+/// system is far cheaper than one for each of its files.
+fn stageTree(io: std.Io, allocator: std.mem.Allocator, built: []const u8, root: []const u8) ![64]u8 {
     const cwd = std.Io.Dir.cwd();
     const digest = try hashTree(io, allocator, built);
-    const root = try std.fs.path.join(allocator, &.{ pending, name });
-    const receipt = try std.fs.path.join(allocator, &.{ pending, tree_digests, name });
-    for ([_][]const u8{ root, receipt }) |path| try cwd.createDirPath(io, std.fs.path.dirname(path).?);
+    try cwd.createDirPath(io, std.fs.path.dirname(root).?);
     try cwd.rename(built, cwd, root, io);
-    try cwd.writeFile(io, .{ .sub_path = receipt, .data = &digest });
     if (windows) {
         const archive = try cwd.openFile(io, root, .{ .mode = .read_write });
         defer archive.close(io);
-        return archive.sync(io);
+        try archive.sync(io);
+        return digest;
     }
     const dir = try cwd.openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
     if (std.os.linux.errno(std.os.linux.syncfs(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
+    return digest;
 }
 
-fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, store: []const u8, outputs: []const Output) !void {
+/// Copies an output that is not a kept tree to `root`, beneath `stage`, and
+/// hashes the bytes that the store will hold.
+fn stageCopy(io: std.Io, allocator: std.mem.Allocator, built: []const u8, stage: []const u8, root: []const u8, hash: *std.crypto.hash.sha2.Sha256) !void {
+    const cwd = std.Io.Dir.cwd();
+    const tree = try Tree.list(io, allocator, built, &.{});
+    hashBytes(hash, if (tree.directory) "directory" else "file");
+    if (tree.directory) try cwd.createDirPath(io, root);
+    var synced: std.StringHashMapUnmanaged(void) = .empty;
+    var buffer: [64 * 1024]u8 = undefined;
+    for (tree.files) |entry| {
+        if (entry.link != null) return error.NonRegularFile;
+        const staged = try tree.join(allocator, root, entry);
+        try copyFile(io, try tree.join(allocator, built, entry), staged, .{ .make_path = true });
+        const file = try cwd.openFile(io, staged, .{ .mode = if (windows) .read_write else .read_only });
+        defer file.close(io);
+        hashBytes(hash, entry.path);
+        hashBytes(hash, if (entry.executable) "x" else "-");
+        try hashContents(io, hash, file, 0, (try file.stat(io)).size, &buffer);
+        try file.sync(io);
+        var parent = std.fs.path.dirname(staged).?;
+        while (parent.len >= stage.len) : (parent = std.fs.path.dirname(parent).?) {
+            if ((try synced.getOrPut(allocator, parent)).found_existing) break;
+            try syncDir(io, parent);
+        }
+    }
+}
+
+/// Stores an action's outputs, each under a digest of what it holds, then
+/// records at `receipt` which ones the action made.
+fn publish(io: std.Io, allocator: std.mem.Allocator, work: []const u8, receipt: []const u8, outputs: []const Output) ![]const Stored {
     publication.lockUncancelable(io);
     defer publication.unlock(io);
     const cwd = std.Io.Dir.cwd();
     const pending = ".out/store/.pending";
     try cwd.deleteTree(io, pending);
-    try cwd.createDirPath(io, pending);
-    errdefer cwd.deleteTree(io, pending) catch {};
-    var synced: std.StringHashMapUnmanaged(void) = .empty;
-    for (outputs) |output| {
+    defer cwd.deleteTree(io, pending) catch {};
+    const stored = try allocator.alloc(Stored, outputs.len);
+    const stages = try allocator.alloc([]const u8, outputs.len);
+    // Stage every output first, so a missing one leaves nothing in the store.
+    for (outputs, stored, stages, 0..) |output, *result, *stage, i| {
         const built = try std.fs.path.join(allocator, &.{ work, output.path });
-        const root = try std.fs.path.join(allocator, &.{ pending, output.name });
+        stage.* = try std.fmt.allocPrint(allocator, "{s}/{d}", .{ pending, i });
+        try cwd.createDirPath(io, stage.*);
+        const root = try std.fs.path.join(allocator, &.{ stage.*, output.name });
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hashBytes(&hash, "six-output-v1");
+        hashBytes(&hash, output.name);
+        var tree: ?[]const u8 = null;
         if (output.tree) {
-            try publishTree(io, allocator, built, pending, output.name);
-            continue;
-        }
-        const tree = try Tree.list(io, allocator, built, &.{});
-        if (tree.directory) try cwd.createDirPath(io, root);
-        for (tree.files) |entry| {
-            if (entry.link != null) return error.NonRegularFile;
-            const staged = try tree.join(allocator, root, entry);
-            try copyFile(io, try tree.join(allocator, built, entry), staged, .{ .make_path = true });
-            const file = try cwd.openFile(io, staged, .{ .mode = if (windows) .read_write else .read_only });
-            defer file.close(io);
-            try file.sync(io);
-            var parent = std.fs.path.dirname(staged).?;
-            while (parent.len > pending.len) : (parent = std.fs.path.dirname(parent).?) {
-                if ((try synced.getOrPut(allocator, parent)).found_existing) break;
-                try syncDir(io, parent);
-            }
-        }
+            tree = try allocator.dupe(u8, &try stageTree(io, allocator, built, root));
+            hashBytes(&hash, "tree");
+            hashBytes(&hash, tree.?);
+        } else try stageCopy(io, allocator, built, stage.*, root, &hash);
+        result.* = .{ .name = output.name, .entry = try allocator.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower)), .tree = tree };
     }
-    {
-        // Windows refuses to rename a directory holding an open file.
-        const receipt = try cwd.createFile(io, pending ++ "/.complete", .{});
-        defer receipt.close(io);
-        try receipt.writeStreamingAll(io, "complete\n");
-        try receipt.sync(io);
+    for (stored, stages) |output, stage| {
+        const entry = try std.fmt.allocPrint(allocator, ".out/store/{s}", .{output.entry});
+        if (cwd.access(io, try output.path(allocator), .{})) |_| continue else |err| if (err != error.FileNotFound) return err;
+        try cwd.deleteTree(io, entry);
+        try cwd.rename(stage, cwd, entry, io);
     }
-    try syncDir(io, pending);
-    try cwd.rename(pending, cwd, store, io);
     try syncDir(io, ".out/store");
+    try cwd.createDirPath(io, ".out/actions");
+    var staged = try cwd.createFileAtomic(io, receipt, .{ .replace = true });
+    defer staged.deinit(io);
+    try staged.file.writeStreamingAll(io, try std.json.Stringify.valueAlloc(allocator, stored, .{}));
+    try staged.file.sync(io);
+    try staged.replace(io);
+    try syncDir(io, ".out/actions");
+    return stored;
+}
+
+/// The outputs that an earlier run of an action stored, or null if it has not
+/// run or the store no longer has them all.
+fn recall(io: std.Io, allocator: std.mem.Allocator, receipt: []const u8) !?[]const Stored {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, receipt, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    const stored = try std.json.parseFromSliceLeaky([]const Stored, allocator, text, .{});
+    for (stored) |output| {
+        const kind = (statEntry(io, try output.path(allocator)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        }).kind;
+        if (kind != .file and kind != .directory) return error.NonRegularFile;
+    }
+    return stored;
 }
 
 fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
@@ -1070,21 +1134,8 @@ pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, name
 }
 
 const tree_pin = "tree:sha256:";
-/// Where a finished action's store keeps the digest of each kept tree.
-const tree_digests = ".trees";
 
-/// The digest of a kept tree in a finished action's store, or null for an
-/// output that was copied.
-fn keptTree(io: std.Io, allocator: std.mem.Allocator, store: []const u8, output: []const u8) !?[]const u8 {
-    const path = try std.fmt.allocPrint(allocator, "{s}/" ++ tree_digests ++ "/{s}", .{ store, output });
-    const digest = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(65)) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return null,
-        else => return err,
-    };
-    return try std.fmt.allocPrint(allocator, "{s}{s}", .{ tree_pin, digest });
-}
-
-fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, deps: []const u32, results: []const ?Built, task: Task, declared: Action) ![]const u8 {
+fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, deps: []const u32, results: []const ?Built, task: Task, declared: Action) ![]const Stored {
     // A fetched source is pinned like a package's download: its digest stands
     // for its bytes, and the action mounts it in place.
     var action = declared;
@@ -1093,11 +1144,12 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         if (input.producer == null) continue;
         const producer = try Plan.producerOf(tasks, deps, task, input.*);
         const built = results[producer] orelse return error.DependencyNotBuilt;
-        if (built.digest == null) if (try keptTree(io, allocator, built.path, input.output.?)) |digest| {
+        for (built.outputs) |output| if (output.tree) |digest| if (std.mem.eql(u8, output.name, input.output.?)) {
             if (input.overlay) return error.InvalidInput;
-            input.* = .{ .path = input.path, .source = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ built.path, input.output.? }), .digest = digest };
-            continue;
+            input.* = .{ .path = input.path, .source = try output.path(allocator), .digest = try std.fmt.allocPrint(allocator, "{s}{s}", .{ tree_pin, digest }) };
+            break;
         };
+        if (input.producer == null) continue;
         const digest = built.digest orelse continue;
         // A path inside an archive keys on its own bytes, not the archive's.
         if (!std.mem.eql(u8, input.output.?, "source")) continue;
@@ -1124,23 +1176,22 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     if (!std.mem.eql(u8, task.host, expected)) return error.UnsupportedPlatform;
     if (!windows or lock_host != null) try provision(io, allocator, log, lock);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hashBytes(&hash, "six-action-v5"); // file or tree inputs: writable private copies keeping the execute bit
-    // Exclusions only shape the trees hashed below, so leave them out: a
-    // checkout with stale files to exclude keys like a clean one.
-    var keyed = task;
-    var keyed_action = action;
+    hashBytes(&hash, "six-action-v6"); // file or tree inputs: writable private copies keeping the execute bit
+    // The key covers what the tool can see. Names of tasks, locks and files
+    // outside the sandbox only say where that came from, and exclusions only
+    // shape the trees hashed below.
+    var keyed = action;
+    keyed.toolchain = "";
     const keyed_inputs = try allocator.dupe(Input, action.inputs);
     for (keyed_inputs) |*input| {
         input.exclude = &.{};
         input.executables = &.{};
-        // A kept tree lies in its producer's store entry, whose name says how
-        // it was built. Only its digest matters here.
-        if (input.digest) |digest| if (std.mem.startsWith(u8, digest, tree_pin)) {
-            input.source = null;
-        };
+        input.source = null;
+        input.producer = null;
+        input.output = null;
     }
-    keyed_action.inputs = keyed_inputs;
-    keyed.action = keyed_action;
+    keyed.inputs = keyed_inputs;
+    hashBytes(&hash, task.host);
     hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, keyed, .{}));
     hashBytes(&hash, toolchain);
     if (lock_host != null) hashBytes(&hash, "native: input copies, private profile, job object");
@@ -1267,9 +1318,6 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
                 if (nested(input.path, dir) and copy.linked(dir[input.path.len + 1 ..])) return error.OverlappingInputPath;
             };
         }
-        for ([_][]const u8{ ".complete", tree_digests }) |reserved| {
-            if (std.mem.eql(u8, output.name, reserved) or nested(reserved, output.name)) return error.InvalidOutputName;
-        }
         for (action.outputs[0..i]) |previous| {
             if (std.mem.eql(u8, previous.name, output.name)) return error.DuplicateOutputName;
         }
@@ -1277,28 +1325,21 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     const key = std.fmt.bytesToHex(digest, .lower);
-    const store = try std.fmt.allocPrint(allocator, ".out/store/{s}", .{key});
-    const complete = try std.fmt.allocPrint(allocator, "{s}/.complete", .{store});
+    const receipt = try std.fmt.allocPrint(allocator, ".out/actions/{s}", .{key});
     try in_flight.claim(io, key);
     defer in_flight.release(io, key);
-    if (cwd.access(io, complete, .{})) |_| {
-        for (action.outputs) |output| {
-            const kind = (try statEntry(io, try std.fs.path.join(allocator, &.{ store, output.name }))).kind;
-            if (kind != .file and kind != .directory) return error.NonRegularFile;
-        }
-        try log.print("cache hit {s}: {s}\n", .{ task.name, store });
+    if (try recall(io, allocator, receipt)) |made| {
+        try log.print("cache hit {s}:\n", .{task.name});
+        try logOutputs(allocator, log, task, made);
         stats.hits += 1;
-        return store;
-    } else |err| switch (err) {
-        error.FileNotFound => try cwd.deleteTree(io, store),
-        else => return err,
+        return made;
     }
 
     const work = try std.fmt.allocPrint(allocator, ".out/work/{s}", .{key});
     // A miss gets fresh scratch space, including after an interrupted failure.
     try std.Io.Dir.cwd().deleteTree(io, work);
     try std.Io.Dir.cwd().createDirPath(io, work);
-    if (lock_host != null) return runNative(io, allocator, log, stats, task, action, trees, contents, work, store, rootfs);
+    if (lock_host != null) return runNative(io, allocator, log, stats, task, action, trees, contents, work, receipt, rootfs);
     // Starting WSL is slow, so only an action that runs there looks.
     if (windows) try provision(io, allocator, log, lock);
     const root = try std.process.currentPathAlloc(io, allocator);
@@ -1313,7 +1354,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             try systemTool(allocator, "wsl"), "--cd",         root,      "--exec",                                                 "/bin/sh",                                                 "-c",
             \\cache="${XDG_CACHE_HOME:-$HOME/.cache}/six"
             \\root="$cache/$1" args=$2 inputs=$3 skeleton=$4; shift 4
-            \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain: run six fetch' >&2; exit 1; }
+            \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain' >&2; exit 1; }
             \\rm -rf -- "$skeleton" && mkdir -p -- "$skeleton" && tar -xf "$inputs/skeleton.tar" -C "$skeleton" || exit 1
             \\while read -r n digest archive; do
             \\  tree="$cache/trees/$digest"
@@ -1545,8 +1586,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
     try runTool(io, allocator, log, stats, task, action, work, command.items, "pinned toolchain, network off, declared workspace files only", null);
-    try publishResults(io, allocator, log, task, action, work, store);
-    return store;
+    return publishResults(io, allocator, log, task, action, work, receipt);
 }
 
 /// How a native Windows tool starts: in its input copies, with its own environment.
@@ -1644,12 +1684,14 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats:
     }
 }
 
-fn publishResults(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, task: Task, action: Action, work: []const u8, store: []const u8) !void {
-    try publish(io, allocator, work, store, action.outputs);
-    for (action.outputs) |output| {
-        const artifact = try std.fs.path.join(allocator, &.{ store, output.name });
-        try log.print("artifact {s}/{s}: {s}\n", .{ task.name, output.name, artifact });
-    }
+fn publishResults(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, task: Task, action: Action, work: []const u8, receipt: []const u8) ![]const Stored {
+    const stored = try publish(io, allocator, work, receipt, action.outputs);
+    try logOutputs(allocator, log, task, stored);
+    return stored;
+}
+
+fn logOutputs(allocator: std.mem.Allocator, log: *std.Io.Writer, task: Task, stored: []const Stored) !void {
+    for (stored) |output| try log.print("artifact {s}/{s}: {s}\n", .{ task.name, output.name, try output.path(allocator) });
 }
 
 /// The places a recipe's absolute paths name, as on Linux: `/tmp/work` (the
@@ -1687,7 +1729,7 @@ const Places = struct {
 /// clean environment, and runs in a job object that kills whatever it starts.
 /// Unlike bubblewrap, nothing stops it from reading other files or using the
 /// network, so its key records that weaker isolation.
-fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, task: Task, action: Action, trees: []const ?Tree, contents: []const []const []const u8, work: []const u8, store: []const u8, rootfs: []const u8) ![]const u8 {
+fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, task: Task, action: Action, trees: []const ?Tree, contents: []const []const []const u8, work: []const u8, receipt: []const u8, rootfs: []const u8) ![]const Stored {
     const cwd = std.Io.Dir.cwd();
     const inputs = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});
     const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{work});
@@ -1763,8 +1805,7 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         if (std.fs.path.dirname(built)) |parent| try cwd.createDirPath(io, parent);
         try cwd.rename(try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inputs, dir }), cwd, built, io);
     };
-    try publishResults(io, allocator, log, task, action, work, store);
-    return store;
+    return publishResults(io, allocator, log, task, action, work, receipt);
 }
 
 /// Validates a whole plan without running it: every dependency resolves, no
@@ -1857,7 +1898,7 @@ const Graph = struct {
         const scheduler = self.scheduler;
         const task = self.tasks.items[chooser];
         errdefer scheduler.log.print("in the graph chosen by {s}\n", .{task.name}) catch {};
-        const path = try std.fs.path.join(self.a, &.{ scheduler.results[chooser].?.path, "graph.json" });
+        const path = try scheduler.results[chooser].?.find(self.a, "graph.json");
         const bytes = try std.Io.Dir.cwd().readFileAlloc(scheduler.io, path, self.a, .limited(16 * 1024 * 1024));
         const fragment = try std.json.parseFromSliceLeaky(Fragment, self.a, bytes, .{});
 
@@ -2117,7 +2158,15 @@ pub const Scheduler = struct {
         try self.log.writeAll(job.output.written());
         try self.log.flush();
         const built = try job.result;
+        // The job's arena goes with the job.
+        const outputs = try self.allocator.alloc(Stored, built.outputs.len);
+        for (built.outputs, outputs) |output, *copy| copy.* = .{
+            .name = try self.allocator.dupe(u8, output.name),
+            .entry = try self.allocator.dupe(u8, output.entry),
+            .tree = if (output.tree) |digest| try self.allocator.dupe(u8, digest) else null,
+        };
         self.results[job.index] = .{
+            .outputs = outputs,
             .path = try self.allocator.dupe(u8, built.path),
             .digest = if (built.digest) |digest| try self.allocator.dupe(u8, digest) else null,
         };
@@ -2143,8 +2192,8 @@ const Job = struct {
         job.output = .init(a);
         job.result = if (task.fetch) |source|
             runFetch(io, a, &job.output.writer, &job.stats, task.name, source, job.pins)
-        else if (runAction(io, a, &job.output.writer, &job.stats, tasks, deps, results, task, task.action.?)) |store|
-            .{ .path = store }
+        else if (runAction(io, a, &job.output.writer, &job.stats, tasks, deps, results, task, task.action.?)) |stored|
+            .{ .outputs = stored }
         else |err|
             err;
         return job;
