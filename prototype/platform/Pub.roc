@@ -1,8 +1,8 @@
 import Build
 import Node
 
-## Runs a Dart project's tools as cached actions, with the packages that its
-## pubspec.lock pins. Six downloads and verifies them, and the real
+## Runs a Dart or Flutter project's tools as cached actions, with the packages
+## that its pubspec.lock pins. Six downloads and verifies them, and the real
 ## `dart pub get --offline` resolves them in the sandbox.
 Pub := [].{
 	Spec : {
@@ -12,7 +12,7 @@ Pub := [].{
 		## The directory of pubspec.lock, or empty for the plan's own.
 		root : Str,
 
-		## The toolchain that supplies Dart, such as `Pub.dart` returns.
+		## The toolchain, such as `Pub.dart` or `Pub.flutter` returns.
 		sdk : Build(Str),
 
 		## Files and directories that every command reads: the pubspec.yaml of
@@ -37,13 +37,26 @@ Pub := [].{
 		Node.glibc({ x64: line(amd64, "amd64"), arm64: line(arm64, "arm64") })
 	}
 
+	## A Flutter SDK for x86-64 Linux, which has its own Dart. Its SHA-256 is in
+	## https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json.
+	flutter : { version : Str, sha256 : Str } -> Build(Str)
+	flutter = |{ version, sha256 }| Node.glibc({
+		x64: "${sha256} https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${version}-stable.tar.xz\n",
+		arm64: "",
+	})
+
 	## The hosted packages that pubspec.lock pins, ready for commands to use.
 	workspace : Spec -> Build(Workspace)
 	workspace = |spec| Build.all([spec.sdk, Build.read_source(under(spec.root, "pubspec.lock"), |text| Ok(text))]).and_then(
 		|texts| match texts {
-			[toolchain, lock] => match read_lock(lock) {
-				Err(message) => Build.fail("${under(spec.root, "pubspec.lock")}: ${message}")
-				Ok(pins) => Build.all(pins.map(download)).map(|built| { run: |command| run_with(spec, toolchain, pins, built, command) })
+			[toolchain, lock] => {
+				with_flutter = toolchain.contains("/flutter_linux_")
+				match read_lock(lock, with_flutter) {
+					Err(message) => Build.fail("${under(spec.root, "pubspec.lock")}: ${message}")
+					Ok(pins) => Build.all([if (with_flutter) flutter_tool(spec.name, toolchain) else Build.ready([]), supply(pins)]).map(
+						|inputs| { run: |command| run_with(spec, toolchain, with_flutter, inputs.join(), command) },
+					)
+				}
 			}
 			_ => Build.fail("the Dart project is incomplete")
 		},
@@ -63,8 +76,8 @@ Pin : { id : Str, sha256 : Str }
 
 ## Reads the lockfile that `dart pub` writes. Packages from `path:` come from
 ## the plan's sources.
-read_lock : Str -> Try(List(Pin), Str)
-read_lock = |text| entries(text).map_try(
+read_lock : Str, Bool -> Try(List(Pin), Str)
+read_lock = |text, with_flutter| entries(text).map_try(
 	|{ key, lines }| {
 		field = |name| lines.find_first(|line| line.starts_with("${name}: ")).map_ok(|line| unquote(line.drop_prefix("${name}: "))) ?? ""
 		match field("source") {
@@ -72,7 +85,8 @@ read_lock = |text| entries(text).map_try(
 			"hosted" if field("url") != pub_dev => Err("${key} comes from ${field("url")}, and Six only downloads from ${pub_dev}")
 			"hosted" if field("sha256") == "" => Err("${key} has no sha256; run `dart pub get` with Dart 2.19 or later")
 			"hosted" => Ok([{ id: "${field("name")}-${field("version")}", sha256: field("sha256") }])
-			"sdk" => Err("${key} is part of Flutter, which Six does not supply")
+			"sdk" if with_flutter => Ok([])
+			"sdk" => Err("${key} is part of Flutter; set `sdk` to `Pub.flutter`")
 			source => Err("${key} has the source ${source}, which Six cannot download")
 		}
 	},
@@ -110,8 +124,60 @@ download = |{ id, sha256 }| Build.fetch({
 	unpack: TarGz({ strip: 0 }),
 })
 
-run_with : Pub.Spec, Str, List(Pin), List(Build.Built), Pub.Command -> Build(Build.Built)
-run_with = |spec, toolchain, pins, built, command| {
+cache_path = ".six/pub"
+
+## Pub's cache with these packages.
+supply : List(Pin) -> Build(List(Build.Input))
+supply = |pins| Build.all(pins.map(download)).map(
+	|built| built.map_with_index(
+		|archive, i| match pins.get(i) {
+			# Pub compares this text with the lockfile. Six has checked that the
+			# archive has that hash.
+			Ok({ id, sha256 }) => [Build.artifact(archive, "source", "${cache_path}/hosted/pub.dev/${id}"), Build.text(sha256, "${cache_path}/hosted-hashes/pub.dev/${id}.sha256")]
+			Err(_) => []
+		},
+	).join(),
+)
+
+## What Flutter's own tool makes on its first run: the packages that it needs,
+## from the archives in the SDK, and the list of them.
+flutter_tool : Str, Str -> Build(List(Build.Input))
+flutter_tool = |name, toolchain| Build.task(
+	"${name}:flutter",
+	"pub",
+	Run({
+		toolchain,
+		argv: ["/bin/sh", "-c", preload],
+		env: env("${tool_path}/cache"),
+		inputs: [],
+		outputs: [Build.tree("tool", tool_path)],
+	}),
+).map(|built| [Build.artifact(built, "tool", tool_path)])
+
+# Where the toolchain's Flutter looks for its list.
+tool_path = ".six/flutter"
+
+preload : Str
+preload = Str.join_with(
+	[
+		"set -e",
+		"mkdir -p ${tool_path}/config",
+		"cd /opt/flutter/packages/flutter_tools",
+		"tr -d '\"' <pubspec.lock | awk '\$1 == \"name:\" { name = \$2 } \$1 == \"version:\" && name { print \"/opt/flutter/.pub-preload-cache/\" name \"-\" \$2 \".tar.gz\"; name = \"\" }' | xargs dart pub cache preload",
+		"dart pub get --offline --enforce-lockfile",
+	],
+	"\n",
+)
+
+env : Str -> List(Build.Env)
+env = |cache| [
+	{ name: "HOME", value: "/tmp" },
+	{ name: "PATH", value: "/usr/lib/dart/bin:/usr/bin:/bin" },
+	{ name: "PUB_CACHE", value: Build.input_path(cache) },
+]
+
+run_with : Pub.Spec, Str, Bool, List(Build.Input), Pub.Command -> Build(Build.Built)
+run_with = |spec, toolchain, with_flutter, supplied, command| {
 	# A checkout may hold what `dart` and this command made there.
 	made = command.outputs.map(|path| under(command.directory, path))
 	source = |path| Build.source_without(path, path, [".dart_tool"].concat(made.keep_if(|other| other.starts_with("${path}/")).map(|other| other.drop_prefix("${path}/"))))
@@ -129,26 +195,19 @@ run_with = |spec, toolchain, pins, built, command| {
 				"/bin/sh",
 				"-c",
 				Build.keeping([
-					"(cd ${Build.quoted(Build.input_path(spec.root))} && dart pub get --offline --enforce-lockfile) >&2",
+					"(cd ${Build.quoted(Build.input_path(spec.root))} && ${if (with_flutter) "flutter" else "dart"} pub get --offline --enforce-lockfile) >&2",
 					Str.join_with(command.argv.map(Build.quoted), " "),
 				]),
 				"six",
 			].concat(command.outputs),
-			env: [
-				{ name: "HOME", value: "/tmp" },
-				{ name: "PATH", value: "/usr/lib/dart/bin:/usr/bin:/bin" },
-				{ name: "PUB_CACHE", value: Build.input_path(".six/pub") },
-			],
-			inputs: outermost.map(source).concat(command.inputs).concat(
-				pins.map_with_index(
-					|{ id, sha256 }, i| match built.get(i) {
-						# Pub compares this text with the lockfile. Six has checked that
-						# the archive has that hash.
-						Ok(archive) => [Build.artifact(archive, "source", ".six/pub/hosted/pub.dev/${id}"), Build.text(sha256, ".six/pub/hosted-hashes/pub.dev/${id}.sha256")]
-						Err(_) => []
-					},
-				).join(),
+			env: env(cache_path).concat(
+				if (with_flutter) [
+					{ name: "FLUTTER_ROOT", value: "/opt/flutter" },
+					{ name: "FLUTTER_ALREADY_LOCKED", value: "true" },
+					{ name: "FLUTTER_SUPPRESS_ANALYTICS", value: "true" },
+				] else [],
 			),
+			inputs: outermost.map(source).concat(command.inputs).concat(supplied),
 			outputs: [Build.output("files", "files")],
 		}),
 	)

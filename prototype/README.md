@@ -117,9 +117,9 @@ Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
-[examples/repositories](examples/repositories) holds complete plans for four public
+[examples/repositories](examples/repositories) holds complete plans for five public
 repositories: a 20-member workspace, a single package, an Elm site whose packages
-run install scripts, and a Dart command-line tool.
+run install scripts, a Dart command-line tool, and packages for Flutter.
 
 `Node.file` reads the release from `.nvmrc`, `.node-version`, or the
 `pnpm-lock.yaml` of a project that pins Node in `devEngines.runtime`. Without such
@@ -723,7 +723,7 @@ its member reaches through `link:`. Paths outside the workspace are refused.
 pnpm leaves symlinks out of the `file:` directories that it packs. List patch
 files in `config`.
 
-### A plan can run a Dart project
+### A plan can run a Dart or Flutter project
 
 [`Pub.workspace`](platform/Pub.roc) downloads the packages in `pubspec.lock` from
 pub.dev and checks each against its SHA-256 there. Commands then run the real `dart
@@ -761,9 +761,27 @@ Google publishes the SHA-256 of a stable release's Debian packages, for example 
 `https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.5/linux_packages/dart_3.14.5-1_amd64.deb.intoto.jsonl`.
 The `payload` there is base64, and names the hash under `subject`.
 
-Git packages, other package servers and Flutter are refused. The [plan for
+Git packages and other package servers are refused. The [plan for
 fvm](examples/repositories/fvm/plan.roc) compiles, analyzes and tests a
 command-line tool with 100 packages.
+
+For a Flutter project, use its SDK, which has its own Dart:
+
+```roc
+sdk: Pub.flutter({ version: "3.47.7", sha256: "af7455f540df951184c7953fbe3cf884766e7541dacf8571f9f582db03dd6230" }),
+```
+
+[Flutter's list of
+releases](https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json)
+has the SHA-256 of each stable one. The archive is 1.5 GB, and there is none for
+ARM64 Linux. Commands can then run both `dart` and `flutter`, after a `flutter pub
+get --offline`. Pass `--no-pub` to `flutter test` and `flutter build`, which would
+otherwise ask pub.dev again.
+
+Tests and `flutter build web` need nothing else, and work with Flutter 3.47 and 3.50.
+Android and Linux desktop builds need compilers that Six does not supply. The [plan
+for legacy_checks](examples/repositories/legacy_checks/plan.roc) analyzes and tests a
+workspace of packages for Flutter.
 
 ### A plan can pin what no lockfile hashes
 

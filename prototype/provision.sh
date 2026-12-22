@@ -99,6 +99,22 @@ assemble() (
       node-v*-linux-*.tar.xz)
         mkdir -p "$root/usr/local"
         tar -xJf "$archive" -C "$root/usr/local" --strip-components=1 ;;
+      flutter_linux_*.tar.xz)
+        # Without .git, the tool reads its version from a file instead of
+        # asking git. It makes the package list that goes in .dart_tool on its
+        # first run, which here is an action, so later ones find it there.
+        ios=$root/opt/flutter/bin/cache/artifacts
+        mkdir -p "$ios"/lib{imobiledevice,usbmuxd} "$root"/usr/{bin,lib}
+        tar -xJf "$archive" -C "$root/opt" --exclude=flutter/{.git,packages/flutter_tools/.dart_tool}
+        ln -s /tmp/work/.six/flutter/config "$root/opt/flutter/packages/flutter_tools/.dart_tool"
+        ln -s /opt/flutter/bin/cache/dart-sdk "$root/usr/lib/dart"
+        # It repeats a download that Linux skips while these macOS tools lack.
+        touch "$ios"/{libimobiledevice/{idevicescreenshot,idevicesyslog},libusbmuxd/iproxy}
+        # bin/flutter wants bash and git, and then starts this. Git would only
+        # tell it about newer releases.
+        printf '#!/bin/sh\nexec dart --packages=%s %s --no-version-check "$@"\n' /opt/flutter/packages/flutter_tools/.dart_tool/package_config.json \
+          /opt/flutter/bin/cache/flutter_tools.snapshot > "$root/usr/bin/flutter"
+        chmod +x "$root/usr/bin/flutter" ;;
       *.apk)
         tar --warning=no-unknown-keyword -xf "$archive" -C "$root" --exclude='.SIGN*' --exclude='.PKGINFO' \
           --exclude='.post-*' --exclude='.pre-*' --exclude='.trigger'

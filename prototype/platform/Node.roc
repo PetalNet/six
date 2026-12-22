@@ -22,9 +22,11 @@ Node := [].{
 	}
 
 	## A toolchain of your own with glibc and busybox, given the lines of its
-	## lock for each CPU.
+	## lock for each CPU. An empty one means that there is no build for it.
 	glibc : { x64 : Str, arm64 : Str } -> Build(Str)
-	glibc = |{ x64, arm64 }| for_cpu(|arm| Ok(if (arm) "${arm64}${glibc_arm64}" else "${x64}${glibc_x64}"))
+	glibc = |{ x64, arm64 }| for_cpu(
+		|arm| if ((if (arm) arm64 else x64) == "") Err("the plan's toolchain has no build for ${if (arm) "ARM64" else "x86-64"}") else Ok(if (arm) "${arm64}${glibc_arm64}" else "${x64}${glibc_x64}"),
+	)
 }
 
 for_cpu : (Bool -> Try(Str, Str)) -> Build(Str)
