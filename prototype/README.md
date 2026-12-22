@@ -968,7 +968,8 @@ and serializes publication. After a failure it drains active workers without
 starting more actions. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
-runs the declared command. On a miss the executor mounts private, writable
+runs the declared command. Every action sees user and group 1000, the host name
+`localhost` and umask 022, whoever builds it and wherever. On a miss the executor mounts private, writable
 copies of the bytes it hashed, so tools may write beside their sources, and
 gives the action fresh output space.
 

@@ -725,6 +725,37 @@ fi
         self.assertEqual(ran(self.cli('build')), ['//b'])
         self.assertEqual(len(entries()), 2)
 
+    def test_same_identity(self):
+        # An action sees nothing of who builds it, or where.
+        (self.work / 'data').write_text('data')
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+
+            plan = [Build.task("//who", "who", Run({
+                toolchain: "node.lock",
+                argv: ["/bin/sh", "-ec", "{ id -u; id -g; hostname; umask; stat -c %a data /tmp/work; } > /tmp/out/text"],
+                env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                inputs: [Build.source("data", "data")],
+                outputs: [Build.output("text", "text")],
+            }))]
+            """))
+        for umask in (0o077, 0o002):
+            shutil.rmtree(self.out)
+            self.out.mkdir()
+            log = subprocess.run([SIX, 'build', 'who', '-v'], cwd=self.work, umask=umask, capture_output=True, text=True, timeout=180)
+            self.assertEqual(log.returncode, 0, log.stdout + log.stderr)
+            built, = (self.out / 'store').glob('*/text')
+            self.assertEqual(built.read_text().split(), ['1000', '1000', 'localhost', '0022', '644', '755'])
+        # The caller's umask still keeps others out.
+        shutil.rmtree(self.out)
+        # A bad job limit stops Six once it has made both directories.
+        env = dict(os.environ, XDG_CACHE_HOME=str(self.work / 'fresh'), SIX_JOBS='0')
+        subprocess.run([SIX, 'build'], cwd=self.work, umask=0o077, env=env, capture_output=True, timeout=180)
+        for place in (self.out, self.work / 'fresh/six'):
+            self.assertEqual(place.stat().st_mode & 0o777, 0o700)
+
     def test_demo_groups(self):
         self.serve()
         log = self.cli('build', 'test')

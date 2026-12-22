@@ -571,16 +571,18 @@ fn lockStore(io: std.Io) !?std.Io.File {
     return null;
 }
 
-fn serve(io: std.Io, gpa: std.mem.Allocator, jobs: usize) !void {
+fn serve(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ) !void {
+    const jobs = try jobLimit(env);
     // The kernel releases the lock if this process dies, however it dies.
     const lock = try lockStore(io) orelse return error.ExecutorAlreadyRunning;
     defer lock.close(io);
+    try engine.openCache(io, std.heap.page_allocator, env);
     // Holding the lock means any socket file is stale.
     std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
     const address = try std.Io.net.UnixAddress.init(socket_path);
     var server = blk: {
-        // Restrict the socket from bind onward, then restore the caller's
-        // umask before any builds or subprocesses run.
+        // Restrict the socket from bind onward, then restore the umask before
+        // any builds or subprocesses run.
         const old = linux.syscall1(.umask, 0o177);
         defer _ = linux.syscall1(.umask, old);
         break :blk try address.listen(io, .{});
@@ -668,8 +670,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
         if (windows) return error.ServerUnavailableOnWindows;
         try enterWorkspace(io, gpa, false);
-        try engine.openCache(std.heap.page_allocator, env);
-        try serve(io, gpa, try jobLimit(env));
+        try serve(io, gpa, env);
         return 0;
     }
     const kind: Kind = if (args.len == 1)
@@ -715,7 +716,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     };
     defer lock.close(io);
     use_wsl = try windowsActions(env);
-    try engine.openCache(std.heap.page_allocator, env);
+    try engine.openCache(io, std.heap.page_allocator, env);
     var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     return @intCast(runLogged(io, gpa, &state, kind, verbose, group, &stdout.interface));

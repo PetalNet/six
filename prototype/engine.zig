@@ -983,7 +983,11 @@ pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) 
 /// commit an `.out`, so Six runs only toolchains that it unpacked here itself.
 var cache: []const u8 = "";
 
-pub fn openCache(a: std.mem.Allocator, env: std.process.Environ) !void {
+/// Finds the user cache, then gives every file made after it the same mode on
+/// every machine, since actions inherit the umask and see their inputs' modes.
+/// Call it after making `.out`: the caller's umask still decides who can enter
+/// that and the cache.
+pub fn openCache(io: std.Io, a: std.mem.Allocator, env: std.process.Environ) !void {
     const names = if (windows) .{.{ "LOCALAPPDATA", "" }} else .{ .{ "XDG_CACHE_HOME", "" }, .{ "HOME", ".cache" } };
     inline for (names) |name| {
         const base = env.getAlloc(a, name[0]) catch |err| switch (err) {
@@ -994,6 +998,10 @@ pub fn openCache(a: std.mem.Allocator, env: std.process.Environ) !void {
             // A relative one would lie in the workspace.
             if (!std.fs.path.isAbsolute(base)) return error.RelativeCacheDirectory;
             cache = try std.fs.path.join(a, &.{ base, name[1], "six" });
+            if (!windows) {
+                try std.Io.Dir.cwd().createDirPath(io, cache);
+                _ = std.os.linux.syscall1(.umask, 0o022);
+            }
             return;
         }
     }
@@ -1287,7 +1295,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     if (!std.mem.eql(u8, task.host, expected)) return error.UnsupportedPlatform;
     if (!windows or lock_host != null) try provision(io, allocator, log, lock);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hashBytes(&hash, "six-action-v6"); // file or tree inputs: writable private copies keeping the execute bit
+    hashBytes(&hash, "six-action-v7"); // writable private copies keeping the execute bit; the same user, host name and umask everywhere
     // The key covers what the tool can see. Names of tasks, locks and files
     // outside the sandbox only say where that came from, and exclusions only
     // shape the trees hashed below.
@@ -1475,6 +1483,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             \\  fi
             \\  ln -s "$tree" "$skeleton/tree-$n" || exit 1
             \\done <"$inputs/trees"
+            \\umask 022
             \\/usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / --args 3 "$@" 3<"$args"
             \\status=$?
             \\while test "$status" = 0 && read -r n archive; do
@@ -1489,6 +1498,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", rootfs, "/" });
     }
     const options_start = command.items.len;
+    // Tools can record who built and where, so that is the same on every machine.
+    try command.appendSlice(allocator, &.{ "--uid", "1000", "--gid", "1000", "--hostname", "localhost" });
     // Never reopen an editor's live path after hashing it.
     const snapshots = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});
     try cwd.deleteTree(io, snapshots);

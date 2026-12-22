@@ -23,6 +23,8 @@ else
 fi
 mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains"
 cd "${XDG_CACHE_HOME:-$HOME/.cache}/six"
+# Actions see these files' modes.
+umask 022
 exec 9>.out/provision.lock
 flock 9
 
