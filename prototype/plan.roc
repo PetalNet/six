@@ -127,7 +127,8 @@ bootstrap = |name, argv, inputs, output| Build.task(
 
 glue = bootstrap("glue", ["/roc", "glue", "/ZigGlue.roc", "/tmp/out", "platform/main.roc"], platform_files, "roc_platform_abi.zig")
 
-zig_flags = ["-target", "x86_64-linux-musl", "-mcpu=baseline", "-O", "ReleaseSafe", "-fstrip"]
+# With more than one thread, Zig names constants differently each time.
+zig_flags = ["-target", "x86_64-linux-musl", "-mcpu=baseline", "-O", "ReleaseSafe", "-fstrip", "-j1"]
 
 # build-lib embeds a random temporary path in the member name.
 host_object = glue.and_then(

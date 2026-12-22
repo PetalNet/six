@@ -131,6 +131,10 @@ compile = |name, command, spec, output, flags| {
 				"-mcpu=baseline",
 				"-O",
 				mode,
+
+				# Zig numbers constants as its threads reach them, so more than one
+				# gives a different file each time.
+				"-j1",
 				"--cache-dir",
 				"/tmp/cache",
 				"--global-cache-dir",
