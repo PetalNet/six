@@ -521,7 +521,7 @@ fi
         self.assertIn('no compiler here', self.cli('build', 'app', code=1))
 
     def test_cargo_checks(self):
-        root = self.work
+        root = self.work / 'pkg'
         locked = (self.work / 'examples/cargo/Cargo.lock').read_text()
         itoa = re.search(r'\[\[package\]\]\nname = "itoa"\n(?:.+\n)+', locked).group()
         for path, text in {
@@ -533,7 +533,7 @@ fi
                 [dependencies]
                 itoa = "1"
                 [dev-dependencies]
-                cases = { path = "vendor/cases" }
+                cases = { path = "../vendor/cases" }
                 """,
             'Cargo.lock': 'version = 3\n\n[[package]]\nname = "cases"\nversion = "0.1.0"\n\n' + itoa +
                           '\n[[package]]\nname = "sum"\nversion = "0.1.0"\ndependencies = [\n "cases",\n "itoa",\n]\n',
@@ -564,8 +564,8 @@ fi
                 }
                 """,
             'tests/file.txt': '42',
-            'vendor/cases/Cargo.toml': '[package]\nname = "cases"\nversion = "0.1.0"\nedition = "2021"\n',
-            'vendor/cases/src/lib.rs': 'pub const ONE: i32 = 1;\n',
+            '../vendor/cases/Cargo.toml': '[package]\nname = "cases"\nversion = "0.1.0"\nedition = "2021"\n',
+            '../vendor/cases/src/lib.rs': 'pub const ONE: i32 = 1;\n',
         }.items():
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(textwrap.dedent(text).lstrip('\n'))
@@ -575,7 +575,7 @@ fi
             import pf.Build
             import pf.Cargo
 
-            sum = { name: "//sum", root: "", sources: ["src", "examples", "tests", "vendor/cases"], member: "sum", features: [] }
+            sum = { name: "//sum", root: "pkg", sources: ["src", "examples", "tests", "../vendor/cases"], member: "sum", features: [] }
 
             check = |group, build| Build.target({ name: "//${group}", group, outputs: [] }, build)
 
@@ -609,8 +609,11 @@ fi
         self.cli('build', 'format')
         self.assertIn('clippy::eq_op', self.cli('build', 'clippy', code=1))
         manifest = root / 'Cargo.toml'
+        source.write_text(text)
         manifest.write_text(manifest.read_text() + '[lints.clippy]\nunwrap_used = "deny"\n')
-        self.assertIn('Cargo.clippy does not support [lints] yet', self.cli('build', 'clippy', code=1))
+        log = self.cli('build', 'clippy', code=1)
+        self.assertIn('error: used `unwrap()` on a `Result` value', log)
+        self.assertIn('pkg/tests/file.rs:3', log)
         source.write_text(text.replace('a + b', 'a+b'))
         self.assertIn('format(a + b)', self.cli('build', 'format', code=1))
 

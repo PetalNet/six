@@ -343,9 +343,9 @@ Each crate and each test program is an action of its own. An edit reruns its own
 package's steps, all of which see its `sources`, and leaves the dependencies
 cached. Clippy uses the libraries that the tests built. An action's `log` holds
 what its tool printed, which Six shows when the tool fails. Tests also get a
-loopback network and the certificate authorities in `toolchain.lock`.
-`Cargo.clippy` refuses a manifest with `[lints]`, and `Cargo.test` refuses the
-integration tests of a package that also has programs. [The plan for
+loopback network and the certificate authorities in `toolchain.lock`. `Cargo.test`
+refuses the integration tests of a package that also has programs. Sources of path
+dependencies outside `root` start with `../`. [The plan for
 loom-core](examples/repositories/loom-core/plan.roc) checks a crate with 450
 dependencies.
 
