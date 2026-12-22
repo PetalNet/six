@@ -338,6 +338,13 @@ fn tarEntry(w: *std.Io.Writer, typeflag: u8, path: []const u8, link: []const u8,
     try w.splatByteAll(0, (512 - data.len % 512) % 512);
 }
 
+/// Appends a file with the bytes of `source`.
+fn tarFile(io: std.Io, a: std.mem.Allocator, w: *std.Io.Writer, path: []const u8, source: []const u8) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, source, a, .limited(64 * 1024 * 1024));
+    defer a.free(bytes);
+    try tarEntry(w, '0', path, "", 0o644, bytes);
+}
+
 /// Whether `inner` lies strictly beneath `outer`.
 fn nested(outer: []const u8, inner: []const u8) bool {
     return inner.len > outer.len and std.mem.startsWith(u8, inner, outer) and inner[outer.len] == '/';
@@ -405,6 +412,36 @@ fn placeTree(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u
             continue;
         }
         try command.appendSlice(a, &.{ "--ro-bind", try std.fs.path.join(a, &.{ root, from }), to });
+        try mounted.append(a, to);
+    }
+}
+
+/// `placeTree` for a tree that WSL keeps unpacked at `from`: adds what the
+/// sandbox needs at `place` to the skeleton archive.
+fn placeArchived(a: std.mem.Allocator, command: *std.ArrayList([]const u8), skeleton: *std.Io.Writer, entries: []const TreeEntry, from: []const u8, place: []const u8, dest: []const u8, inner: []const []const u8, mounted: *std.ArrayList([]const u8)) !void {
+    var solid: std.StringHashMapUnmanaged(void) = .empty; // directories with more than links
+    for (entries) |entry| if (entry.kind != .sym_link) try solid.put(a, std.fs.path.dirnamePosix(entry.path) orelse "", {});
+    var split: std.StringHashMapUnmanaged(void) = .empty;
+    try split.put(a, "", {});
+    try tarEntry(skeleton, '5', place, "", 0o755, "");
+    // A directory comes before what is in it.
+    for (entries) |entry| {
+        if (!split.contains(std.fs.path.dirnamePosix(entry.path) orelse "")) continue;
+        const at = try std.fmt.allocPrint(a, "{s}/{s}", .{ place, entry.path });
+        if (entry.kind == .sym_link) {
+            try tarEntry(skeleton, '2', at, entry.link, 0o777, "");
+            continue;
+        }
+        const leads = for (inner) |path| {
+            if (nested(entry.path, path)) break true;
+        } else false;
+        if (entry.kind == .directory and (leads or !solid.contains(entry.path))) {
+            try split.put(a, entry.path, {});
+            try tarEntry(skeleton, '5', at, "", 0o755, "");
+            continue;
+        }
+        const to = try std.fmt.allocPrint(a, "{s}/{s}", .{ dest, entry.path });
+        try command.appendSlice(a, &.{ "--ro-bind", try std.fmt.allocPrint(a, "{s}/{s}", .{ from, entry.path }), to });
         try mounted.append(a, to);
     }
 }
@@ -667,42 +704,103 @@ const InFlight = struct {
 };
 var in_flight: InFlight = .{};
 
-/// Hashes everything in a kept tree: directories, files with their execute
-/// bit, and links, whose targets are recorded but never followed.
-fn hashTree(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 {
-    if ((try statEntry(io, path)).kind != .directory) return error.TreeIsNotDirectory;
-    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    defer dir.close(io);
-    var walker = try dir.walk(allocator);
-    defer walker.deinit();
-    const Entry = struct { path: []const u8, kind: std.Io.File.Kind };
-    var entries: std.ArrayList(Entry) = .empty;
-    while (try walker.next(io)) |entry| try entries.append(allocator, .{ .path = try allocator.dupe(u8, entry.path), .kind = entry.kind });
-    std.mem.sort(Entry, entries.items, {}, struct {
-        fn lessThan(_: void, a: Entry, b: Entry) bool {
-            return std.mem.lessThan(u8, a.path, b.path);
+/// Something in a kept tree. A file's bytes are at `offset` in the archive
+/// that holds the tree on Windows.
+const TreeEntry = struct {
+    path: []const u8,
+    kind: std.Io.File.Kind,
+    link: []const u8 = "",
+    executable: bool = false,
+    offset: u64 = 0,
+    size: u64 = 0,
+
+    fn lessThan(_: void, a: TreeEntry, b: TreeEntry) bool {
+        return std.mem.lessThan(u8, a.path, b.path);
+    }
+};
+
+/// What a kept tree holds, in byte order. Windows cannot hold its links and
+/// execute bits, so there `path` is a tar archive that WSL wrote.
+fn treeEntries(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![]const TreeEntry {
+    const cwd = std.Io.Dir.cwd();
+    var entries: std.ArrayList(TreeEntry) = .empty;
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (windows) {
+        // Native actions leave a directory, whose links would be Windows' own.
+        if ((try statEntry(io, path)).kind != .file) return error.TreeOutputUnsupported;
+        const archive = try cwd.openFile(io, path, .{});
+        defer archive.close(io);
+        var read_buffer: [64 * 1024]u8 = undefined;
+        var reader = archive.reader(io, &read_buffer);
+        var links: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        var it = std.tar.Iterator.init(&reader.interface, .{ .file_name_buffer = &buffer, .link_name_buffer = &links });
+        while (try it.next()) |entry| {
+            const name = std.mem.trimEnd(u8, if (std.mem.startsWith(u8, entry.name, "./")) entry.name[2..] else entry.name, "/");
+            if (name.len == 0 or std.mem.eql(u8, name, ".")) continue;
+            try entries.append(allocator, .{
+                .path = try allocator.dupe(u8, name),
+                .kind = switch (entry.kind) {
+                    .directory => .directory,
+                    .file => .file,
+                    .sym_link => .sym_link,
+                },
+                .link = try allocator.dupe(u8, entry.link_name),
+                .executable = entry.mode & 0o100 != 0,
+                .offset = reader.logicalPos(),
+                .size = entry.size,
+            });
         }
-    }.lessThan);
+    } else {
+        if ((try statEntry(io, path)).kind != .directory) return error.TreeIsNotDirectory;
+        var dir = try cwd.openDir(io, path, .{ .iterate = true });
+        defer dir.close(io);
+        var walker = try dir.walk(allocator);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            var found: TreeEntry = .{ .path = try allocator.dupe(u8, entry.path), .kind = entry.kind };
+            switch (entry.kind) {
+                .directory => {},
+                .sym_link => found.link = try allocator.dupe(u8, buffer[0..try entry.dir.readLink(io, entry.basename, &buffer)]),
+                .file => {
+                    const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
+                    found.executable = executable(stat);
+                    found.size = stat.size;
+                },
+                else => return error.NonRegularFile,
+            }
+            try entries.append(allocator, found);
+        }
+    }
+    std.mem.sort(TreeEntry, entries.items, {}, TreeEntry.lessThan);
+    return entries.items;
+}
+
+/// Hashes everything in a kept tree: directories, files with their execute
+/// bit, and links, whose targets are recorded but never followed. The digest
+/// is the same on every host.
+fn hashTree(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 {
+    const entries = try treeEntries(io, allocator, path);
+    const cwd = std.Io.Dir.cwd();
+    const archive: ?std.Io.File = if (windows) try cwd.openFile(io, path, .{}) else null;
+    defer if (archive) |file| file.close(io);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
-    for (entries.items) |entry| {
+    for (entries) |entry| {
         hashBytes(&hash, entry.path);
         switch (entry.kind) {
             .directory => hashBytes(&hash, "directory"),
             .sym_link => {
-                const target = buffer[0..try dir.readLink(io, entry.path, &buffer)];
-                if (target.len == 0 or target[0] == '/') return error.InvalidLink;
+                if (entry.link.len == 0 or entry.link[0] == '/') return error.InvalidLink;
                 hashBytes(&hash, "link");
-                hashBytes(&hash, target);
+                hashBytes(&hash, entry.link);
             },
             .file => {
-                const file = try dir.openFile(io, entry.path, .{});
-                defer file.close(io);
-                const stat = try file.stat(io);
-                hashBytes(&hash, if (executable(stat)) "executable" else "file");
-                try hashContents(io, &hash, file, stat.size, &buffer);
+                const file = archive orelse try cwd.openFile(io, try std.fs.path.join(allocator, &.{ path, entry.path }), .{});
+                defer if (archive == null) file.close(io);
+                hashBytes(&hash, if (entry.executable) "executable" else "file");
+                try hashContents(io, &hash, file, entry.offset, entry.size, &buffer);
             },
-            else => return error.NonRegularFile,
+            else => unreachable,
         }
     }
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
@@ -711,7 +809,6 @@ fn hashTree(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 
 /// Moves a kept tree into the store and writes its digest beside it. One sync
 /// of the file system is far cheaper than one for each of its files.
 fn publishTree(io: std.Io, allocator: std.mem.Allocator, built: []const u8, pending: []const u8, name: []const u8) !void {
-    if (windows) return error.TreeOutputUnsupported;
     const cwd = std.Io.Dir.cwd();
     const digest = try hashTree(io, allocator, built);
     const root = try std.fs.path.join(allocator, &.{ pending, name });
@@ -719,6 +816,11 @@ fn publishTree(io: std.Io, allocator: std.mem.Allocator, built: []const u8, pend
     for ([_][]const u8{ root, receipt }) |path| try cwd.createDirPath(io, std.fs.path.dirname(path).?);
     try cwd.rename(built, cwd, root, io);
     try cwd.writeFile(io, .{ .sub_path = receipt, .data = &digest });
+    if (windows) {
+        const archive = try cwd.openFile(io, root, .{ .mode = .read_write });
+        defer archive.close(io);
+        return archive.sync(io);
+    }
     const dir = try cwd.openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
     if (std.os.linux.errno(std.os.linux.syncfs(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
@@ -776,13 +878,13 @@ fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
 }
 
 /// Like `hashBytes` with the contents of a file, without holding them all.
-fn hashContents(io: std.Io, hash: *std.crypto.hash.sha2.Sha256, file: std.Io.File, size: u64, buffer: []u8) !void {
+fn hashContents(io: std.Io, hash: *std.crypto.hash.sha2.Sha256, file: std.Io.File, start: u64, size: u64, buffer: []u8) !void {
     var length: [8]u8 = undefined;
     std.mem.writeInt(u64, &length, size, .little);
     hash.update(&length);
     var offset: u64 = 0;
     while (offset < size) {
-        const n = try file.readPositionalAll(io, buffer[0..@min(buffer.len, size - offset)], offset);
+        const n = try file.readPositionalAll(io, buffer[0..@min(buffer.len, size - offset)], start + offset);
         if (n == 0) return error.EndOfStream;
         hash.update(buffer[0..n]);
         offset += n;
@@ -1016,7 +1118,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         const built = results[producer] orelse return error.DependencyNotBuilt;
         if (built.digest == null) if (try keptTree(io, allocator, built.path, input.output.?)) |digest| {
             if (input.overlay) return error.InvalidInput;
-            input.* = .{ .path = input.path, .source = try std.fs.path.join(allocator, &.{ built.path, input.output.? }), .digest = digest };
+            input.* = .{ .path = input.path, .source = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ built.path, input.output.? }), .digest = digest };
             continue;
         };
         const digest = built.digest orelse continue;
@@ -1149,7 +1251,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
                 blob.* = "";
                 const artifact = try cwd.openFile(io, from, .{});
                 defer artifact.close(io);
-                try hashContents(io, &hash, artifact, (try artifact.stat(io)).size, &buffer);
+                try hashContents(io, &hash, artifact, 0, (try artifact.stat(io)).size, &buffer);
                 continue;
             }
             blob.* = try cwd.readFileAlloc(io, from, inputs.allocator(), .limited(remaining));
@@ -1167,6 +1269,12 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         const copy = tree orelse {
             if (outer.digest == null) return error.OverlappingInputPath;
             const source = outer.source.?;
+            if (windows and std.mem.startsWith(u8, outer.digest.?, tree_pin)) {
+                for (try treeEntries(io, allocator, source)) |entry| {
+                    if (std.mem.eql(u8, entry.path, sub) or entry.kind != .directory and nested(entry.path, sub)) return error.OverlappingInputPath;
+                }
+                continue;
+            }
             if ((try statEntry(io, source)).kind != .directory) return error.OverlappingInputPath;
             // Every existing ancestor must be a directory, and the path itself new.
             var at: usize = 0;
@@ -1236,11 +1344,24 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         // toolchain path is relative to the WSL user's cache.
         try command.appendSlice(allocator, &.{
             try systemTool(allocator, "wsl"), "--cd",         root,      "--exec",                                                 "/bin/sh",                                                 "-c",
-            \\root="${XDG_CACHE_HOME:-$HOME/.cache}/six/$1" args=$2 inputs=$3 skeleton=$4; shift 4
+            \\cache="${XDG_CACHE_HOME:-$HOME/.cache}/six"
+            \\root="$cache/$1" args=$2 inputs=$3 skeleton=$4; shift 4
             \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain: run six fetch' >&2; exit 1; }
             \\rm -rf -- "$skeleton" && mkdir -p -- "$skeleton" && tar -xf "$inputs/skeleton.tar" -C "$skeleton" || exit 1
+            \\while read -r n digest archive; do
+            \\  tree="$cache/trees/$digest"
+            \\  if ! test -d "$tree"; then
+            \\    mkdir -p "$cache/trees" && part=$(mktemp -d "$cache/trees/.part.XXXXXX") || exit 1
+            \\    tar -xpf "$archive" -C "$part" && sync -f "$part" || exit 1
+            \\    mv -T "$part" "$tree" 2>/dev/null || { rm -rf -- "$part"; test -d "$tree" || exit 1; }
+            \\  fi
+            \\  ln -s "$tree" "$skeleton/tree-$n" || exit 1
+            \\done <"$inputs/trees"
             \\/usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / --args 3 "$@" 3<"$args"
             \\status=$?
+            \\while test "$status" = 0 && read -r n archive; do
+            \\  tar --format=gnu --sort=name --hard-dereference --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$archive" -C "$skeleton/out-$n" . || status=1
+            \\done <"$inputs/outputs"
             \\rm -rf -- "$inputs" "$skeleton"
             \\exit "$status"
             ,
@@ -1259,9 +1380,19 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     // directory bound as /tmp/work: bwrap takes at most 9000 arguments,
     // fewer than a large layout's links would need one by one. On Windows,
     // WSL unpacks them from a tar into its own /tmp, where Linux symlinks and
-    // execute bits work.
+    // execute bits work: `work` is that directory, `out-N` a kept tree that the
+    // action writes, `tree-N` a link to one that WSL has unpacked, and `place-N`
+    // where the sandbox sees it inside a copied directory.
     const skeleton = if (windows) try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}) else try std.fs.path.join(allocator, &.{ root, snapshots, "skeleton" });
-    var skeleton_tar: std.Io.Writer.Allocating = .init(allocator);
+    const skeleton_file: ?std.Io.File = if (windows) try cwd.createFile(io, try std.fmt.allocPrint(allocator, "{s}/skeleton.tar", .{snapshots}), .{}) else null;
+    defer if (skeleton_file) |file| file.close(io);
+    var skeleton_buffer: [64 * 1024]u8 = undefined;
+    var skeleton_writer: std.Io.File.Writer = if (skeleton_file) |file| file.writerStreaming(io, &skeleton_buffer) else undefined;
+    const skeleton_tar = &skeleton_writer.interface;
+    if (windows) try tarEntry(skeleton_tar, '5', "work", "", 0o755, "");
+    // What WSL unpacks before the action runs, and archives after it.
+    var kept: std.ArrayList(u8) = .empty;
+    var archived: std.ArrayList(u8) = .empty;
     if (!windows) try cwd.createDirPath(io, try std.fmt.allocPrint(allocator, "{s}/skeleton", .{snapshots}));
     const containers = try allocator.alloc(?usize, action.inputs.len);
     // Inputs that become entries of a private directory, not mounts.
@@ -1269,7 +1400,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     for (action.inputs, containers, placed) |input, *slot, *place_it| {
         slot.* = null;
         place_it.* = input.link != null or input.script != null or
-            (!windows and input.digest != null and (try statEntry(io, input.source.?)).kind == .file);
+            (input.digest != null and !std.mem.startsWith(u8, input.digest.?, tree_pin) and (try statEntry(io, input.source.?)).kind == .file);
         if (input.overlay or !place_it.*) continue;
         for (action.inputs, trees, 0..) |outer, tree, j| {
             const copy = tree orelse continue;
@@ -1278,19 +1409,16 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         }
         if (slot.* != null) continue;
         if (windows) {
-            if (input.link) |target| try tarEntry(&skeleton_tar.writer, '2', input.path, target, 0o777, "") else try tarEntry(&skeleton_tar.writer, '0', input.path, "", 0o755, input.script.?);
+            const place = try std.fmt.allocPrint(allocator, "work/{s}", .{input.path});
+            if (input.link) |target| try tarEntry(skeleton_tar, '2', place, target, 0o777, "") else if (input.script) |bytes| try tarEntry(skeleton_tar, '0', place, "", 0o755, bytes) else try tarFile(io, inputs.allocator(), skeleton_tar, place, input.source.?);
         } else {
             const place = try std.fmt.allocPrint(allocator, "{s}/skeleton/{s}", .{ snapshots, input.path });
             try materialize(io, place, input);
         }
     }
-    if (windows) {
-        try skeleton_tar.writer.splatByteAll(0, 1024);
-        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/skeleton.tar", .{snapshots}), .data = skeleton_tar.written() });
-    }
     try command.appendSlice(allocator, &.{
         "--proc",    "/proc", "--dev",  "/dev",
-        "--tmpfs",   "/tmp",  "--bind", skeleton,
+        "--tmpfs",   "/tmp",  "--bind", if (windows) try std.fmt.allocPrint(allocator, "{s}/work", .{skeleton}) else skeleton,
         "/tmp/work",
     });
     // Mount outer directories before the inputs inside them.
@@ -1333,6 +1461,16 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             for (action.inputs) |other| if (!other.overlay and nested(input.path, other.path)) try inner.append(allocator, other.path[input.path.len + 1 ..]);
             // A kept tree's own directory stays writable, so tools can add
             // caches there, such as `node_modules/.cache`.
+            if (windows and std.mem.startsWith(u8, input.digest.?, tree_pin)) {
+                try kept.print(allocator, "{d} {s} {s}\n", .{ i, input.digest.?[tree_pin.len..], pinned });
+                const copied = for (action.inputs, trees) |outer, other| {
+                    if (other != null and other.?.directory and !outer.overlay and nested(outer.path, input.path)) break true;
+                } else false;
+                const place = if (copied) try std.fmt.allocPrint(allocator, "place-{d}", .{i}) else try std.fmt.allocPrint(allocator, "work/{s}", .{input.path});
+                if (copied) try command.appendSlice(allocator, &.{ "--bind", try std.fmt.allocPrint(allocator, "{s}/{s}", .{ skeleton, place }), destination });
+                try placeArchived(allocator, &command, skeleton_tar, try treeEntries(io, allocator, pinned), try std.fmt.allocPrint(allocator, "{s}/tree-{d}", .{ skeleton, i }), place, destination, inner.items, &read_only);
+                continue;
+            }
             if (std.mem.startsWith(u8, input.digest.?, tree_pin)) {
                 try placeTree(io, allocator, &command, root, pinned, try hostPlace(allocator, action.inputs, trees, snapshots, input.path), destination, "", inner.items, &read_only);
                 continue;
@@ -1404,9 +1542,17 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         };
     };
     // After the inputs, so an output directory shadows a copied source.
-    for (action.outputs) |output| if (output.mount) |dir| {
+    for (action.outputs, 0..) |output, i| if (output.mount) |dir| {
         // bwrap in WSL reads this path, so it uses `/` on Windows too.
         const host = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work, output.path });
+        if (windows and output.tree) {
+            const out = try std.fmt.allocPrint(allocator, "out-{d}", .{i});
+            try tarEntry(skeleton_tar, '5', out, "", 0o755, "");
+            try archived.print(allocator, "{d} {s}\n", .{ i, host });
+            try cwd.createDirPath(io, std.fs.path.dirnamePosix(host).?);
+            try command.appendSlice(allocator, &.{ "--bind", try std.fmt.allocPrint(allocator, "{s}/{s}", .{ skeleton, out }), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
+            continue;
+        }
         try cwd.createDirPath(io, host);
         try command.appendSlice(allocator, &.{ "--bind", if (windows) host else try std.fs.path.join(allocator, &.{ root, host }), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
     };
@@ -1417,6 +1563,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     });
     for (action.env) |entry| try command.appendSlice(allocator, &.{ "--setenv", entry.name, entry.value });
     if (windows) {
+        try skeleton_tar.splatByteAll(0, 1024);
+        try skeleton_tar.flush();
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/trees", .{snapshots}), .data = kept.items });
+        try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/outputs", .{snapshots}), .data = archived.items });
         // Windows caps a command line at 32767 characters, which a package
         // manager layout's mounts exceed, so bwrap reads its options from a
         // NUL-separated file in the workspace.

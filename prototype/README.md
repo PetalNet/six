@@ -184,9 +184,15 @@ whole plan runs in one place:
 
 A task runs a program among its inputs by its full name, such as
 `/tmp/work/tool.exe`. `Zig.roc` builds for Linux in both modes, while `Package.resolve`
-takes a `target`, such as `x86_64-windows-gnu`. Outputs that keep links, which
-`Pnpm.roc` needs, fail with `TreeOutputUnsupported`. This checkout's own plan builds
-only on Linux.
+takes a `target`, such as `x86_64-windows-gnu`. This checkout's own plan builds only
+on Linux.
+
+`Pnpm.roc` works in WSL2. A `node_modules` needs Linux links and execute bits, so the
+store on Windows keeps one as a tar archive, whose digest is the one that the
+directory has on Linux. The first action that uses it unpacks it into `six/trees` in
+the WSL user's cache, where later actions mount it. Six unpacks it again if you delete
+that directory. A native action that keeps a directory's links fails with
+`TreeOutputUnsupported`.
 
 ## Run the package CLI on Windows with WSL2
 
