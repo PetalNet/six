@@ -294,6 +294,27 @@ pub fn spawn(io: std.Io, options: std.process.SpawnOptions) std.process.SpawnErr
     return std.process.spawn(io, options);
 }
 
+var names_host: std.atomic.Value(enum(u8) { unknown, yes, no }) = .init(.unknown);
+
+/// Whether a sandbox may set its host name. Docker's default system call filter
+/// refuses, and bwrap then stops.
+fn mayNameHost(io: std.Io) bool {
+    if (names_host.load(.monotonic) == .unknown) {
+        const works = blk: {
+            var child = spawn(io, .{
+                .argv = &.{ "bwrap", "--unshare-all", "--ro-bind", "/", "/", "--hostname", "localhost", "true" },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            }) catch break :blk true;
+            const term = child.wait(io) catch break :blk true;
+            break :blk term == .exited and term.exited == 0;
+        };
+        names_host.store(if (works) .yes else .no, .monotonic);
+    }
+    return names_host.load(.monotonic) == .yes;
+}
+
 fn copyFile(io: std.Io, source: []const u8, dest: []const u8, options: std.Io.Dir.CopyFileOptions) !void {
     forking.lockSharedUncancelable(io);
     defer forking.unlockShared(io);
@@ -1499,7 +1520,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     }
     const options_start = command.items.len;
     // Tools can record who built and where, so that is the same on every machine.
-    try command.appendSlice(allocator, &.{ "--uid", "1000", "--gid", "1000", "--hostname", "localhost" });
+    try command.appendSlice(allocator, &.{ "--uid", "1000", "--gid", "1000" });
+    if (windows or mayNameHost(io)) try command.appendSlice(allocator, &.{ "--hostname", "localhost" });
     // Never reopen an editor's live path after hashing it.
     const snapshots = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});
     try cwd.deleteTree(io, snapshots);

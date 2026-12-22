@@ -1029,9 +1029,10 @@ starting more actions. For each action, bubblewrap mounts the pinned toolchain t
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
 runs the declared command. Every action sees user and group 1000, the host name
-`localhost` and umask 022, whoever builds it and wherever. On a miss the executor mounts private, writable
-copies of the bytes it hashed, so tools may write beside their sources, and
-gives the action fresh output space.
+`localhost` and umask 022, whoever builds it and wherever. Docker's default system
+call filter forbids setting the host name, so actions there see the container's. On
+a miss the executor mounts private, writable copies of the bytes it hashed, so tools
+may write beside their sources, and gives the action fresh output space.
 
 The store is content-addressed. Six stages the named outputs in
 `.out/store/.pending`, hashes each one, syncs it, and renames it to

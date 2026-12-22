@@ -759,13 +759,16 @@ fi
                 outputs: [Build.output("text", "text")],
             }))] }
             """))
+        # Docker's default system call filter lets no sandbox set its host name.
+        named = subprocess.run(['bwrap', '--unshare-all', '--ro-bind', '/', '/', '--hostname', 'localhost', 'true'], stderr=subprocess.DEVNULL).returncode == 0
+        host = 'localhost' if named else os.uname().nodename
         for umask in (0o077, 0o002):
             shutil.rmtree(self.out)
             self.out.mkdir()
             log = subprocess.run([SIX, 'build', 'who', '-v'], cwd=self.work, umask=umask, capture_output=True, text=True, timeout=180)
             self.assertEqual(log.returncode, 0, log.stdout + log.stderr)
             built, = (self.out / 'store').glob('*/text')
-            self.assertEqual(built.read_text().split(), ['1000', '1000', 'localhost', '0022', '644', '755'])
+            self.assertEqual(built.read_text().split(), ['1000', '1000', host, '0022', '644', '755'])
         # The caller's umask still keeps others out.
         shutil.rmtree(self.out)
         # A bad job limit stops Six once it has made both directories.
