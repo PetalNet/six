@@ -1692,6 +1692,38 @@ fi
         library.write_text(library.read_text() + '\n// A comment.\n')
         self.assertEqual(build(), (['//half:object'], 'bye 42 7\n'))
 
+    def test_cargo_zig_interop(self):
+        shutil.copytree(ROOT / 'examples/interop', self.work / 'examples/interop', ignore=shutil.ignore_patterns('target'))
+        built = lambda log: sorted(re.findall('building (//.*?) ', log))
+
+        def run(log, name):
+            store = re.findall(rf'(?:/{name}|/link): (\.out/store/[0-9a-f]+)(?:/{name})?$', log, flags=re.M)
+            result = subprocess.run([self.work / store[-1] / name], capture_output=True, text=True, check=True)
+            return result.stdout + result.stderr
+
+        log = self.cli('build', 'interop')
+        # CRC-32 of the text, and its length in characters, not bytes.
+        self.assertEqual(run(log, 'report'), 'built by Zig, called from Rust: 9e15fb34\n')
+        self.assertEqual(run(log, 'count'), 'built by Rust, called from Zig: \u00e9 has 33 characters\n')
+        self.assertEqual(built(self.cli('build', 'interop')), [])
+
+        # Each edit reaches the program in the other language, and no further.
+        source = self.work / 'examples/interop/checksum.zig'
+        source.write_text(source.read_text().replace('Crc32', 'Adler32'))
+        log = self.cli('build', 'interop')
+        self.assertEqual(built(log), ['//cargo:report@0.1.0/report', '//interop:checksum', '//interop:checksum:object'])
+        self.assertEqual(run(log, 'report'), 'built by Zig, called from Rust: a4ce0ab9\n')
+        source = self.work / 'examples/interop/text/src/lib.rs'
+        source.write_text(source.read_text().replace('chars().count()', 'chars().count() + 1000'))
+        log = self.cli('build', 'interop')
+        self.assertIn('//interop:count/link', built(log))
+        self.assertNotIn('//cargo:report@0.1.0/report', built(log))
+        self.assertIn('has 1033 characters', run(log, 'count'))
+
+        manifest = self.work / 'examples/interop/text/Cargo.toml'
+        manifest.write_text(manifest.read_text().replace('staticlib', 'rlib'))
+        self.assertIn('needs the crate type staticlib', self.cli('build', 'interop', code=1))
+
     def test_fetch(self):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w:gz') as tar:

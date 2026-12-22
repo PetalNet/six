@@ -3,6 +3,7 @@ app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Cargo
+import pf.Zig
 
 generate = Build.task(
 	"//app:generate",
@@ -56,6 +57,32 @@ crates = Cargo.unit_graph({
 	binary: "app",
 	features: [],
 }).and_then(|graph| Cargo.compile(graph.root))
+
+# A Rust program links a library that Zig builds, and a Zig program links one
+# that Cargo plans and rustc builds.
+interop = "examples/interop"
+
+zig_spec = |name, main, output| { name, main, output, group: "interop", root: interop, sources: [], inputs: [], extra: [], link: [], system: [], optimize: Safe }
+
+checksum = Zig.library(zig_spec("//interop:checksum", "checksum.zig", "libchecksum.a"))
+
+rust_program = checksum.and_then(
+	|built| Cargo.unit_graph({ name: "//interop:report", root: interop, sources: ["report", "text"], member: "report", binary: "report", features: [] }).and_then(
+		|graph| Cargo.link(graph.root, [{ built, output: "libchecksum.a" }]),
+	),
+)
+
+zig_program = Cargo.library_graph({ name: "//interop:text", root: interop, sources: ["report", "text"], member: "text", features: [] }).and_then(
+	|graph| Cargo.compile(graph.root).and_then(
+		|built| Zig.executable({
+			..zig_spec("//interop:count/link", "main.zig", "count"),
+			inputs: [Cargo.large_file_names("large_file.s")],
+			extra: ["large_file.s"],
+			link: [{ built, output: graph.root.output }],
+			system: ["c", "unwind"],
+		}),
+	),
+)
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
@@ -128,6 +155,8 @@ plan = [
 	generate,
 	server,
 	Build.target({ name: "//cargo:app", group: "crates", outputs: ["app"] }, crates),
+	Build.target({ name: "//interop:report", group: "interop", outputs: ["report"] }, rust_program),
+	Build.target({ name: "//interop:count", group: "interop", outputs: ["count"] }, zig_program),
 	demo("//app:probe", "probe", ["probe"]),
 	example("docs", "README.md", []),
 	example("test", "test.txt", [Build.source("demo/src/message.txt", "message.txt")]),

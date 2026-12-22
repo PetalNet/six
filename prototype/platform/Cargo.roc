@@ -33,47 +33,77 @@ Cargo := [].{
 	Unit : {
 		member : Str,
 		version : Str,
-		kind : [Lib, Bin, ProcMacro, BuildScript, BuildScriptRun],
+		kind : [Lib, StaticLib, Bin, ProcMacro, BuildScript, BuildScriptRun],
 		features : List(Str),
 
 		## What `compile` gives as an output.
 		output : Str,
 		build : Build(Build.Built),
+		link : (List(Linked) -> Build(Build.Built)),
 	}
 
-	## Cargo's plan for one binary, `root`, and everything it links.
+	## A static library that some task built, in any language, such as `libadd.a`.
+	Linked : { built : Build.Built, output : Str }
+
+	## Cargo's plan for one binary or static library, `root`, and everything it links.
 	UnitGraph : { units : List(Unit), root : Unit }
 
 	## Asks Cargo how it would build the workspace's binary, after downloading
 	## the crates.io packages that Cargo.lock pins.
 	unit_graph : Workspace -> Build(UnitGraph)
-	unit_graph = |workspace| Build.read_source("${workspace.root}/Cargo.lock", locked).and_then(
-		|pins| Build.all(pins.map(download)).and_then(
-			|_| Build.all([
-				Build.task("${workspace.name}:plan", "cargo", plan_action(workspace, pins)),
-				Build.task("${workspace.name}:metadata", "cargo", metadata_action(workspace, pins)),
-				Build.task("//cargo:cfg", "cargo", Capture({ toolchain, argv: [rustc_path, "--print", "cfg"], env: tool_env, inputs: [], output: "cfg" })),
-			]),
-		),
-	).and_then(
-		|built| match built {
-			[plan, metadata, cfg] => Build.all([contents(plan, "units.json"), contents(metadata, "metadata.json"), contents(cfg, "cfg")])
-			_ => Build.fail("Cargo's plan is incomplete")
-		},
-	).and_then(
-		|texts| match texts {
-			[units, metadata, cfg] => match parse_units(workspace, units, metadata, cfg) {
-				Ok(graph) => Build.ready(graph)
-				Err(message) => Build.fail(message)
-			}
-			_ => Build.fail("Cargo's plan is incomplete")
-		},
-	).with_origins([crates_io])
+	unit_graph = |workspace| plan_units(workspace, ["--bin", workspace.binary])
+
+	## Like `unit_graph`, but for the member's library, which must have the crate
+	## type `staticlib`. Programs in other languages can link the result.
+	library_graph : { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str) } -> Build(UnitGraph)
+	library_graph = |{ name, root, sources, member, features }| plan_units({ name, root, sources, member, features, binary: "" }, ["--lib"])
 
 	## Performs a unit and what it needs, each as a cached action.
 	compile : Unit -> Build(Build.Built)
 	compile = |unit| unit.build
+
+	## Like `compile`, but also links `libraries` into the unit itself.
+	link : Unit, List(Linked) -> Build(Build.Built)
+	link = |unit, libraries| (unit.link)(libraries)
+
+	## Assembly that a program must include, as `path`, when its own C library is
+	## a newer musl and it links a Rust static library. Rust's standard library
+	## calls these names, which musl 1.2.4 stopped offering to linkers.
+	large_file_names : Str -> Build.Input
+	large_file_names = |path| Build.text(
+		Str.join_with(
+			["fstat", "fstatat", "ftruncate", "lseek", "lstat", "open", "pread", "pwrite", "readdir", "stat"].map(
+				|name| ".section .text.${name}64,\"ax\",@progbits\n.weak ${name}64\n.type ${name}64,@function\n${name}64:\n jmp ${name}\n",
+			).append(".section .note.GNU-stack,\"\",@progbits\n"),
+			"",
+		),
+		path,
+	)
 }
+
+plan_units : Cargo.Workspace, List(Str) -> Build(Cargo.UnitGraph)
+plan_units = |workspace, selection| Build.read_source("${workspace.root}/Cargo.lock", locked).and_then(
+	|pins| Build.all(pins.map(download)).and_then(
+		|_| Build.all([
+			Build.task("${workspace.name}:plan", "cargo", plan_action(workspace, selection, pins)),
+			Build.task("${workspace.name}:metadata", "cargo", metadata_action(workspace, pins)),
+			Build.task("//cargo:cfg", "cargo", Capture({ toolchain, argv: [rustc_path, "--print", "cfg"], env: tool_env, inputs: [], output: "cfg" })),
+		]),
+	),
+).and_then(
+	|built| match built {
+		[plan, metadata, cfg] => Build.all([contents(plan, "units.json"), contents(metadata, "metadata.json"), contents(cfg, "cfg")])
+		_ => Build.fail("Cargo's plan is incomplete")
+	},
+).and_then(
+	|texts| match texts {
+		[units, metadata, cfg] => match parse_units(workspace, units, metadata, cfg) {
+			Ok(graph) => Build.ready(graph)
+			Err(message) => Build.fail(message)
+		}
+		_ => Build.fail("Cargo's plan is incomplete")
+	},
+).with_origins([crates_io])
 
 contents : Build.Built, Str -> Build(Str)
 contents = |built, name| Build.read(built, name, |text| Ok(text))
@@ -157,12 +187,12 @@ vendored = |pin| {
 	]
 }
 
-plan_action : Cargo.Workspace, List(Pin) -> Build.Action
-plan_action = |workspace, pins| {
+plan_action : Cargo.Workspace, List(Str), List(Pin) -> Build.Action
+plan_action = |workspace, selection, pins| {
 	features = if (workspace.features.is_empty()) [] else ["--features", Str.join_with(workspace.features, ",")]
 	Capture({
 		toolchain,
-		argv: [cargo, "build", "--unit-graph", "-Zunstable-options", "--offline", "--locked", "--release", "--package", workspace.member, "--bin", workspace.binary].concat(features).concat(if (pins.is_empty()) [] else replace_registry),
+		argv: [cargo, "build", "--unit-graph", "-Zunstable-options", "--offline", "--locked", "--release", "--package", workspace.member].concat(selection).concat(features).concat(if (pins.is_empty()) [] else replace_registry),
 		# The toolchain is pinned, so its unstable plan format is too.
 		env: cargo_env.append({ name: "RUSTC_BOOTSTRAP", value: "1" }),
 		inputs: manifests(workspace.root, workspace.sources).concat(pins.map(vendored).join()),
@@ -214,7 +244,7 @@ Package : {
 	builds : List({ kind : List(Str) }),
 }
 
-Kind : [Lib, Bin, ProcMacro, BuildScript, BuildScriptRun]
+Kind : [Lib, StaticLib, Bin, ProcMacro, BuildScript, BuildScriptRun]
 
 Crate : {
 	member : Str,
@@ -241,14 +271,14 @@ parse_units = |workspace, units_json, metadata_json, cfg| {
 	root = match plan.roots {
 		[only] => only
 		_ => {
-			return Err("Cargo planned ${plan.roots.len().to_str()} root units instead of one binary")
+			return Err("Cargo planned ${plan.roots.len().to_str()} root units instead of one")
 		}
 	}
 	targeted = for_target(plan.units, Set.empty(), root)?
 	crates = plan.units.map_with_index(|unit, i| (unit, i)).map_try(
 		|(unit, i)| {
 			info = infos.get(unit.pkg_id).map_err(|_| "Cargo's metadata lacks ${unit.pkg_id}")?
-			describe(workspace, unit, info, targeted.contains(i))
+			describe(workspace, unit, info, targeted.contains(i), i == root)
 		},
 	)?
 	context = { crates, cfg: script_cfg(cfg) }
@@ -260,11 +290,15 @@ parse_units = |workspace, units_json, metadata_json, cfg| {
 			kind: crate.kind,
 			features: crate.unit.features,
 			output: crate.output,
-			build: builds.get(i).map_err(|_| "Cargo's unit graph names a missing unit")?,
+			build: at_build(builds, i)?.build,
+			link: at_build(builds, i)?.link,
 		}),
 	)?
 	Ok({ units, root: at(units, root)? })
 }
+
+at_build : Builds, U64 -> Try(Assembled, Str)
+at_build = |builds, i| builds.get(i).map_err(|_| "Cargo's unit graph names a missing unit")
 
 at : List(a), U64 -> Try(a, Str)
 at = |list, i| list.get(i).map_err(|_| "Cargo's unit graph names a missing unit")
@@ -291,8 +325,8 @@ for_target = |units, seen, i| if seen.contains(i) {
 }
 
 ## Finds a unit's sources, or explains why Six cannot build it.
-describe : Cargo.Workspace, Planned, Package, Bool -> Try(Crate, Str)
-describe = |workspace, unit, package_info, targeted| {
+describe : Cargo.Workspace, Planned, Package, Bool, Bool -> Try(Crate, Str)
+describe = |workspace, unit, package_info, targeted, is_root| {
 	name = unit.target.name.replace_each("-", "_")
 	reject = |reason| Err("${unit.pkg_id}: ${reason}")
 	local = "(path+file:///tmp/work"
@@ -318,6 +352,10 @@ describe = |workspace, unit, package_info, targeted| {
 		("run-custom-build", _) => (BuildScriptRun, "out", "${base}/build-script-run")
 		("build", ["custom-build"]) => (BuildScript, "build-script", "${base}/build-script")
 		("build", ["proc-macro"]) => (ProcMacro, "lib${name}-${version}.so", base)
+		("build", kinds) if is_root and kinds.contains("staticlib") => (StaticLib, "lib${name}.a", "${base}/lib${name}.a")
+		("build", _) if is_root and unit.target.kind != ["bin"] => {
+			return reject("the library needs the crate type staticlib")
+		}
 		("build", ["lib"]) => (Lib, "lib${name}-${version}.rlib", base)
 		("build", ["rlib"]) => (Lib, "lib${name}-${version}.rlib", base)
 		("build", ["bin"]) => (Bin, unit.target.name, "${base}/${unit.target.name}")
@@ -335,7 +373,9 @@ describe = |workspace, unit, package_info, targeted| {
 
 Context : { crates : List(Crate), cfg : List(Build.Env) }
 
-Builds : Dict(U64, Build(Build.Built))
+Assembled : { build : Build(Build.Built), link : (List(Cargo.Linked) -> Build(Build.Built)) }
+
+Builds : Dict(U64, Assembled)
 
 ## Adds a unit's build after those of its dependencies.
 assemble : Context, Builds, U64 -> Try(Builds, Str)
@@ -354,22 +394,33 @@ assemble = |context, start, i| if start.contains(i) {
 	scripts = runs.concat(inherited)
 	work = if crate.kind == BuildScriptRun {
 		program = at(needs.map_try(|need| at(context.crates, need))?.keep_if(|need| need.kind == BuildScript), 0)?
-		|name, told| Build.task(name, "cargo", run_script(context.cfg, crate, program, runs, told))
+		|name, told, _| Build.task(name, "cargo", run_script(context.cfg, crate, program, runs, told))
 	} else {
-		|name, told| Build.task(name, "cargo", rustc(crate, externs, linked, runs, inherited, told))
+		|name, told, libraries| Build.task(name, "cargo", with_libraries(rustc(crate, externs, linked, runs, inherited, told), libraries))
 	}
-	ready = Build.all(built)
-	build = if scripts.is_empty() {
-		ready.and_then(|_| work(crate.task, []))
+	ready = Build.all(built.map(|need| need.build))
+	link = |libraries| if scripts.is_empty() {
+		ready.and_then(|_| work(crate.task, [], libraries))
 	} else {
 		# What a script prints decides how rustc runs. The target shares that
 		# decision between the crates that depend on this one.
 		Build.target(
 			{ name: crate.task, group: "cargo", outputs: if (crate.kind == BuildScriptRun) ["out", "directives"] else [crate.output] },
-			ready.and_then(|_| Build.all(scripts.map(|run| Build.read({ producer: run.task }, "directives", parse_directives)))).and_then(|told| work("${crate.task}:chosen", told)),
+			ready.and_then(|_| Build.all(scripts.map(|run| Build.read({ producer: run.task }, "directives", parse_directives)))).and_then(|told| work("${crate.task}:chosen", told, libraries)),
 		)
 	}
-	Ok(done.insert(i, build))
+	Ok(done.insert(i, { build: link([]), link }))
+}
+
+## Adds libraries that other tasks built to a rustc command.
+with_libraries : Build.Action, List(Cargo.Linked) -> Build.Action
+with_libraries = |action, libraries| match action {
+	Run(spec) if !libraries.is_empty() => Run({
+		..spec,
+		argv: spec.argv.append("-Lnative=link").concat(libraries.map(|{ output, .. }| "-lstatic=${output.drop_prefix("lib").drop_suffix(".a")}")),
+		inputs: spec.inputs.concat(libraries.map(|{ built, output }| Build.artifact(built, output, "link/${output}"))),
+	})
+	_ => action
 }
 
 scripts_of : List(Crate), Crate -> List(Crate)
@@ -560,13 +611,14 @@ rustc = |crate, externs, linked, runs, inherited, told| {
 	].concat(number("codegen-units", profile.codegen_units)).concat(number("debuginfo", profile.debuginfo))
 	(crate_type, kind_flags, kind_inputs) = match crate.kind {
 		Lib => ("lib", [], [])
+		StaticLib => ("staticlib", [], [])
 		ProcMacro => ("proc-macro", ["-Cprefer-dynamic", "--extern", "proc_macro", "-Lnative=musl"], shared_musl)
 		_ => ("bin", [], [])
 	}
 	# Cargo links a package's native libraries into its library, if it has one.
 	has_library = crate.package_info.builds.any(|{ kind }| kind.any(|name| name == "lib" or name == "rlib" or name == "proc-macro"))
 	natives = if (crate.kind == Bin and has_library) [] else own.map(|{ libraries, .. }| libraries).join()
-	link_args = if (crate.kind == Lib) [] else own.map(|asked| asked.link_args).join().keep_if(|{ to, .. }| to.is_empty() or to == unit.target.name).map(|{ value, .. }| "-Clink-arg=${value}")
+	link_args = if (crate.kind == Lib or crate.kind == StaticLib) [] else own.map(|asked| asked.link_args).join().keep_if(|{ to, .. }| to.is_empty() or to == unit.target.name).map(|{ value, .. }| "-Clink-arg=${value}")
 	out_dir = match runs {
 		[run, ..] => [{ name: "OUT_DIR", value: Build.input_path(script_directory(run)) }]
 		[] => []

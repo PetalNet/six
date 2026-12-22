@@ -23,6 +23,7 @@ bash prototype/run.sh internal # run just the generator
 bash prototype/run.sh test     # run the demo and verify its output
 bash prototype/run.sh docs     # generate a Markdown usage example from the demo
 bash prototype/run.sh crates   # compile a Cargo workspace, one cached action per crate
+bash prototype/run.sh interop  # link Zig into a Rust program, and Rust into a Zig program
 bash prototype/run.sh probe    # expected failure: undeclared private.txt
 cargo install --path prototype/demo --root /tmp/six-demo-install --offline
 # After building, build again without rebuilding the platform or executor:
@@ -722,6 +723,30 @@ program = library.and_then(|built| Zig.executable({
 files it installs. Zig first compiles its build runner, which takes over a
 minute, so a task shared by every project does that once. The project cannot
 download Zig packages.
+
+### Rust and Zig can link each other
+
+[examples/interop](examples/interop) holds a Rust program that calls a Zig
+library and a Zig program that calls a Rust one. `six build interop` builds
+both. The plan passes each library on as a value:
+
+```roc
+rust_program = checksum.and_then(
+	|built| Cargo.unit_graph(report).and_then(
+		|graph| Cargo.link(graph.root, [{ built, output: "libchecksum.a" }]),
+	),
+)
+```
+
+`Cargo.link` is `Cargo.compile` with static libraries that other tasks built.
+`Cargo.library_graph` plans a member whose crate type is `staticlib`, and
+`Zig.executable` links the result. An edit to either library rebuilds the
+program in the other language that links it.
+
+Rust's standard library calls names such as `open64`, which the newer musl in
+Zig no longer offers. `Cargo.large_file_names` supplies them as an assembly
+file, so a Zig program that links Rust compiles that file and names the system
+libraries `c` and `unwind`. `Zig.roc` knows nothing about Rust.
 
 The custom [`platform/main.roc`](platform/main.roc) requires
 `List(Build(Build.Built))` and hands it to the Zig host through a structured hosted
