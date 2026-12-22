@@ -40,6 +40,18 @@ mkdir -p .out/toolchains
 exec 9>.out/provision.lock
 flock 9
 
+# The analysis server asks pub.dev for the newest plugins, with no option to
+# stay offline. Give its `dart pub upgrade` one.
+offline_plugins() {
+  mv "$1/dart" "$1/dart.bin"
+  cat > "$1/dart" <<'EOF'
+#!/bin/sh
+case "$1:$PUB_ENVIRONMENT" in pub:*analysis_server.plugin_manager*) set -- "$@" --offline ;; esac
+exec /usr/lib/dart/bin/dart.bin "$@"
+EOF
+  chmod +x "$1/dart"
+}
+
 assemble() (
   staging=$(mktemp -d .out/toolchains/.stage.XXXXXX)
   trap 'rm -rf "$staging"' EXIT
@@ -78,7 +90,8 @@ assemble() (
             break
           fi
           offset=$((offset + 60 + size + size % 2))
-        done ;;
+        done
+        [[ ${url##*/} != dart_* ]] || offline_plugins "$root/usr/lib/dart/bin" ;;
       *.pkg.tar.zst)
         # An Arch Linux package, such as glibc: its files without the package
         # metadata, headers or docs. glibc programs load /lib64's loader.
@@ -102,6 +115,7 @@ assemble() (
         tar -xJf "$archive" -C "$root/opt" --exclude=flutter/{.git,packages/flutter_tools/.dart_tool}
         ln -s /tmp/work/.six/flutter/config "$root/opt/flutter/packages/flutter_tools/.dart_tool"
         ln -s /opt/flutter/bin/cache/dart-sdk "$root/usr/lib/dart"
+        offline_plugins "$root/opt/flutter/bin/cache/dart-sdk/bin"
         # It repeats a download that Linux skips while these macOS tools lack.
         touch "$ios"/{libimobiledevice/{idevicescreenshot,idevicesyslog},libusbmuxd/iproxy}
         # bin/flutter wants bash and git, and then starts this. Git would only

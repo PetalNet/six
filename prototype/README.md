@@ -606,6 +606,7 @@ hello = Pub.workspace({
 		arm64: "01ba312da655bfdbf22792b25bf2608ca110a34f28fd3d9820597ea362f97eb8",
 	}),
 	sources: ["lib"],
+	plugins: [],
 }).and_then(|workspace| Pub.run(workspace, {
 	name: "//hello:compile",
 	group: "hello",
@@ -649,6 +650,18 @@ Tests and `flutter build web` need nothing else, and work with Flutter 3.47 and 
 Android and Linux desktop builds need compilers that Six does not supply. The [plan
 for legacy_checks](examples/repositories/legacy_checks/plan.roc) analyzes and tests a
 workspace of packages for Flutter.
+
+`dart analyze` and `flutter analyze` run the analyzer plugins that
+`analysis_options.yaml` lists. The analyzer resolves these apart from the project, so
+`pubspec.lock` may not pin all of their packages. Pin the others in `plugins`:
+
+```roc
+plugins: [{ name: "flutter_hooks_lint_plugin", version: "0.8.1", sha256: "3894bc327a1d891a2fd6f8e250c5d332ec09ac7ed017939f24a121a10997d618" }],
+```
+
+`https://pub.dev/api/packages/NAME` has the SHA-256 of each version as
+`archive_sha256`. The analyzer itself passes without a plugin that it cannot load. In
+Six, the command then fails and names the missing package.
 
 ### A plan can use Six packages, from here or another project
 

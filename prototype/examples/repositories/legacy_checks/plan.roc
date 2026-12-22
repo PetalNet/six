@@ -10,6 +10,7 @@ checks = Pub.workspace({
 	root: "",
 	sdk: Pub.flutter({ version: "3.47.7", sha256: "af7455f540df951184c7953fbe3cf884766e7541dacf8571f9f582db03dd6230" }),
 	sources: ["_analysis_options", "flutter_checks", "legacy_checks"].map(|name| ["packages/${name}/pubspec.yaml", "packages/${name}/lib"]).join(),
+	plugins: [],
 })
 
 command = |name, directory, argv, sources| Build.target(

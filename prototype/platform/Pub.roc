@@ -19,6 +19,12 @@ Pub := [].{
 		## each workspace member, and the packages that `path:` names. All
 		## paths are relative to the plan.
 		sources : List(Str),
+
+		## Packages of pub.dev that the analyzer plugins in
+		## analysis_options.yaml need and pubspec.lock does not pin. The
+		## analyzer resolves its plugins apart from the project, among these
+		## and the locked packages.
+		plugins : List({ name : Str, version : Str, sha256 : Str }),
 	}
 
 	Workspace : { run : (Command -> Build(Build.Built)) }
@@ -53,7 +59,7 @@ Pub := [].{
 				with_flutter = toolchain.contains("/flutter_linux_")
 				match read_lock(lock, with_flutter) {
 					Err(message) => Build.fail("${under(spec.root, "pubspec.lock")}: ${message}")
-					Ok(pins) => Build.all([if (with_flutter) flutter_tool(spec.name, toolchain) else Build.ready([]), supply(pins)]).map(
+					Ok(pins) => Build.all([if (with_flutter) flutter_tool(spec.name, toolchain) else Build.ready([]), supply(with_plugins(pins, spec.plugins))]).map(
 						|inputs| { run: |command| run_with(spec, toolchain, with_flutter, inputs.join(), command) },
 					)
 				}
@@ -73,6 +79,11 @@ under = |root, path| if (root == "" or root == ".") path else "${root}/${path}"
 
 ## A package of pub.dev, with the SHA-256 of its archive.
 Pin : { id : Str, sha256 : Str }
+
+with_plugins : List(Pin), List({ name : Str, version : Str, sha256 : Str }) -> List(Pin)
+with_plugins = |locked, plugins| locked.concat(
+	plugins.map(|{ name, version, sha256 }| { id: "${name}-${version}", sha256 }).drop_if(|pin| locked.any(|other| other.id == pin.id)),
+)
 
 ## Reads the lockfile that `dart pub` writes. Packages from `path:` come from
 ## the plan's sources.
@@ -169,6 +180,22 @@ preload = Str.join_with(
 	"\n",
 )
 
+# The analyzer passes without the plugins that it cannot load. It makes a
+# package for them, whose snapshot exists once they are compiled.
+plugins_loaded : Str
+plugins_loaded = Str.join_with(
+	[
+		"for made in /tmp/.dartServer/.plugin_manager/*/pubspec.yaml; do",
+		"  if [ -e \"\$made\" ] && [ ! -e \"\${made%/*}/bin/plugin.aot\" ]; then",
+		"    (cd \"\${made%/*}\" && dart pub upgrade --offline && dart compile aot-snapshot bin/plugin.dart) >&2 || true",
+		"    echo 'six: the analyzer could not load the plugins in analysis_options.yaml. If a package is missing, pin it in `plugins` of `Pub.workspace`.' >&2",
+		"    exit 1",
+		"  fi",
+		"done",
+	],
+	"\n",
+)
+
 env : Str -> List(Build.Env)
 env = |cache| [
 	{ name: "HOME", value: "/tmp" },
@@ -197,6 +224,7 @@ run_with = |spec, toolchain, with_flutter, supplied, command| {
 				Build.keeping([
 					"(cd ${Build.quoted(Build.input_path(spec.root))} && ${if (with_flutter) "flutter" else "dart"} pub get --offline --enforce-lockfile) >&2",
 					Str.join_with(command.argv.map(Build.quoted), " "),
+					plugins_loaded,
 				]),
 				"six",
 			].concat(command.outputs),

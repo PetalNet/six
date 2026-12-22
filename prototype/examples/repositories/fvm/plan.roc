@@ -14,6 +14,7 @@ fvm = Pub.workspace({
 		arm64: "01ba312da655bfdbf22792b25bf2608ca110a34f28fd3d9820597ea362f97eb8",
 	}),
 	sources: ["lib"],
+	plugins: [],
 })
 
 command = |name, argv, sources, outputs| Build.target(

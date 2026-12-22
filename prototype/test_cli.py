@@ -1351,7 +1351,7 @@ fi
 
                 sdk = Pub.dart({ version: "3.14.5", amd64: "c12faf4e7179d93dc156380066e5a7065bbc31e5ad2118e6f0747c25402d6dad", arm64: "01ba312da655bfdbf22792b25bf2608ca110a34f28fd3d9820597ea362f97eb8" })
 
-                project = Pub.workspace({ name: "//pub", root: "", sdk, sources: ["packages/greeting/pubspec.yaml", "packages/greeting/lib", "vendor/shout"] })
+                project = Pub.workspace({ name: "//pub", root: "", sdk, sources: ["packages/greeting/pubspec.yaml", "packages/greeting/lib", "vendor/shout"], plugins: [] })
 
                 run = |name, directory, argv, sources| project.and_then(|workspace| Pub.run(workspace, { name, group: "pub", directory, argv, sources, inputs: [], outputs: ["made"] }))
 
@@ -1392,6 +1392,112 @@ fi
         ]:
             (repo / 'pubspec.lock').write_text(lock.replace(old, wrong, 1))
             self.assertIn(message, self.cli('build', cwd=repo, code=1))
+
+    def test_pub_plugins(self):
+        # The analyzer runs a plugin, whose packages are not in pubspec.lock.
+        repo = self.work / 'plugins'
+        pins = [row.split(' ') for row in textwrap.dedent("""\
+            _fe_analyzer_shared 112.0.0 382eb47d696a0c17fe583f2542aa5492e0d52573c817d9e3ad626a02844e5a4e
+            analysis_server_plugin 0.3.27 ebffc6cd865b3957ab1a149d956cd4ea5ce85d7f7b1976066c89aa9872173365
+            analyzer 14.8.0 6efeb296e805e7e4b67d1685193ffb6a34eb39486b16bdfc8e38b31e59ccb946
+            analyzer_plugin 0.14.21 27c18c8f871d9deb1069d57c55e74884a4b48bf6b2226f73148da5da588d7e64
+            args 2.7.0 d0481093c50b1da8910eb0bb301626d4d8eb7284aa739614d2b394ee09e3ea04
+            async 2.13.1 e2eb0491ba5ddb6177742d2da23904574082139b07c1e33b8503b9f46f3e1a37
+            collection 1.19.1 2f5709ae4d3d59dd8f7cd309b4e023046b57d8a6c82130785d2b0e5868084e76
+            convert 3.1.2 b30acd5944035672bc15c6b7a8b47d773e41e2f17de064350988c5d02adb1c68
+            crypto 3.0.8 e3626ae6270383c9e3a549f34c9e4cd26c09ae6a9adaab2bf4737a00340efdc4
+            dart_style 3.1.14 a0e4f65339b31eb6a9e6a12e14b4682a48d46fbc54a82f4a702396fbdbac63a7
+            file 7.0.1 a3b4f84adafef897088c160faf7dfffb7696046cb13ae90b508c2cbc95d3b8d4
+            glob 2.2.0 218aeb56050c714f62a3182775320dfa04602b55074873e24e31bbd39bda96fb
+            meta 1.19.0 307249ce4ff29d58a18e97f6345f539382eb9c9c29ecda628900f31de0443dd9
+            package_config 3.0.0 ffcf4cf3d6c0b74ac43708d9f56625506e8a68aa935abe9d267a7330f320eb5d
+            path 1.9.1 75cca69d1490965be98c73ceaea117e8a04dd21217b37b292c9ddbec0d955bc5
+            pub_semver 2.2.1 261236774e8b1d69cfc6b9eabbc96c40f25e7a2d6b171f3385d4f65d5734fb24
+            source_span 1.10.2 56a02f1f4cd1a2d96303c0144c93bd6d909eea6bee6bf5a0e0b685edbd4c47ab
+            string_scanner 1.4.1 921cd31725b72fe181906c6a94d987c78e3b98c2e205b397ea399d4054872b43
+            term_glyph 1.2.2 7f554798625ea768a7518313e58f83891c7f5024f88e46e7182a4558850a4b8e
+            typed_data 1.4.0 f9049c039ebfeb4cf7a7104a675823cd72dba8297f264b6637062516699fa006
+            watcher 1.2.1 1398c9f081a753f9226febe8900fce8f7d0a67163334e1c94a2438339d79d635
+            yaml 3.1.4 f67cdd8e07d3c6329146aaef1ba043542b3134c12489f553ca9a7435d1068aea
+            yaml_edit 2.2.4 07c9e63ba42519745182b88ca12264a7ba2484d8239958778dfe4d44fe760488
+            """).splitlines()]
+        pins = [f'\t\t{{ name: "{name}", version: "{version}", sha256: "{digest}" }},\n' for name, version, digest in pins]
+        spec = 'environment:\n  sdk: ^3.6.0\n'
+        plan = textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Pub
+
+            project = Pub.workspace({
+            \tname: "//plugins",
+            \troot: "",
+            \tsdk: Pub.dart({ version: "3.14.5", amd64: "c12faf4e7179d93dc156380066e5a7065bbc31e5ad2118e6f0747c25402d6dad", arm64: "01ba312da655bfdbf22792b25bf2608ca110a34f28fd3d9820597ea362f97eb8" }),
+            \tsources: [],
+            \tplugins: [
+            PINS\t],
+            })
+
+            plan = [
+            \tBuild.target(
+            \t\t{ name: "//lint", group: "runtime", outputs: ["log"] },
+            \t\tproject.and_then(|workspace| Pub.run(workspace, { name: "//plugins:analyze", group: "pub", directory: "", argv: ["dart", "analyze", "bin"], sources: ["bin", "vendor", "analysis_options.yaml"], inputs: [], outputs: [] })),
+            \t),
+            ]
+            """)
+        files = {
+            'pubspec.yaml': f'name: app\n{spec}',
+            'pubspec.lock': 'packages: {}\nsdks:\n  dart: ">=3.6.0 <4.0.0"\n',
+            'analysis_options.yaml': 'plugins:\n  probe:\n    path: vendor/probe\n',
+            'bin/app.dart': 'void main() {}\n',
+            'vendor/probe/pubspec.yaml': f'name: probe\n{spec}dependencies:\n  analysis_server_plugin: any\n  analyzer: any\n',
+            'vendor/probe/lib/main.dart': textwrap.dedent("""\
+                import 'package:analysis_server_plugin/plugin.dart';
+                import 'package:analysis_server_plugin/registry.dart';
+                import 'package:analyzer/analysis_rule/analysis_rule.dart';
+                import 'package:analyzer/analysis_rule/rule_context.dart';
+                import 'package:analyzer/analysis_rule/rule_visitor_registry.dart';
+                import 'package:analyzer/dart/ast/ast.dart';
+                import 'package:analyzer/dart/ast/visitor.dart';
+                import 'package:analyzer/error/error.dart';
+
+                final plugin = Probe();
+
+                class Probe extends Plugin {
+                  @override
+                  String get name => 'probe';
+                  @override
+                  void register(PluginRegistry registry) => registry.registerWarningRule(Rule());
+                }
+
+                class Rule extends AnalysisRule {
+                  static const code = LintCode('probe_rule', 'The plugin ran');
+                  Rule() : super(name: 'probe_rule', description: '');
+                  @override
+                  LintCode get diagnosticCode => code;
+                  @override
+                  void registerNodeProcessors(RuleVisitorRegistry registry, RuleContext context) => registry.addCompilationUnit(this, Visitor(this));
+                }
+
+                class Visitor extends SimpleAstVisitor<void> {
+                  Visitor(this.rule);
+                  final Rule rule;
+                  @override
+                  void visitCompilationUnit(CompilationUnit node) => rule.reportAtNode(node);
+                }
+                """),
+            'plan.roc': plan.replace('PINS', ''.join(pins)),
+        }
+        for path, text in files.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text(text)
+        report = repo / self.cli('build', cwd=repo).split('artifact //plugins:analyze/log: ')[1].splitlines()[0]
+        self.assertIn('The plugin ran - probe_rule', report.read_text())
+        # The analyzer alone would pass without a plugin that it cannot load.
+        (repo / 'plan.roc').write_text(plan.replace('PINS', ''.join(pin for pin in pins if '"glob"' not in pin)))
+        log = self.cli('build', cwd=repo, code=1)
+        self.assertIn('could not load the plugins in analysis_options.yaml', log)
+        self.assertRegex(log, r'depends on glob\b')
 
     def test_pnpm_local_paths(self):
         repo = self.work / 'local'

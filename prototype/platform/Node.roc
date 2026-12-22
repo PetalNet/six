@@ -25,7 +25,7 @@ Node := [].{
 	## lock for each CPU. An empty one means that there is no build for it.
 	glibc : { x64 : Str, arm64 : Str } -> Build(Str)
 	glibc = |{ x64, arm64 }| for_cpu(
-		|arm| if ((if (arm) arm64 else x64) == "") Err("the plan's toolchain has no build for ${if (arm) "ARM64" else "x86-64"}") else Ok(if (arm) "${arm64}${glibc_arm64}" else "${x64}${glibc_x64}"),
+		|arm| if ((if (arm) arm64 else x64) == "") Err("the plan's toolchain has no build for ${if (arm) "ARM64" else "x86-64"}") else Ok(if (arm) "${glibc_arm64}${arm64}" else "${glibc_x64}${x64}"),
 	)
 }
 

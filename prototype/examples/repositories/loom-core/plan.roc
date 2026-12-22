@@ -1,9 +1,10 @@
-# Checks https://github.com/PetalNet/loom-core at b956f8e, as the rust job of
-# its CI does. Copy this to its root.
+# Checks https://github.com/PetalNet/loom-core at b956f8e, as its CI
+# does for Rust and for Dart lints. Copy this to its root.
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Cargo
+import pf.Pub
 
 vendored = ["vendor/ruma-client-api", "vendor/ruma-identifiers-validation"]
 
@@ -17,6 +18,21 @@ bridge = {
 	features: [],
 }
 
+dart = Pub.workspace({
+	name: "//dart",
+	root: "",
+	sdk: Pub.flutter({ version: "3.50.1", sha256: "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678" }),
+	sources: ["contacts", "app", "ui", "tool/openbubbles_private"],
+	plugins: [{ name: "flutter_hooks_lint_plugin", version: "0.8.1", sha256: "3894bc327a1d891a2fd6f8e250c5d332ec09ac7ed017939f24a121a10997d618" }],
+})
+
+analyze = dart.and_then(
+	|workspace| Pub.run(
+		workspace,
+		{ name: "//dart:analyze", group: "dart", directory: "", argv: ["flutter", "analyze", "--no-pub"], sources: ["analysis_options.yaml"], inputs: [], outputs: [] },
+	),
+)
+
 check = |name, build| Build.target({ name: "//rust:${name}", group: "rust", outputs: [] }, build)
 
 plan = [
@@ -25,4 +41,5 @@ plan = [
 	check("core-test", Cargo.test(core)),
 	check("bridge-format", Cargo.format(bridge)),
 	check("bridge-clippy", Cargo.clippy(bridge)),
+	Build.target({ name: "//lints", group: "dart", outputs: ["log"] }, analyze),
 ]
