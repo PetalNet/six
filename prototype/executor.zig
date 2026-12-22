@@ -33,6 +33,8 @@ const Kind = enum(u8) {
     frozen = 'F',
     fetch = 'D',
     add = 'A',
+    // Its group is the file of pins, a newline and the group to build.
+    pin = 'H',
     // Distinct request kinds prevent an older server from silently ignoring the target.
     cross = 'p',
     cross_locked = 'k',
@@ -217,7 +219,7 @@ fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
 /// Writes Six's Roc platform to `.out/platform`, for a plan.roc outside this
 /// checkout that names `.out/platform/main.roc`. Returns the pinned compiler.
 fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
-    const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Pnpm.roc", "Zig.roc" };
+    const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Pnpm.roc", "Zig.roc" };
     const cwd = std.Io.Dir.cwd();
     const lock = try engine.toolchainLock(io, a, log, "bootstrap.lock");
     try engine.provision(io, a, log, lock, false);
@@ -362,8 +364,14 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             state.totals.hits, state.totals.misses, state.jobs,
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
-        .build => {
+        .build, .pin => {
             if (windows or comptime !(std.mem.eql(u8, engine.native, "linux-x86_64") or arm)) return error.UnsupportedRocHost;
+            // Plans read their pins, so even a first run needs the file.
+            if (kind == .pin) {
+                const file = group[0 .. std.mem.findScalar(u8, group, '\n') orelse return error.BadRequest];
+                try engine.checkPath(file);
+                if (!try exists(io, file)) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "" });
+            }
             try replace(io, gpa, scratch, state, log);
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
@@ -375,7 +383,11 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         state.totals.misses += stats.misses;
     }
     errdefer state.failed += 1;
-    if (kind == .build) return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group);
+    if (kind == .build) return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group, null);
+    if (kind == .pin) {
+        const file, const selected = std.mem.cutScalar(u8, group, '\n') orelse return error.BadRequest;
+        return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, selected, file);
+    }
     const target: ?engine.Platform = switch (kind) {
         .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch => std.meta.stringToEnum(engine.Platform, group) orelse return error.UnsupportedTarget,
         else => null,
@@ -583,7 +595,8 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     var target: ?[]const u8 = null;
     var flag: ?[]const u8 = null;
     const task = std.mem.eql(u8, name, "run") and args.len >= 3;
-    var i: usize = if (task) 3 else 2;
+    const pinning = std.mem.eql(u8, name, "pin") and args.len >= 3 and args.len <= 4;
+    var i: usize = if (task or pinning) 3 else 2;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--target") and i + 1 < args.len and target == null) {
             i += 1;
@@ -605,6 +618,8 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         .stop
     else if (std.mem.eql(u8, name, "build") and args.len <= 3)
         .build
+    else if (pinning)
+        .pin
     else if (std.mem.eql(u8, name, "package") and flag == null)
         (if (target != null) .cross else .package)
     else if (std.mem.eql(u8, name, "add") and args.len == 3)
@@ -618,12 +633,13 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     else if (std.mem.eql(u8, name, "package") and std.mem.eql(u8, option, "--frozen"))
         (if (target != null) .cross_frozen else .frozen)
     else {
-        std.debug.print("usage: six init NAME | add NAME@VERSION | build [GROUP] | package [--locked|--frozen] [--target PLATFORM] | run TASK [--locked|--frozen] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
+        std.debug.print("usage: six init NAME | add NAME@VERSION | build [GROUP] | pin FILE [GROUP] | package [--locked|--frozen] [--target PLATFORM] | run TASK [--locked|--frozen] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
         return 2;
     };
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
-    const group = if (task) args[2] else target orelse flag orelse if (kind == .build) "runtime" else "";
+    var request_buffer: [max_group_bytes]u8 = undefined;
+    const group = if (task) args[2] else if (pinning) try std.fmt.bufPrint(&request_buffer, "{s}\n{s}", .{ args[2], flag orelse "runtime" }) else target orelse flag orelse if (kind == .build) "runtime" else "";
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     // A starting server holds the lock before it listens, and won't release

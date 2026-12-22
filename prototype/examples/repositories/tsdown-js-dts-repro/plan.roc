@@ -19,6 +19,6 @@ repro = Pnpm.workspace({
 	env: [],
 })
 
-build = |group, args| Build.target({ name: "//repro:${group}", group, outputs: ["files"] }, repro.and_then(|workspace| Pnpm.run(workspace, { name: "//repro/${group}:build", group, member: ".", args: ["run", "build"].concat(args), sources: [], outputs: ["dist"] })))
+build = |group, args| Build.target({ name: "//repro:${group}", group, outputs: ["files"] }, repro.and_then(|workspace| Pnpm.run(workspace, { name: "//repro/${group}:build", group, member: ".", args: ["run", "build"].concat(args), modules: Shared, sources: [], inputs: [], outputs: ["dist"] })))
 
 plan = [build("runtime", []), build("no-attw", ["--no-attw"])]

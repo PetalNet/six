@@ -107,7 +107,7 @@ tests = Pnpm.workspace({
 	scripts: ["build"],
 	outputs: ["dist"],
 	env: [],
-}).and_then(|workspace| Pnpm.run(workspace, { name: "//app:test", group: "app", member: ".", args: ["test"], sources: [], outputs: [] }))
+}).and_then(|workspace| Pnpm.run(workspace, { name: "//app:test", group: "app", member: ".", args: ["test"], modules: Shared, sources: [], inputs: [], outputs: [] }))
 
 plan = [Build.target({ name: "//test", group: "runtime", outputs: ["log"] }, tests)]
 ```
@@ -672,7 +672,9 @@ report = Pnpm.workspace({
 	group: "pnpm",
 	member: ".",
 	args: ["--silent", "start"],
+	modules: Shared,
 	sources: [],
+	inputs: [],
 	outputs: [],
 }))
 ```
@@ -682,6 +684,8 @@ run as one cached action, after those of the members it links. An action sees
 only its own member and the ones that it reaches, with their built `outputs`.
 A checkout's `node_modules` and built files never reach it. `Pnpm.run` runs any
 other command the same way, and a command in the root sees every member.
+`inputs` hands it what other builds made. Commands share one read-only install, so
+one that writes inside a package, as `elm-pages` does, needs `modules: Copied`.
 
 The `sources` of a workspace are visible to all scripts, so changing one reruns
 them all. Give a file that one command reads to that command instead.
@@ -718,6 +722,26 @@ then the scripts whose packages changed. A script also sees the directories that
 its member reaches through `link:`. Paths outside the workspace are refused.
 pnpm leaves symlinks out of the `file:` directories that it packs. List patch
 files in `config`.
+
+### A plan can pin what no lockfile hashes
+
+An `elm.json` names exact versions without hashes. `six pin FILE [GROUP]` builds
+the group, and adds to FILE the SHA-256 of each download that it lacks, trusting
+what the URL serves that once. Commit the file. `six build` refuses a download
+without a hash there, and neither command replaces one. To trust a URL again,
+delete its line. A library asks for this with
+[`Build.pinned`](platform/Build.roc), and the plan's origins still limit where it
+may download from.
+
+[`Elm.home`](platform/Elm.roc) uses it to lay out the package cache that `elm`,
+`lamdera` and `elm-review` expect, from GitHub, where Elm's own registry sends
+them, and from Lamdera's server for its one package. Give it to a task as an input,
+and name that directory in `ELM_HOME`. A tool that compiles an `elm.json` of its own
+may want more packages, which go in `extra`. The [plan for
+dotdev](examples/repositories/dotdev/plan.roc) builds an `elm-pages` site this way.
+
+Tasks chosen inside `and_then` cannot add origins, so give each ecosystem a
+`Build.target` of its own, as that plan does with `//elm`.
 
 ### Any repository can have a plan
 

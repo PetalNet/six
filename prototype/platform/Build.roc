@@ -33,7 +33,9 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	Unpack : [File, TarGz({ strip : U8 })]
 
 	## The expected digest of a download: hexadecimal, or npm's `sha512-` form.
-	Digest : [Sha256(Str), Sha512(Str), Integrity(Str)]
+	## `Unpinned` names a file of the workspace that lacks one. Then the build
+	## fails, but `six pin FILE` trusts what the URL serves and adds it there.
+	Digest : [Sha256(Str), Sha512(Str), Integrity(Str), Unpinned(Str)]
 
 	## A task whose outputs other tasks can use.
 	Built : { producer : Str }
@@ -68,6 +70,13 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	## must serve the file.
 	fetch : { name : Str, group : Str, url : Str, digest : Digest, unpack : Unpack } -> Build(Built)
 	fetch = |{ name, group: group_name, url, digest, unpack }| single(name, group_name, [], Fetch({ url, digest, unpack }))
+
+	## The digest of a URL in the text of `file`, which `six pin` writes.
+	pinned : { file : Str, text : Str }, Str -> Digest
+	pinned = |{ file, text: pins }, url| match pins.split_on("\n").find_first(|line| line.trim().ends_with(" ${url}")) {
+		Ok(line) => Sha256(line.split_on(" ").first() ?? "")
+		Err(_) => Unpinned(file)
+	}
 
 	## Names several tasks as one.
 	group : Str, Str, List(Built) -> Build(Built)

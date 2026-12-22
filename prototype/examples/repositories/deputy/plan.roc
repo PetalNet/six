@@ -20,5 +20,5 @@ deputy = Pnpm.workspace({
 })
 
 plan = [
-	Build.target({ name: "//deputy:check", group: "runtime", outputs: ["log"] }, deputy.and_then(|workspace| Pnpm.run(workspace, { name: "//deputy:typecheck", group: "runtime", member: ".", args: ["run", "typecheck"], sources: ["tsconfig.json", "eslint.config.ts", "knip.config.ts", "node-modules-inspector.config.ts"], outputs: [] }))),
+	Build.target({ name: "//deputy:check", group: "runtime", outputs: ["log"] }, deputy.and_then(|workspace| Pnpm.run(workspace, { name: "//deputy:typecheck", group: "runtime", member: ".", args: ["run", "typecheck"], modules: Shared, sources: ["tsconfig.json", "eslint.config.ts", "knip.config.ts", "node-modules-inspector.config.ts"], inputs: [], outputs: [] }))),
 ]

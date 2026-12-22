@@ -111,6 +111,7 @@ lower = |path, task| {
 				Sha256(hex) => "sha256:${hex}"
 				Sha512(hex) => "sha512:${hex}"
 				Integrity(text) => text
+				Unpinned(file) => "unpinned:${file}"
 			}
 			match unpack {
 				File => plain(Fetch({ url, digest, unpack: "", strip: 0 }))

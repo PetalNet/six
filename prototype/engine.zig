@@ -1626,14 +1626,16 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
     return plan;
 }
 
-/// Builds the selected group from an analyzed plan.
-pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, jobs: usize, plan: *const Plan, group: []const u8) !void {
+/// Builds the selected group from an analyzed plan. Downloads without a pin
+/// fail, unless they lack one in the file `pins`, which then gains it.
+pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, jobs: usize, plan: *const Plan, group: []const u8, pins: ?[]const u8) !void {
     const dynamic = for (plan.tasks) |task| {
         if (task.chooses) break true;
     } else false;
     const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
     var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, jobs);
     defer scheduler.deinit();
+    for (scheduler.jobs) |*job| job.pins = pins;
     var graph: Graph = .{ .a = allocator, .scheduler = &scheduler, .tasks = try .initCapacity(allocator, capacity) };
     graph.tasks.appendSliceAssumeCapacity(plan.tasks);
     for (scheduler.nodes[0..plan.tasks.len], 0..) |*node, i| node.deps = plan.edges[plan.offsets[i]..plan.offsets[i + 1]];
@@ -1965,6 +1967,7 @@ const Job = struct {
     stats: Stats = .{},
     output: std.Io.Writer.Allocating = undefined,
     result: anyerror!Built = undefined,
+    pins: ?[]const u8 = null,
 
     fn run(job: *Job, io: std.Io, tasks: []const Task, deps: []const u32, results: []const ?Built) *Job {
         const task = tasks[job.index];
@@ -1972,7 +1975,7 @@ const Job = struct {
         job.stats = .{};
         job.output = .init(a);
         job.result = if (task.fetch) |source|
-            runFetch(io, a, &job.output.writer, &job.stats, task.name, source)
+            runFetch(io, a, &job.output.writer, &job.stats, task.name, source, job.pins)
         else if (runAction(io, a, &job.output.writer, &job.stats, tasks, deps, results, task, task.action.?)) |store|
             .{ .path = store }
         else |err|
@@ -1981,8 +1984,13 @@ const Job = struct {
     }
 
     /// Runs on the host, outside the sandbox, because it needs the network.
-    fn runFetch(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, name: []const u8, source: download.Download) !Built {
-        errdefer log.print("cannot fetch {s} from {s}\n", .{ name, source.url }) catch {};
+    fn runFetch(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, name: []const u8, wanted: download.Download, pins: ?[]const u8) !Built {
+        errdefer log.print("cannot fetch {s} from {s}\n", .{ name, wanted.url }) catch {};
+        const source = if (wanted.unpinned) |file| pinned: {
+            if (pins) |target| if (std.mem.eql(u8, target, file)) break :pinned try wanted.record(io, a, log);
+            try log.print("{s} has no hash for it; run `six pin {s}`\n", .{ file, file });
+            return error.MissingPin;
+        } else wanted;
         const fetched = try source.fetch(io, a, log, false, true);
         const path = try source.sourcePath(a);
         try log.print("{s} {s}: {s}\n", .{ if (fetched) "fetched" else "cache hit", name, path });

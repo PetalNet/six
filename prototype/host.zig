@@ -40,11 +40,13 @@ fn copyFetch(value: abi.AggregateOrFetchOrRun) !@FieldType(engine.Task, "fetch")
     const unpack = try copyString(spec.unpack);
     const digest = try copyString(spec.digest);
     const sha256 = std.mem.startsWith(u8, digest, "sha256:");
+    const unpinned = std.mem.startsWith(u8, digest, "unpinned:");
     return .{
         .path = "source",
         .url = try copyString(spec.url),
         .sha256 = if (sha256) digest["sha256:".len..] else null,
-        .integrity = if (sha256) null else try integrity(digest),
+        .integrity = if (sha256 or unpinned) null else try integrity(digest),
+        .unpinned = if (unpinned) digest["unpinned:".len..] else null,
         .unpack = if (unpack.len > 0) unpack else null,
         .strip = if (unpack.len > 0) spec.strip else null,
     };

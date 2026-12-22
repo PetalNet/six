@@ -1259,6 +1259,13 @@ fi
         self.assertEqual((output(build()[0], 'files') / 'node_modules/.cache/note').read_text(), 'kept\n')
         script('echo changed > app/node_modules/is-odd/index.js')
         self.assertIn('Read-only file system', build(1)[0])
+        shared = (repo / 'plan.roc').read_text()
+        (repo / 'plan.roc').write_text(shared.replace('modules: Shared', 'modules: Copied'))
+        script('echo changed > app/node_modules/is-odd/index.js && cat app/node_modules/is-odd/index.js')
+        self.assertEqual(output(build()[0], 'log').read_text(), 'changed\n')
+        (repo / 'plan.roc').write_text(shared)
+        script('head -c 3 app/node_modules/is-odd/index.js')
+        self.assertEqual(output(build()[0], 'log').read_text(), '/*!')
         lock = repo / 'pnpm-lock.yaml'
         text = lock.read_text()
         for old, new, reason in [('sha512-CQpnW', 'sha512-DQpnW', 'SourceChecksumMismatch'),
@@ -1354,7 +1361,7 @@ fi
 
             app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: NODE, integrity: "", config: [], sources: [], scripts: [], outputs: [], env: [] })
 
-            plan = [Build.target({ name: "//version", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:version", group: "app", member: ".", args: ["--silent", "start"], sources: [], outputs: [] })))]
+            plan = [Build.target({ name: "//version", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:version", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
             """)
         ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
         # pnpm 10 and later versions describe the executable differently.
@@ -1454,7 +1461,7 @@ fi
 
             app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: Node.release("24.9.0", Musl), integrity: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] })
 
-            plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], sources: [], outputs: [] })))]
+            plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
             """))
         ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
         listed, everything = 'listed ran offline', 'dangerouslyAllowAllBuilds: true\n'
@@ -1474,6 +1481,46 @@ fi
                 self.assertIn('ERR_PNPM_IGNORED_BUILDS', log)
             else:
                 self.assertEqual((repo / log.split('artifact //app:ran/log: ')[1].splitlines()[0]).read_text(), expected)
+
+    def test_elm_pins(self):
+        # `six pin` records what the plan downloads, and other builds refuse to.
+        repo = self.work / 'elm'
+        repo.mkdir()
+        versions = {'elm/json': '1.1.4', 'elm/core': '1.0.5'}
+        (repo / 'elm.json').write_text(json.dumps({'type': 'application', 'source-directories': ['../x/src'], 'elm-version': '0.19.1', 'dependencies': {'direct': versions, 'indirect': {}}}))
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Elm
+
+            plan = [Build.target({ name: "//elm", group: "runtime", outputs: ["home"] }, Elm.home({ name: "//elm:home", group: "elm", projects: ["elm.json"], extra: ["elm/json@1.1.3"], pins: "elm.pins", node: Build.ready("node.lock") }))]
+            """))
+        pins = repo / 'elm.pins'
+        pins.write_text('')
+        self.assertIn('elm.pins has no hash for it; run `six pin elm.pins`', self.cli('build', cwd=repo, code=1))
+        self.assertEqual(pins.read_text(), '')
+        pins.unlink()
+        self.cli('pin', 'elm.pins', cwd=repo)
+        text = pins.read_text()
+        self.assertEqual([line.split(' ')[1] for line in text.splitlines()], [
+            f'https://codeload.github.com/elm/{name}/legacy.zip/refs/tags/{version}' for name, version in [('core', '1.0.5'), ('json', '1.1.3'), ('json', '1.1.4')]])
+        log = self.cli('build', cwd=repo)
+        self.assertNotIn('building //elm:home', log)
+        packages = repo / log.split('cache hit //elm:home: ')[1].splitlines()[0] / 'home/0.19.1/packages'
+        self.assertEqual(json.loads((packages / 'elm/json/1.1.3/elm.json').read_text())['version'], '1.1.3')
+        # Elm reads names by length, then the newest version before the others.
+        self.assertEqual((packages / 'registry.dat').read_bytes(),
+                         (3).to_bytes(8) + (2).to_bytes(8) + b'\x03elm\x04core\x01\x00\x05' + bytes(8) + b'\x03elm\x04json\x01\x01\x04' + (1).to_bytes(8) + b'\x01\x01\x03')
+        # A later pin adds what is missing, and never replaces a hash.
+        lines = text.splitlines(True)
+        pins.write_text(lines[0])
+        self.cli('pin', 'elm.pins', cwd=repo)
+        self.assertEqual(pins.read_text(), text)
+        wrong = ('0' if text[0] != '0' else '1') + text[1:]
+        pins.write_text(wrong)
+        self.assertIn('SourceChecksumMismatch', self.cli('pin', 'elm.pins', cwd=repo, code=1))
+        self.assertEqual(pins.read_text(), wrong)
 
     def test_pnpm_local_paths(self):
         repo = self.work / 'local'
@@ -1593,7 +1640,7 @@ fi
                 scripts: ["build"],
                 outputs: ["dist"],
                 env: [],
-            }).and_then(|workspace| Pnpm.run(workspace, { name: "//local:all", group: "x", member: ".", args: ["--silent", "all"], sources: [], outputs: [] }))
+            }).and_then(|workspace| Pnpm.run(workspace, { name: "//local:all", group: "x", member: ".", args: ["--silent", "all"], modules: Shared, sources: [], inputs: [], outputs: [] }))
 
             plan = [Build.target({ name: "//all", group: "runtime", outputs: ["log"] }, all)]
             """))

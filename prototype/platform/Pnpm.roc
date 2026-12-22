@@ -43,8 +43,11 @@ Pnpm := [].{
 	## Runs `pnpm` with `args` in a member's directory, or in the root for `.`.
 	## Its outputs are `log`, which holds what pnpm printed, and `files`, a
 	## directory with those of the paths in `outputs` that exist afterwards.
-	## `sources` adds files that only this command reads, relative to the root.
-	Command : { name : Str, group : Str, member : Str, args : List(Str), sources : List(Str), outputs : List(Str) }
+	## `sources` adds files that only this command reads, relative to the root,
+	## and `inputs` adds what other builds made. Commands share one read-only
+	## install. `Copied` gives this one its own, for tools such as `elm-pages`
+	## that write inside packages.
+	Command : { name : Str, group : Str, member : Str, args : List(Str), modules : [Shared, Copied], sources : List(Str), inputs : List(Build.Input), outputs : List(Str) }
 
 	## Installs the packages that pnpm-lock.yaml pins. From version 10, pnpm runs
 	## the install scripts of the packages that the workspace allows, without a
@@ -446,11 +449,11 @@ describe = |spec, toolchain, locked, pinned, running| {
 
 	## What a script finds in the workspace: the members in `visible`, with the
 	## built files of those in `ready`.
-	scene = |installed, pnpm, sources, visible, ready| {
+	scene = |installed, pnpm, stored, sources, visible, ready| {
 		stated = unique(manifests.concat(spec.sources).concat(sources))
 		linked = importers.keep_if(|{ path, .. }| path == "." or visible.contains(path)).map(|{ locals, .. }| locals).join()
 		others = outermost(linked).drop_if(|path| covers(stated, path))
-		checkout(stated).concat(visible.map(member_source)).concat(others.map(|path| clean(path, []))).concat(["."].concat(visible).map(|path| Build.artifact(installed, modules(path), modules(path)))).concat(
+		checkout(stated).concat(visible.map(member_source)).concat(others.map(|path| clean(path, []))).concat(["."].concat(visible).map(|path| Build.artifact(installed, modules(path), stored(path)))).concat(
 			ready.map(|path| Build.overlay({ producer: build_name(path) }, "files", path)),
 		).concat([
 			Build.artifact(pnpm, "source", "node_modules/.six/pnpm"),
@@ -458,7 +461,12 @@ describe = |spec, toolchain, locked, pinned, running| {
 		])
 	}
 
-	script = |name, group, path, commands, sources, outputs, visible, ready| install.and_then(
+	aside = |path| ".six/modules/${modules(path)}"
+	copy = |path| {
+		to = quote(Build.input_path(modules(path)))
+		"mkdir -p ${to} && cp -a ${quote(Build.input_path(aside(path)))}/. ${to}"
+	}
+	script = |name, group, path, commands, copied, sources, others, outputs, visible, ready| install.and_then(
 		|installed| pnpm_tool.and_then(
 			|pnpm| Build.task(
 				name,
@@ -467,7 +475,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 					directory: if (path == ".") "" else path,
 					stdout: "log",
 					toolchain,
-					argv: ["/bin/sh", "-c", collect(commands), "six"].concat(outputs),
+					argv: ["/bin/sh", "-c", collect((if (copied) ["."].concat(visible).map(copy) else []).concat(commands)), "six"].concat(outputs),
 					env: base_env.concat([
 						{ name: "npm_config_verify_deps_before_run", value: "false" },
 						{ name: "pnpm_config_verify_deps_before_run", value: "false" },
@@ -475,7 +483,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 						# Six supplies the pinned pnpm, so pnpm need not look for it.
 						{ name: "pnpm_config_pm_on_fail", value: "ignore" },
 					]).concat(spec.env),
-					inputs: scene(installed, pnpm, sources, visible, ready),
+					inputs: scene(installed, pnpm, if (copied) aside else modules, sources, visible, ready).concat(others),
 					outputs: [Build.output("files", "files")],
 				}),
 			),
@@ -484,7 +492,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 
 	build_one = |path| {
 		used = reaches(path).drop_if(|other| other == path)
-		script(build_name(path), "pnpm", path, spec.scripts.map(|name| "pnpm run --if-present ${quote(name)}"), [], spec.outputs, used.append(path), used)
+		script(build_name(path), "pnpm", path, spec.scripts.map(|name| "pnpm run --if-present ${quote(name)}"), Bool.False, [], [], spec.outputs, used.append(path), used)
 	}
 	build = |path| if !members.contains(path) {
 		Build.fail("${path} is not a member of the workspace")
@@ -494,7 +502,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 	run = |command| {
 		seen = if (command.member == ".") members else reaches(command.member).drop_if(|other| other == command.member).append(command.member)
 		Build.all(seen.map(build)).and_then(
-			|_| script(command.name, command.group, command.member, ["pnpm ${Str.join_with(command.args.map(quote), " ")}"], command.sources, command.outputs, seen, seen),
+			|_| script(command.name, command.group, command.member, ["pnpm ${Str.join_with(command.args.map(quote), " ")}"], command.modules == Copied, command.sources, command.inputs, command.outputs, seen, seen),
 		)
 	}
 	{ members, build, run }

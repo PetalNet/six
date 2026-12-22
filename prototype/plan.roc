@@ -98,11 +98,11 @@ pnpm_report = Pnpm.workspace({
 	scripts: ["build"],
 	outputs: ["dist"],
 	env: [],
-}).and_then(|workspace| Pnpm.run(workspace, { name: "//pnpm:start", group: "pnpm", member: ".", args: ["--silent", "start"], sources: [], outputs: [] }))
+}).and_then(|workspace| Pnpm.run(workspace, { name: "//pnpm:start", group: "pnpm", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] }))
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Pnpm.roc", "platform/Zig.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Pnpm.roc", "platform/Zig.roc"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",

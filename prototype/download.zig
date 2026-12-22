@@ -14,6 +14,9 @@ pub fn within(origin: Str, url: Str) bool {
     return url.len > origin.len and std.mem.startsWith(u8, url, origin) and url[origin.len] == '/';
 }
 
+/// `six pin` records one download at a time.
+var pinning: std.Io.Mutex = .init;
+
 /// Unpacking shares one staging directory, and pins may share an archive.
 var unpacking: std.Io.Mutex = .init;
 
@@ -23,6 +26,8 @@ pub const Download = struct {
     /// Exactly one pin: lowercase hex SHA-256, or npm's `sha512-<base64>` integrity.
     sha256: ?Str = null,
     integrity: ?Str = null,
+    /// Instead of a pin, the file of the workspace that lacks one for this URL.
+    unpinned: ?Str = null,
     /// "tar.gz": after verifying the archive, mount its files as a tree.
     unpack: ?Str = null,
     /// Leading path components to drop from each archive entry.
@@ -204,23 +209,67 @@ pub const Download = struct {
             try log.print("missing cached source {s}: {s}\n", .{ self.path, dest });
             return error.OfflineCacheMiss;
         }
-        try cwd.createDirPath(io, ".out/sources");
         // Different downloads may run at once, even of the same bytes.
         const id = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, self.url), try self.sourcePath(a));
         const tmp = try std.fmt.allocPrint(a, ".out/sources/.partial-{x}", .{id});
-        try cwd.deleteTree(io, tmp);
         defer cwd.deleteFile(io, tmp) catch {};
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
+        try self.transfer(io, a, tmp, strict);
+        try self.verify(io, tmp);
+        try cwd.rename(tmp, cwd, dest, io);
+        if (self.unpack != null) try self.extract(io, a, log);
+        return true;
+    }
+
+    /// Trusts what the URL serves now, and records its SHA-256 in the file of
+    /// pins at `unpinned`, whose lines are `<sha256> <url>`.
+    pub fn record(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !Download {
+        const file = self.unpinned.?;
+        const cwd = std.Io.Dir.cwd();
+        try engine.checkPath(file);
+        if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.findAny(u8, self.url, "\x00\n ") != null) return error.InvalidSourceUrl;
+        const tmp = try std.fmt.allocPrint(a, ".out/sources/.pinning-{x}", .{std.hash.Wyhash.hash(0, self.url)});
+        defer cwd.deleteFile(io, tmp) catch {};
+        try self.transfer(io, a, tmp, true);
+        const bytes = try cwd.readFileAlloc(io, tmp, a, .limited(64 * 1024 * 1024));
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        var pinned = self;
+        pinned.unpinned = null;
+        pinned.sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+        const dest = try pinned.cachePath(a);
+        try cwd.rename(tmp, cwd, dest, io);
+
+        pinning.lockUncancelable(io);
+        defer pinning.unlock(io);
+        var lines: std.ArrayList(Str) = .empty;
+        const line = try std.fmt.allocPrint(a, "{s} {s}", .{ pinned.sha256.?, self.url });
+        try lines.append(a, line);
+        var old = std.mem.tokenizeAny(u8, try cwd.readFileAlloc(io, file, a, .limited(16 * 1024 * 1024)), "\r\n");
+        while (old.next()) |other| if (!std.mem.eql(u8, other, line)) try lines.append(a, other);
+        std.mem.sort(Str, lines.items, {}, struct {
+            fn lessThan(_: void, l: Str, r: Str) bool {
+                return std.mem.lessThan(u8, l[@min(l.len, 65)..], r[@min(r.len, 65)..]);
+            }
+        }.lessThan);
+        var staged = try cwd.createFileAtomic(io, file, .{ .replace = true });
+        defer staged.deinit(io);
+        try staged.file.writeStreamingAll(io, try std.mem.concat(a, u8, &.{ try std.mem.join(a, "\n", lines.items), "\n" }));
+        try staged.replace(io);
+        try log.print("pinned {s} in {s}: {s}\n", .{ self.url, file, pinned.sha256.? });
+        return pinned;
+    }
+
+    fn transfer(self: Download, io: std.Io, a: Allocator, tmp: Str, strict: bool) !void {
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDirPath(io, ".out/sources");
+        try cwd.deleteTree(io, tmp);
         var child = try engine.spawn(io, .{
             .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", if (strict) "0" else "50", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
             .stdin = .ignore,
         });
         const term = try child.wait(io);
         if (term != .exited or term.exited != 0) return error.SourceFetchFailed;
-        try self.verify(io, tmp);
-        try cwd.rename(tmp, cwd, dest, io);
-        if (self.unpack != null) try self.extract(io, a, log);
-        return true;
     }
 };
