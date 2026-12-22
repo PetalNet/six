@@ -209,6 +209,7 @@ const FrameWriter = struct {
 
 const State = struct {
     jobs: usize,
+    downloads: usize,
     plan_arena: std.heap.ArenaAllocator,
     plan: ?engine.Plan = null,
     generation: u32 = 0,
@@ -518,10 +519,11 @@ const Quiet = struct {
 fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer, quiet: ?Quiet, done: *events.Done) !void {
     const pid = if (windows) 0 else linux.getpid();
     switch (kind) {
-        .status => return log.print("executor pid {d}: generation {d}, {d} tasks, {d} requests, {d} rejected plans, {d} failed builds, {d} cache hits, {d} actions run, job limit {d}\n", .{
+        .status => return log.print("executor pid {d}: generation {d}, {d} tasks, {d} requests, {d} rejected plans, {d} failed builds, {d} cache hits, {d} actions run, job limit {d}, download limit {d}\n", .{
             pid,               state.generation,    if (state.plan) |plan| plan.tasks.len else 0,
             state.requests,    state.rejected,      state.failed,
             state.totals.hits, state.totals.misses, state.jobs,
+            state.downloads,
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build, .ci, .pin, .list => {
@@ -566,13 +568,13 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         var report: ?engine.Report = null;
         if (quiet) |q| {
             report = .{ .sink = q.sink.?, .detail = q.detail };
-            try q.sink.?.emit(.{ .ready = .{ .jobs = state.jobs } });
+            try q.sink.?.emit(.{ .ready = .{ .jobs = state.jobs, .downloads = state.downloads } });
         }
-        done.results = try engine.build(io, scratch, log, &stats, &state.plan.?, group, report, .{ .jobs = state.jobs, .fail_fast = options.fail_fast });
+        done.results = try engine.build(io, scratch, log, &stats, &state.plan.?, group, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast });
         return;
     }
     const file, const selected = std.mem.cutScalar(u8, group, '\n') orelse return error.BadRequest;
-    _ = try engine.build(io, scratch, log, &stats, &state.plan.?, selected, null, .{ .jobs = state.jobs, .pins = file });
+    _ = try engine.build(io, scratch, log, &stats, &state.plan.?, selected, null, .{ .jobs = state.jobs, .downloads = state.downloads, .pins = file });
 }
 
 /// Runs one request against `state`, logging errors; returns the exit status.
@@ -664,6 +666,7 @@ fn lockStore(io: std.Io) !?std.Io.File {
 
 fn serve(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ) !void {
     const jobs = try jobLimit(env);
+    const downloads = try downloadLimit(env);
     // The kernel releases the lock if this process dies, however it dies.
     const lock = try lockStore(io) orelse return error.ExecutorAlreadyRunning;
     defer lock.close(io);
@@ -682,7 +685,7 @@ fn serve(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ) !void {
         server.deinit(io);
         std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
     }
-    var state: State = .{ .jobs = jobs, .plan_arena = std.heap.ArenaAllocator.init(gpa) };
+    var state: State = .{ .jobs = jobs, .downloads = downloads, .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     std.debug.print("six: executor pid {d} serving {s}\n", .{ linux.getpid(), socket_path });
     // One request at a time: the store is not safe for concurrent writers.
@@ -701,14 +704,23 @@ fn serve(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ) !void {
 }
 
 fn jobLimit(env: std.process.Environ) !usize {
-    const value = env.getAlloc(std.heap.page_allocator, "SIX_JOBS") catch |err| switch (err) {
-        error.EnvironmentVariableMissing => return @min(8, std.Thread.getCpuCount() catch 1),
+    return (limit(env, "SIX_JOBS") catch return error.InvalidJobLimit) orelse @min(8, std.Thread.getCpuCount() catch 1);
+}
+
+fn downloadLimit(env: std.process.Environ) !usize {
+    return (limit(env, "SIX_DOWNLOADS") catch return error.InvalidDownloadLimit) orelse 16;
+}
+
+/// The number in an environment variable, or null if it is not set.
+fn limit(env: std.process.Environ, comptime name: []const u8) !?usize {
+    const value = env.getAlloc(std.heap.page_allocator, name) catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return null,
         else => return err,
     };
     defer std.heap.page_allocator.free(value);
-    const jobs = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidJobLimit;
-    if (jobs == 0 or jobs > 256) return error.InvalidJobLimit;
-    return jobs;
+    const count = try std.fmt.parseUnsigned(usize, value, 10);
+    if (count == 0 or count > 256) return error.OutOfRange;
+    return count;
 }
 
 /// `SIX_WINDOWS_ACTIONS` picks where a Windows host builds plans: `native`, the
@@ -827,7 +839,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     defer lock.close(io);
     use_wsl = try windowsActions(env);
     try engine.openCache(io, std.heap.page_allocator, env);
-    var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
+    var state: State = .{ .jobs = try jobLimit(env), .downloads = try downloadLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     return @intCast(runLogged(io, gpa, &state, kind, options, group, &stdout.interface, .{ .io = io, .start = .now(io, .awake), .context = &screen, .send = Screen.send }));
 }

@@ -115,6 +115,8 @@ class Six(unittest.TestCase):
                     self.send_error(404)
                     return
                 payload = files[self.path]
+                if callable(payload):
+                    payload = payload()
                 if isinstance(payload, str):
                     self.send_response(302)
                     self.send_header('Location', payload)
@@ -284,6 +286,7 @@ class Six(unittest.TestCase):
     def test_job_limit(self):
         for value in ['0', '257', 'auto']:
             self.assertIn('InvalidJobLimit', self.cli('build', env=dict(os.environ, SIX_JOBS=value), code=1))
+            self.assertIn('InvalidDownloadLimit', self.cli('build', env=dict(os.environ, SIX_DOWNLOADS=value), code=1))
         self.serve()
         expected = os.environ.get('SIX_JOBS', min(8, len(os.sched_getaffinity(0))))
         self.assertIn(f'job limit {expected}', self.cli('status', env=dict(os.environ, SIX_JOBS='99')))
@@ -326,6 +329,46 @@ fi
         wrapper.chmod(0o755)
         env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='3')
         self.assertEqual(self.cli('build', 'all', env=env).count('building //t'), 8)
+
+    def test_download_limit(self):
+        # Downloads that wait for an action take none of its slots.
+        def stalled():
+            for _ in range(200):
+                if (self.out / 'actions').exists() and any((self.out / 'actions').iterdir()):
+                    return b'data'
+                time.sleep(0.05)
+            return b'no action ran'
+
+        _, env, base, _ = self.https({f'/{i}': stalled for i in range(4)})
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            fetch = |i| Build.fetch({ name: "//data-${i}", group: "all", url: "BASE/${i}", digest: Sha256("DIGEST"), unpack: File })
+
+            plan : Plan
+            plan = {
+                outputs: [fetch("0"), fetch("1"), fetch("2"), fetch("3"), Build.task("//action", "all", Capture({
+                    toolchain: "node.lock",
+                    argv: ["/bin/echo", "ran"],
+                    env: [],
+                    inputs: [],
+                    output: "text",
+                }))],
+            }
+            """).replace('BASE', base).replace('DIGEST', hashlib.sha256(b'data').hexdigest()))
+        log = self.cli('build', 'all', '--json', env=env | {'SIX_JOBS': '1', 'SIX_DOWNLOADS': '2'}, brief=True)
+        events = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual((events[1]['jobs'], events[1]['downloads']), (1, 2))
+        fetches = {e['id'] for e in events if e.get('kind') == 'fetch'}
+        running, most = 0, 0
+        for e in events:
+            if e.get('id') in fetches:
+                running += {'started': 1, 'finished': -1}.get(e['event'], 0)
+                most = max(most, running)
+        self.assertEqual(most, 2)
 
     def test_failures(self):
         self.plan.write_text(textwrap.dedent("""\

@@ -1997,7 +1997,9 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
 }
 
 pub const Options = struct {
+    /// How many actions run at once.
     jobs: usize,
+    downloads: usize,
     /// Start nothing more after a failure.
     fail_fast: bool = false,
     /// The file that gains the pins it lacks.
@@ -2013,10 +2015,9 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         if (task.chooses) break true;
     } else false;
     const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
-    var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, options.jobs);
+    var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, options);
     defer scheduler.deinit();
     defer scheduler.times.save(io) catch |err| log.print("cannot write {s}: {s}\n", .{ times.path, @errorName(err) }) catch {};
-    scheduler.fail_fast = options.fail_fast;
     scheduler.report = report;
     for (scheduler.jobs) |*job| {
         job.pins = options.pins;
@@ -2266,6 +2267,9 @@ pub const Scheduler = struct {
         /// The task whose outputs stand in for this one's, once chosen.
         result: ?u32 = null,
     };
+    /// Tasks that share a limit. Downloads wait for the network and actions for
+    /// the CPU, so neither takes the other's place.
+    const Lane = struct { jobs: []Job, ready: std.ArrayList(usize) = .empty, head: usize = 0 };
     io: std.Io,
     allocator: std.mem.Allocator,
     log: *std.Io.Writer,
@@ -2280,16 +2284,19 @@ pub const Scheduler = struct {
     ready: std.ArrayList(usize),
     head: usize = 0,
     jobs: []Job,
+    actions: Lane,
+    downloads: Lane,
     running: usize = 0,
-    fail_fast: bool = false,
+    fail_fast: bool,
     failed: bool = false,
 
-    pub fn init(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, capacity: usize, limit: usize) !Scheduler {
+    pub fn init(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, capacity: usize, options: Options) !Scheduler {
         const results = try a.alloc(?Built, capacity);
         @memset(results, null);
         const nodes = try a.alloc(Node, capacity);
         @memset(nodes, .{});
-        const jobs = try a.alloc(Job, @min(capacity, limit));
+        const actions = @min(capacity, options.jobs);
+        const jobs = try a.alloc(Job, actions + @min(capacity, options.downloads));
         @memset(jobs, .{});
         return .{
             .io = io,
@@ -2297,11 +2304,14 @@ pub const Scheduler = struct {
             .log = log,
             .stats = stats,
             .times = try .load(io, a),
+            .fail_fast = options.fail_fast,
             .results = results,
             .nodes = nodes,
             // A choosing task is ready twice: to choose, then to take its result.
             .ready = try .initCapacity(a, capacity * 2),
             .jobs = jobs,
+            .actions = .{ .jobs = jobs[0..actions] },
+            .downloads = .{ .jobs = jobs[actions..] },
             .workers = .init(io, try a.alloc(Message, jobs.len)),
         };
     }
@@ -2429,22 +2439,28 @@ pub const Scheduler = struct {
     pub fn next(self: *Scheduler, tasks: []const Task) !?usize {
         try self.log.flush();
         while (true) {
-            while (!(self.failed and self.fail_fast) and self.head < self.ready.items.len and self.running < self.jobs.len) {
+            while (self.head < self.ready.items.len) {
                 const i = self.ready.items[self.head];
                 self.head += 1;
                 if (self.nodes[i].result) |result| self.results[i] = self.results[result];
-                if ((tasks[i].action == null and tasks[i].fetch == null) or self.nodes[i].result != null) {
-                    self.complete(i);
-                    continue;
-                }
-                const job = for (self.jobs) |*slot| {
-                    if (!slot.busy) break slot;
-                } else unreachable;
-                job.index = i;
-                try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, self.nodes[i].deps, self.results });
-                job.busy = true;
-                self.running += 1;
+                if ((tasks[i].action == null and tasks[i].fetch == null) or self.nodes[i].result != null)
+                    self.complete(i)
+                else
+                    try (if (tasks[i].fetch != null) &self.downloads else &self.actions).ready.append(self.allocator, i);
             }
+            if (!(self.failed and self.fail_fast)) for ([_]*Lane{ &self.actions, &self.downloads }) |lane| {
+                while (lane.head < lane.ready.items.len) {
+                    const job = for (lane.jobs) |*slot| {
+                        if (!slot.busy) break slot;
+                    } else break;
+                    const i = lane.ready.items[lane.head];
+                    lane.head += 1;
+                    job.index = i;
+                    try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, self.nodes[i].deps, self.results });
+                    job.busy = true;
+                    self.running += 1;
+                }
+            };
             if (self.running == 0) return null;
             switch (try self.workers.await()) {
                 // A failed task completes nothing, so wait for another.

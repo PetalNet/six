@@ -1019,7 +1019,7 @@ on standard output:
 ```text
 $ six build --json
 {"time_ms":0,"event":"begin","version":1,"group":"runtime"}
-{"time_ms":43,"event":"ready","jobs":8}
+{"time_ms":43,"event":"ready","jobs":8,"downloads":16}
 {"time_ms":43,"event":"task","id":0,"name":"//app:generate","kind":"action","deps":[]}
 {"time_ms":43,"event":"task","id":1,"name":"//app:server","kind":"action","deps":[0]}
 {"time_ms":61,"event":"started","id":0}
@@ -1062,8 +1062,9 @@ It reuses that snapshot only for the same declared plan values; this is an
 analysis cache, not an action result. The selected group and its prerequisites
 determine which actions run. Six runs one action per available CPU, up to
 eight by default. Set `SIX_JOBS` to a number from 1 through 256 to override
-that limit. For a persistent executor, set it when starting `six serve` and
-check the limit with `six status`. Each action has separate input snapshots
+that limit. Downloads have a limit of their own, 16 or `SIX_DOWNLOADS`, so a slow one
+does not hold up a compiler. For a persistent executor, set both when starting `six serve` and
+check them with `six status`. Each action has separate input snapshots
 and logs. The executor prints each log on completion
 and serializes publication. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
