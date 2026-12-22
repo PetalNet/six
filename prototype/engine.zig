@@ -698,16 +698,7 @@ fn hashTree(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 
                 defer file.close(io);
                 const stat = try file.stat(io);
                 hashBytes(&hash, if (executable(stat)) "executable" else "file");
-                var length: [8]u8 = undefined;
-                std.mem.writeInt(u64, &length, stat.size, .little);
-                hash.update(&length);
-                var offset: u64 = 0;
-                while (offset < stat.size) {
-                    const n = try file.readPositionalAll(io, &buffer, offset);
-                    if (n == 0) return error.EndOfStream;
-                    hash.update(buffer[0..n]);
-                    offset += n;
-                }
+                try hashContents(io, &hash, file, stat.size, &buffer);
             },
             else => return error.NonRegularFile,
         }
@@ -780,6 +771,20 @@ fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     std.mem.writeInt(u64, &length, @intCast(bytes.len), .little);
     hash.update(&length);
     hash.update(bytes);
+}
+
+/// Like `hashBytes` with the contents of a file, without holding them all.
+fn hashContents(io: std.Io, hash: *std.crypto.hash.sha2.Sha256, file: std.Io.File, size: u64, buffer: []u8) !void {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, size, .little);
+    hash.update(&length);
+    var offset: u64 = 0;
+    while (offset < size) {
+        const n = try file.readPositionalAll(io, buffer[0..@min(buffer.len, size - offset)], offset);
+        if (n == 0) return error.EndOfStream;
+        hash.update(buffer[0..n]);
+        offset += n;
+    }
 }
 
 extern "kernel32" fn GetSystemDirectoryW(path: [*]u16, size: u32) callconv(.winapi) u32;
@@ -1054,6 +1059,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     defer inputs.deinit();
     const trees = try allocator.alloc(?Tree, action.inputs.len);
     const contents = try allocator.alloc([]const []const u8, action.inputs.len);
+    // Workspace files can change at any time, so an action gets the very bytes
+    // that were hashed. Artifacts in the store do not, and are copied from here.
+    const stored = try allocator.alloc(?[]const u8, action.inputs.len);
+    @memset(stored, null);
+    var buffer: [64 * 1024]u8 = undefined;
     var remaining: usize = 64 * 1024 * 1024;
     for (action.inputs, 0..) |input, i| {
         try checkPath(input.path);
@@ -1105,6 +1115,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             return err;
         };
         trees[i] = tree;
+        if (!windows and input.source == null) stored[i] = path;
         const blobs = try allocator.alloc([]const u8, tree.files.len);
         contents[i] = blobs;
         var count: [8]u8 = undefined;
@@ -1119,10 +1130,18 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
                 hashBytes(&hash, target);
                 continue;
             }
-            blob.* = try cwd.readFileAlloc(io, try tree.join(allocator, path, file), inputs.allocator(), .limited(remaining));
-            remaining -= blob.len;
             hashBytes(&hash, file.path);
             hashBytes(&hash, if (file.executable) "x" else "-");
+            const from = try tree.join(allocator, path, file);
+            if (stored[i] != null) {
+                blob.* = "";
+                const artifact = try cwd.openFile(io, from, .{});
+                defer artifact.close(io);
+                try hashContents(io, &hash, artifact, (try artifact.stat(io)).size, &buffer);
+                continue;
+            }
+            blob.* = try cwd.readFileAlloc(io, from, inputs.allocator(), .limited(remaining));
+            remaining -= blob.len;
             hashBytes(&hash, blob.*);
         }
     }
@@ -1327,7 +1346,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
                 continue;
             }
             const permissions: std.Io.File.Permissions = if (file.executable) .executable_file else .default_file;
-            try writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
+            if (stored[i]) |artifact| {
+                try copyFile(io, try tree.join(allocator, artifact, file), snapshot, .{ .permissions = permissions });
+            } else {
+                try writeFile(io, .{ .sub_path = snapshot, .data = bytes, .flags = .{ .permissions = permissions } });
+            }
             if (!input.overlay or windows) continue;
             const inside = if (tree.directory) try std.fmt.allocPrint(allocator, "{s}/{s}", .{ destination, file.path }) else destination;
             const shadowed = for (read_only.items) |mount| {
