@@ -1,4 +1,0 @@
-{
-  "root": {"name": "welcome", "version": "1.0.0"},
-  "members": ["packages/welcome", "packages/config", "packages/hello", "packages/world", "packages/goodbye"]
-}

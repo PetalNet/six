@@ -1,7 +1,7 @@
 # Six: a build executor and package manager
 
 Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
-The same plan builds [local packages](six.json) that discover dependencies at build time.
+The same plan builds [local packages](Recipes.roc) that discover dependencies at build time.
 Use it on a local filesystem with Linux user namespaces, `flock`, and atomic
 directory rename. The executor and server share a store.
 
@@ -722,16 +722,16 @@ Six, the command then fails and names the missing package.
 
 ### A plan can use Six packages, from here or another project
 
-[`Package.resolve`](platform/Package.roc) reads the [package
-descriptions](#what-sixjson-describes) in `six.json` files, chooses a
-release of each package, and builds them as cached actions. This plan takes one
-package from its own repository, whose dependencies come from another Six project:
+[`Package.resolve`](platform/Package.roc) takes [recipes](#what-a-recipe-says) from
+`Recipes.roc` files, chooses a release of each package, and builds them as cached
+actions. This plan takes one package from its own repository, whose dependencies come
+from another Six project:
 
 ```roc
 resolved = Package.resolve({
 	name: "//packages",
 	sources: [
-		Local(""),
+		Here(Recipes.all),
 		Project({ namespace: "acme/tools", url: "https://codeload.github.com/acme/tools/tar.gz/COMMIT", directory: "" }),
 	],
 	needs: [Package.require("app", "^1.0.0"), Package.require("acme/tools/parser", "^2.1.0")],
@@ -746,9 +746,18 @@ plan = [Build.target({ name: "//app", group: "runtime", outputs: ["result"] }, r
 
 The plan gives each project a namespace, and a project's packages find each other
 there by their plain names. A `hello` in another project therefore never stands in
-for a local `hello`. A local `six.json` names a package from elsewhere in full, as in
+for a local `hello`. A local recipe names a package from elsewhere in full, as in
 `"acme/tools/parser"`, and finds it at `deps/acme/tools/parser`. A package
 cannot bring in a project that the plan does not list.
+
+The plan imports only its own `Recipes.roc`. Roc can import any file it can see as
+text, so Six evaluates another project's in the sandbox, as a cached action, and
+takes only the recipes from it. That project may import modules that lie beside its
+`Recipes.roc`. This needs a sandbox, so on native Windows a plan with a `Project`
+builds only with `SIX_WINDOWS_ACTIONS=wsl`.
+
+A project need not hold the packages' own files. It can be a collection of recipes
+that download other people's releases, for software that has no recipe of its own.
 
 The library keeps four things apart:
 
@@ -757,7 +766,7 @@ The library keeps four things apart:
   `pkg:six/acme/tools/parser@2.1.4`. `releases` lists them. Six defines this
   type, which the package URL standard does not have yet.
 - A source says where files come from. `six pin six.pins` records the SHA-256 of each
-  archive and index.
+  archive.
 - An action's key says whether a result can be reused. It covers the package's own
   files and not the archive that they came in, so a new commit rebuilds only the
   packages that it changed.
@@ -774,45 +783,63 @@ Because the plan needs a ^1.0.0, b and the plan cannot be used together.
 Because the plan needs b ^1.0.0, the plan's requirements cannot be met.
 ```
 
-A `discover` recipe can find more requirements. Six builds what the recipe needs, runs
+A `discover` command can find more requirements. Six builds what the command needs, runs
 it, and chooses again, until nothing is left to discover. Only then do the other
 packages build, since a later discovery could change which release they use. A chain
 of packages in which each is discovered by the last can be about 60 long.
 
-A package from another project must use a toolchain that Six carries. Its `downloads` need `with_origins`. An
-`Index` source is a JSON list of descriptions, whose packages state a pinned
-download for every recipe source.
+A package from another project must use a toolchain that Six carries. The plan lists
+the servers that its `downloads` come from in `with_origins`.
 
-`target` replaces `{target}` in recipe arguments, as in
-[welcome](packages/welcome/six.json). It is a Zig target such as
-`x86_64-windows-gnu` or `aarch64-linux-musl`, so a Linux host can build a Windows
-program. A recipe without the placeholder gives the same result for every target.
+`target` is a Zig target such as `x86_64-windows-gnu` or `aarch64-linux-musl`, so a
+Linux host can build a Windows program. Recipes get it as an argument, and a package
+whose recipe ignores it is built once for every target.
 
-#### What six.json describes
+#### What a recipe says
 
-A workspace [six.json](six.json) lists member directories. Each member has a
-[six.json](packages/welcome/six.json) with a unique `name@version`, a `build`
-recipe and optional `dependencies`, `discover`, `downloads` and `ignore`. Names
-match `[a-z][a-z0-9_-]{0,127}`. Versions are numeric `major.minor.patch`
-releases. An exact version pins all three numbers. A caret allows compatible
-upgrades: `^1.2.3` stops before `2.0.0`, `^0.2.3` before `0.3.0`, and `^0.0.3`
-matches only `0.0.3`.
+[Recipes.roc](Recipes.roc) has the recipes of this checkout, and
+[`Recipe`](platform/Recipe.roc) documents each field. Every recipe has a `name`, a
+`version` and a `build` command. This one compiles a program from
+`packages/welcome/main.c`:
 
-A recipe gives a `toolchain` lock, `argv`, optional `env` entries and
-package-relative `sources`, each a file or a directory. Six mounts sources at
-their relative paths and dependencies at `deps/<name>`. `build` writes
-`/tmp/out/result`, a file or a directory, or the directory that the recipe's
-`"output"` names. With `"stdout": true`, the tool's standard output is the result.
-`discover` sees the declared dependencies and writes `/tmp/out/deps.json`, an array
-such as `[{"name":"world","version":"^0.2.0"}]`. It can request packages, but it
-cannot supply commands, URLs or host paths.
+```roc
+import pf.Recipe
 
-List remote files under `downloads`, each with a `path`, an HTTPS `url`, and a
-`sha256` or npm's `sha512-<base64>` `integrity`. `"unpack": "tar.gz"` mounts an
-archive's files as a directory, and `"strip": N` drops leading path components.
-Six creates only regular files and directories from an archive; links and paths
-outside the stripped prefix fail the build. `ignore` lists local directories that
-downloads replace.
+Recipes := [].{
+	all : Str -> List(Recipe)
+	all = |target| [
+		Recipe.new({
+			name: "welcome",
+			version: "1.0.0",
+			directory: "packages/welcome",
+			build: {
+				argv: ["/zig", "cc", "-target", target, "main.c", "-o", "/tmp/out/result"],
+				env: [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }],
+				sources: ["main.c"],
+			},
+		}),
+	]
+}
+```
+
+Recipes are ordinary Roc values, so a function can write the parts that several share,
+and an `if` can depend on the target. `Recipe.new` fills in what a recipe leaves out.
+
+Versions are numeric `major.minor.patch` releases. An exact version pins all three
+numbers. A caret allows compatible upgrades: `^1.2.3` stops before `2.0.0`, `^0.2.3`
+before `0.3.0`, and `^0.0.3` matches only `0.0.3`.
+
+A command's `sources` are files or directories in the package's `directory`. Six mounts
+them at their relative paths, and the packages in `needs` at `deps/<name>`. `build`
+writes `/tmp/out/result`. `discover` sees the same `needs` and writes
+`/tmp/out/deps.json`, an array such as `[{"name":"world","version":"^0.2.0"}]`. It can
+request packages, but it cannot supply commands, URLs or host paths.
+
+`downloads` lists remote files, each with a `path`, an HTTPS `url`, and a `Sha256` or
+npm's `sha512-<base64>` `Integrity`. `TarGz({ strip: 1 })` mounts an archive's files as
+a directory without the first part of their paths. Six creates only regular files and
+directories from an archive; links and paths outside the stripped prefix fail the build.
+`ignore` lists local directories that downloads replace.
 
 In this checkout, `config` produces the string `"hello"`. The C preprocessor reads
 that artifact in [welcome](packages/welcome/main.c) and requests `hello`, whose

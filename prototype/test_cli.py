@@ -51,8 +51,7 @@ class Six(unittest.TestCase):
         for name in ('platform', 'demo', 'generator', 'packages'):
             shutil.copytree(ROOT / name, self.work / name, ignore=shutil.ignore_patterns('target'))
         shutil.copytree(ROOT / 'examples/cargo', self.work / 'examples/cargo', ignore=shutil.ignore_patterns('target'))
-        shutil.copy(ROOT / 'six.json', self.work)
-        for source in [*ROOT.glob('*.zig'), *ROOT.glob('*.lock'), *ROOT.glob('*.sh'), ROOT / 'plan.roc']:
+        for source in [*ROOT.glob('*.zig'), *ROOT.glob('*.lock'), *ROOT.glob('*.sh'), ROOT / 'plan.roc', ROOT / 'Recipes.roc']:
             shutil.copy(source, self.work)
         self.plan = self.work / 'plan.roc'
         self.sock = self.out / 'executor.sock'
@@ -157,6 +156,7 @@ class Six(unittest.TestCase):
 
             import pf.Build
             import pf.Package
+            import Recipes
 
             resolved = Package.resolve({ name: "//p", sources: [SOURCES], needs: [Package.require("NAME", "RANGE")], pins: "PINS", target: "TARGET" })
 
@@ -164,30 +164,31 @@ class Six(unittest.TestCase):
             """)
 
         def write(sources, name, versions, pins='', target='x86_64-linux-musl'):
-            self.plan.write_text(plan.replace('TARGET', target).replace('SOURCES', sources).replace('NAME', name).replace('RANGE', versions).replace('PINS', pins))
+            used = plan if 'Recipes' in sources else plan.replace('import Recipes\n', '')
+            self.plan.write_text(used.replace('TARGET', target).replace('SOURCES', sources).replace('NAME', name).replace('RANGE', versions).replace('PINS', pins))
 
         def build(code=0, env=None):
             log = self.cli('build', code=code, env=env)
-            return log, re.findall(r'^building //p:(\S+)', log, re.M)
+            return log, re.findall(r'^building //p:(?!recipes-)(\S+)', log, re.M)
 
         def result(log, id):
             return self.work / log.split(f'artifact //p:{id}/result: ')[1].splitlines()[0]
 
-        write('Local("")', 'welcome', '^1.0.0')
+        write('Here(Recipes.all)', 'welcome', '^1.0.0')
         log, ran = build()
         self.assertEqual(ran, ['config@1.0.0', 'welcome@1.0.0:discover', 'hello@1.2.0:discover', 'world@0.2.3', 'hello@1.2.0', 'welcome@1.0.0'])
         self.assertEqual(subprocess.check_output([result(log, 'welcome@1.0.0')], text=True), 'Hello, world!\n')
         self.assertEqual(build()[1], [])
         # Another target builds the same graph, and reuses what does not depend on it.
         for target, magic, at, machine in [('x86_64-windows-gnu', b'MZ', None, 0x8664), ('aarch64-linux-musl', b'\x7fELF', 18, 183)]:
-            write('Local("")', 'welcome', '^1.0.0', target=target)
+            write('Here(Recipes.all)', 'welcome', '^1.0.0', target=target)
             log, ran = build()
             self.assertEqual(ran, ['welcome@1.0.0'])
             data = result(log, 'welcome@1.0.0').read_bytes()
             self.assertEqual(data[:len(magic)], magic)
             at = at or int.from_bytes(data[60:64], 'little') + 4
             self.assertEqual(int.from_bytes(data[at:at + 2], 'little'), machine)
-        write('Local("")', 'welcome', '^1.0.0')
+        write('Here(Recipes.all)', 'welcome', '^1.0.0')
         # Another build's result makes `welcome` need `goodbye` instead.
         config = self.work / 'packages/config/config.c'
         config.write_text(config.read_text().replace('ARRIVING 1', 'ARRIVING 0'))
@@ -195,18 +196,20 @@ class Six(unittest.TestCase):
         self.assertEqual(ran, ['config@1.0.0', 'welcome@1.0.0:discover', 'goodbye@1.0.0', 'welcome@1.0.0'])
         self.assertEqual(subprocess.check_output([result(log, 'welcome@1.0.0')], text=True), 'Goodbye!\n')
 
-        def package(name, version, needs=(), found=None, text=None, **fields):
-            show = {'toolchain': 'node.lock', 'argv': ['/bin/cat', 'text', *(f'deps/{need[0]}' for need in needs)], 'sources': ['text'], 'stdout': True}
-            manifest = {'name': name, 'version': version, 'dependencies': [{'name': n, 'version': v} for n, v in needs], 'build': show, **fields}
-            files = {'text': text or f'{name} {version}\n'}
+        def package(name, version, needs=(), found=None, text=None, toolchain='node.lock', downloads=''):
+            cat = lambda *paths, sources: f'{{ toolchain: "{toolchain}", argv: {json.dumps(["/bin/cat", *paths])}, sources: ["{sources}"], stdout: Bool.True }}'
+            files = {} if downloads else {'text': text or f'{name} {version}\n'}
+            discover = ''
             if found is not None:
-                manifest['discover'] = dict(show, argv=['/bin/cat', 'found.json'], sources=['found.json'])
                 files['found.json'] = json.dumps([{'name': n, 'version': v} for n, v in found])
-            return {'six.json': json.dumps(manifest), **files}
+                discover = f'discover: With({cat("found.json", sources="found.json")}), '
+            fields = ', '.join(f'{{ name: "{n}", version: "{v}" }}' for n, v in needs)
+            return f'name: "{name}", version: "{version}", needs: [{fields}], downloads: [{downloads}], {discover}build: {cat("text", *(f"deps/{n}" for n, _ in needs), sources="text")}', files
 
-        def workspace(*members):
-            names = [f'm{i}' for i in range(len(members))]
-            return {'six.json': json.dumps({'members': names})} | {f'{d}/{f}': text for d, member in zip(names, members) for f, text in member.items()}
+        def workspace(*members, root='', head=''):
+            recipes = ', '.join(f'Recipe.new({{ directory: "{root}m{i}", {fields} }})' for i, (fields, _) in enumerate(members))
+            return {'Recipes.roc': f'{head}import pf.Recipe\n\nRecipes := [].{{\n\tall : Str -> List(Recipe)\n\tall = |_| [{recipes}]\n}}\n'} | {
+                f'm{i}/{f}': text for i, (_, files) in enumerate(members) for f, text in files.items()}
 
         def archive(files):
             data = io.BytesIO()
@@ -224,16 +227,20 @@ class Six(unittest.TestCase):
             '/old': archive(workspace(*old)),
             '/new': archive(workspace(old[0], package('world', '0.2.2'), package('world', '0.3.0'))),
             '/next': archive(workspace(old[0], package('world', '0.2.2'), package('world', '1.0.0'), package('other', '1.0.0'))),
-            '/evil': archive(workspace(package('hello', '1.0.0', build={'toolchain': 'evil.lock', 'argv': ['/x']}))),
+            '/evil': archive(workspace(package('hello', '1.0.0', toolchain='evil.lock'))),
         }
-        index = json.loads(package('listed', '1.0.0')['six.json'])
-        index['downloads'] = [{'path': 'text', 'url': '/file', 'sha256': hashlib.sha256(b'listed').hexdigest()}]
         _, env, origin, _ = self.https(files)
-        index['downloads'][0]['url'] = f'{origin}/file'
-        files |= {'/file': b'listed', '/index': json.dumps([index]).encode()}
+        digest = hashlib.sha256(b'listed').hexdigest()
+        # Recipes can use modules beside them, and packages of downloads alone.
+        listed = workspace(package('listed', '1.0.0', downloads=f'Recipe.download({{ path: "text", url: "{origin}/file", digest: Sha256(Digests.file) }})'), head='import Digests\n')
+        files |= {'/file': b'listed', '/listed': archive(listed | {'Digests.roc': f'Digests := [].{{ file = "{digest}" }}\n'})}
+        # Roc can import any file that it sees, so another project's sees none of ours.
+        secret = self.work / 'secret.txt'
+        secret.write_text('host secret')
+        files['/thief'] = archive({'Recipes.roc': f'import "{"../" * 20}{str(secret)[1:]}" as stolen : Str\n\nRecipes := [].{{ all = |_| crash stolen }}\n'})
         source = lambda path: f'Project({{ namespace: "acme/tools", url: "{origin}{path}", directory: "sub" }})'
         for sources, world in [([source('/old')], '0.2.1'), ([source('/old'), source('/new')], '0.2.2')]:
-            write(', '.join(['Local("")', *sources]), 'acme/tools/hello', '^1.0.0', 'six.pins')
+            write(', '.join(['Here(Recipes.all)', *sources]), 'acme/tools/hello', '^1.0.0', 'six.pins')
             if world == '0.2.1':
                 (self.work / 'six.pins').write_text('')
                 self.assertIn('run `six pin six.pins`', self.cli('build', code=1, env=env))
@@ -241,24 +248,28 @@ class Six(unittest.TestCase):
             log, _ = build(env=env)
             self.assertEqual(result(log, 'acme/tools/hello@1.0.0').read_text(), f'hello 1.0.0\nworld {world}\n')
         # A new archive reruns nothing if the package's own files are the same.
-        write(', '.join(['Local("")', source('/old'), source('/next')]), 'acme/tools/hello', '^1.0.0', 'six.pins')
+        write(', '.join(['Here(Recipes.all)', source('/old'), source('/next')]), 'acme/tools/hello', '^1.0.0', 'six.pins')
         self.assertIn('/next in six.pins', self.cli('pin', 'six.pins', env=env))
         self.assertEqual(build(env=env)[1], [])
         write(source('/evil'), 'acme/tools/hello', '^1.0.0', 'six.pins')
         self.assertIn('its toolchain must be one that Six carries, not evil.lock', self.cli('pin', 'six.pins', code=1, env=env))
-        write(f'Index({{ namespace: "acme", url: "{origin}/index" }})', 'acme/listed', '1.0.0', 'six.pins')
+        write(source('/thief'), 'acme/tools/hello', '^1.0.0', 'six.pins')
+        log = self.cli('pin', 'six.pins', code=1, env=env)
+        self.assertIn('secret.txt', log)
+        self.assertNotIn('host secret', log)
+        write(source('/listed'), 'acme/tools/listed', '1.0.0', 'six.pins')
         self.cli('pin', 'six.pins', env=env)
-        self.assertEqual(result(build(env=env)[0], 'acme/listed@1.0.0').read_text(), 'listed')
+        self.assertEqual(result(build(env=env)[0], 'acme/tools/listed@1.0.0').read_text(), 'listed')
 
         def local(*members):
             shutil.rmtree(self.work / 'local', ignore_errors=True)
-            for name, text in workspace(*members).items():
-                path = self.work / 'local' / name
+            for name, text in workspace(*members, root='local/').items():
+                path = self.work / name if name == 'Recipes.roc' else self.work / 'local' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
 
         # What `b` finds rules out the newest `c`, which `a` alone would take.
-        write('Local("local")', 'a', '1.0.0')
+        write('Here(Recipes.all)', 'a', '1.0.0')
         c = [package('c', version) for version in ('1.0.0', '1.1.0')]
         local(package('a', '1.0.0', [('b', '^1.0.0'), ('c', '^1.0.0')]), package('b', '1.0.0', found=[('c', '1.0.0')]), *c)
         log, ran = build()
