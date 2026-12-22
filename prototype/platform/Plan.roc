@@ -1,0 +1,67 @@
+import Build
+import Ci
+
+## What a repository builds and checks. Annotate a plan with `plan : Plan`, so
+## that it can leave out the fields it does not use.
+Plan := {
+	## `six build GROUP` builds those of a group, and `six build` those of
+	## `runtime`.
+	outputs : List(Build(Build.Built)) ?? [],
+
+	## A workflow, such as
+	## `Ci.workflow("ci", { on: [PullRequest], jobs: [Ci.job("lint", [lint])] })`,
+	## runs when `six build` names it or one of its jobs, and when `six ci` names
+	## one of its triggers.
+	workflows : List(Ci.Workflow) ?? [],
+}.{
+
+	## Every build of a plan, for the platform.
+	builds : Plan -> List(Build(Build.Built))
+	builds = |{ outputs, workflows }| match clash(outputs, workflows) {
+		Ok(message) => [Build.fail(message)]
+		Err(_) => outputs.concat(workflows.map(start)).concat(events(workflows))
+	}
+}
+
+start : Ci.Workflow -> Build(Build.Built)
+start = |{ name: workflow, jobs, .. }| Build.all(jobs.map(|{ name, runs }| run("${workflow}/${name}", Build.all(runs)))).and_then(|built| Build.group("//${workflow}", workflow, built))
+
+## A job whose builds wait for data needs a target to choose them.
+run : Str, Build(List(Build.Built)) -> Build(Build.Built)
+run = |job, builds| match builds.state {
+	Waiting(_) => Build.target({ name: "//${job}", group: job, outputs: [] }, builds.and_then(|built| Build.group("//${job}:all", job, built)))
+	_ => builds.and_then(|built| Build.group("//${job}", job, built))
+}
+
+## A group for each trigger, which `six ci` builds and `six` does not list.
+events : List(Ci.Workflow) -> List(Build(Build.Built))
+events = |workflows| workflows.map(|{ on, .. }| on).join().fold(
+	[],
+	|seen, trigger| if (seen.contains(trigger)) seen else seen.append(trigger),
+).map(
+	|trigger| {
+		event = match trigger {
+			Push(branch) => "on:push ${branch}"
+			PullRequest => "on:pull_request"
+			Schedule(cron) => "on:schedule ${cron}"
+		}
+		Build.group("//${event}", event, workflows.keep_if(|{ on, .. }| on.contains(trigger)).map(|{ name, .. }| { producer: "//${name}" }))
+	},
+)
+
+## Two things of one name would both run when a build names either.
+clash : List(Build(Build.Built)), List(Ci.Workflow) -> Try(Str, [NoClash])
+clash = |outputs, workflows| {
+	twice = |names| names.find_first(|name| names.count_if(|other| other == name) > 1)
+	messages = workflows.map(
+		|{ name, jobs, .. }| match twice(jobs.map(|job| job.name)) {
+			Ok(job) => ["the workflow ${name} has two jobs named ${job}"]
+			Err(_) if outputs.any(|{ work, .. }| work.any(|task| task.group == name)) => ["the workflow ${name} has the name of a group in outputs"]
+			Err(_) => []
+		},
+	).join()
+	match twice(workflows.map(|workflow| workflow.name)) {
+		Ok(name) => Ok("the plan has two workflows named ${name}")
+		Err(_) => messages.first().map_err(|_| NoClash)
+	}
+}

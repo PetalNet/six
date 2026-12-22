@@ -1,8 +1,8 @@
 platform "six prototype"
 	requires {
-		plan : List(Build(Build.Built))
+		plan : Plan
 	}
-	exposes [Build, Cargo, Elm, Node, Package, Pnpm, Pub, Recipe, Zig]
+	exposes [Build, Cargo, Ci, Elm, Node, Package, Plan, Pnpm, Pub, Recipe, Zig]
 	packages {}
 	provides { "roc_main": main_for_host! }
 	hosted {
@@ -20,17 +20,19 @@ platform "six prototype"
 
 import Build
 import Cargo
+import Ci
 import Elm
 import Host
 import Node
 import Package
+import Plan
 import Pnpm
 import Pub
 import Recipe
 import Zig
 
 main_for_host! : {} => I32
-main_for_host! = |{}| match Host.graph(plan, Host.trail!({})) {
+main_for_host! = |{}| match Host.graph(Plan.builds(plan), Host.trail!({})) {
 	Ok(graph) => Host.configure!(graph)
 	Err(message) => Host.fail!(message)
 }

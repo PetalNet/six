@@ -3,6 +3,7 @@
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
+import pf.Plan
 import pf.Pub
 
 fvm = Pub.workspace({
@@ -22,8 +23,11 @@ command = |name, argv, sources, outputs| Build.target(
 	fvm.and_then(|workspace| Pub.run(workspace, { name: "//fvm:${name}", group: "fvm", directory: "", argv, sources, inputs: [], outputs })),
 )
 
-plan = [
-	command("compile", ["dart", "compile", "exe", "bin/main.dart", "-o", "fvm"], ["bin"], ["fvm"]),
-	command("analyze", ["dart", "analyze", "bin", "lib"], ["bin", "analysis_options.yaml"], []),
-	command("test", ["dart", "test", "test/utils/compare_semver_test.dart", "test/src/utils/convert_posix_path_test.dart", "test/version_format_test.dart"], ["test", "dart_test.yaml"], []),
-]
+plan : Plan
+plan = {
+	outputs: [
+		command("compile", ["dart", "compile", "exe", "bin/main.dart", "-o", "fvm"], ["bin"], ["fvm"]),
+		command("analyze", ["dart", "analyze", "bin", "lib"], ["bin", "analysis_options.yaml"], []),
+		command("test", ["dart", "test", "test/utils/compare_semver_test.dart", "test/src/utils/convert_posix_path_test.dart", "test/version_format_test.dart"], ["test", "dart_test.yaml"], []),
+	],
+}

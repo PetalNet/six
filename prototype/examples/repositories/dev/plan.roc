@@ -5,6 +5,7 @@ app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Node
+import pf.Plan
 import pf.Pnpm
 
 # The resume lives in a private repository, which Git's login can read. To take a
@@ -52,7 +53,10 @@ cloudflared = image({
 	config: "\"Cmd\":[\"/usr/bin/cloudflared\",\"tunnel\",\"--no-autoupdate\",\"run\"]",
 })
 
-plan = pages.concat([hello, cloudflared, Build.group("//images", "runtime", [{ producer: "//hello" }, { producer: "//cloudflared" }])])
+plan : Plan
+plan = {
+	outputs: pages.concat([hello, cloudflared, Build.group("//images", "runtime", [{ producer: "//hello" }, { producer: "//cloudflared" }])]),
+}
 
 # An image with one layer. `files` that start with / come from images.lock, and
 # the others from `inputs`, and each keeps its path.

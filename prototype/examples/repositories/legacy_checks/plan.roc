@@ -3,6 +3,7 @@
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
+import pf.Plan
 import pf.Pub
 
 checks = Pub.workspace({
@@ -18,7 +19,10 @@ command = |name, directory, argv, sources| Build.target(
 	checks.and_then(|workspace| Pub.run(workspace, { name: "//checks:${name}", group: "checks", directory, argv, sources, inputs: [], outputs: [] })),
 )
 
-plan = [
-	command("analyze", "", ["dart", "analyze", "--fatal-infos"], ["packages"]),
-	command("test", "packages/legacy_checks", ["flutter", "test", "--no-pub"], ["packages/legacy_checks/test"]),
-]
+plan : Plan
+plan = {
+	outputs: [
+		command("analyze", "", ["dart", "analyze", "--fatal-infos"], ["packages"]),
+		command("test", "packages/legacy_checks", ["flutter", "test", "--no-pub"], ["packages/legacy_checks/test"]),
+	],
+}

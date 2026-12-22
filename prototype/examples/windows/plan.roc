@@ -3,6 +3,7 @@ app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Package
+import pf.Plan
 import Recipes
 
 welcome = Package.resolve({
@@ -13,4 +14,5 @@ welcome = Package.resolve({
 	target: "x86_64-windows-gnu",
 }).and_then(|resolved| Package.build(resolved, "welcome"))
 
-plan = [Build.target({ name: "//packages:app", group: "runtime", outputs: ["result"] }, welcome)]
+plan : Plan
+plan = { outputs: [Build.target({ name: "//packages:app", group: "runtime", outputs: ["result"] }, welcome)] }

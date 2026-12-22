@@ -7,7 +7,17 @@
 ##
 ## Recipes := [].{
 ## 	all : Str -> List(Recipe)
-## 	all = |target| [Recipe.new({ name: "app", version: "1.0.0", build: { argv: ["/zig", "cc", "-target", target, "app.c", "-o", "/tmp/out/result"], sources: ["app.c"] } })]
+## 	all = |target| [
+## 		Recipe.new({
+## 			name: "app",
+## 			version: "1.0.0",
+## 			build: {
+## 				argv: ["/zig", "cc", "-target", target, "app.c", "-o", "/tmp/out/result"],
+## 				env: [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }],
+## 				sources: ["app.c"],
+## 			},
+## 		}),
+## 	]
 ## }
 ## ```
 Recipe := {

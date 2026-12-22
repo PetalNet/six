@@ -4,6 +4,7 @@ app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Node
+import pf.Plan
 import pf.Pnpm
 
 node = Node.file("pnpm-lock.yaml", Glibc)
@@ -14,21 +15,24 @@ build = Pnpm.script("build", { needs: [prepare], writes: ["build", "dist", "stor
 
 apps = ["astrolabe", "chaos", "clarity-mcp", "collegemap", "github-plantuml", "grove", "label-studio", "numbat-sheet", "petalboard", "slide", "storybook", "tasks", "turbo-cache", "whoami"]
 
-plan = Pnpm.workspace({
-	node,
-	pins: "six.pins",
-	config: ["pnpm-workspace.yaml", "patches"],
-	reads: ["tsconfig.json", "tools/verify-grove-production-boundary.ts"],
-	each_package: [prepare, build],
-	only: apps.map(|name| "apps/${name}"),
-	env: [{ name: "DATABASE_URL", value: "file:/tmp/build.db" }],
-	install_scripts: sqlite.map(
-		|built| {
-			env: [{ name: "npm_config_better_sqlite3_local_prebuilds", value: Build.input_path("prebuilds") }],
-			inputs: [Build.artifact(built, "prebuilds", "prebuilds")],
-		},
-	),
-})
+plan : Plan
+plan = {
+	outputs: Pnpm.workspace({
+		node,
+		pins: "six.pins",
+		config: ["pnpm-workspace.yaml", "patches"],
+		reads: ["tsconfig.json", "tools/verify-grove-production-boundary.ts"],
+		each_package: [prepare, build],
+		only: apps.map(|name| "apps/${name}"),
+		env: [{ name: "DATABASE_URL", value: "file:/tmp/build.db" }],
+		install_scripts: sqlite.map(
+			|built| {
+				env: [{ name: "npm_config_better_sqlite3_local_prebuilds", value: Build.input_path("prebuilds") }],
+				inputs: [Build.artifact(built, "prebuilds", "prebuilds")],
+			},
+		),
+	}),
+}
 
 # `better-sqlite3` 12, which Prisma's adapter uses, downloads a binary when it
 # installs. This builds that binary from the package's own sources, as its

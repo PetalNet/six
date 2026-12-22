@@ -3,6 +3,7 @@
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Node
+import pf.Plan
 import pf.Pnpm
 
 typegen = Pnpm.script("typegen", { writes: ["src/typegen.d.ts"] })
@@ -17,9 +18,12 @@ typecheck = Pnpm.script(
 	},
 )
 
-plan = Pnpm.workspace({
-	node: Node.file(".nvmrc", Musl),
-	reads: [".gitignore"],
-	root: [typecheck],
-	each_package: [typegen, build],
-})
+plan : Plan
+plan = {
+	outputs: Pnpm.workspace({
+		node: Node.file(".nvmrc", Musl),
+		reads: [".gitignore"],
+		root: [typecheck],
+		each_package: [typegen, build],
+	}),
+}

@@ -156,11 +156,13 @@ class Six(unittest.TestCase):
 
             import pf.Build
             import pf.Package
+            import pf.Plan
             import Recipes
 
             resolved = Package.resolve({ name: "//p", sources: [SOURCES], needs: [Package.require("NAME", "RANGE")], pins: "PINS", target: "TARGET" })
 
-            plan = [Build.target({ name: "//built", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "NAME")))]
+            plan : Plan
+            plan = { outputs: [Build.target({ name: "//built", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "NAME")))] }
             """)
 
         def write(sources, name, versions, pins='', target='x86_64-linux-musl'):
@@ -292,14 +294,18 @@ class Six(unittest.TestCase):
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
 
-            plan = List.repeat("x", 8).map_with_index(|_, i| Build.task("//t${i.to_str()}", "all", Capture({
-                toolchain: "node.lock",
-                argv: ["/bin/echo", "SLOT", i.to_str()],
-                env: [],
-                inputs: [],
-                output: "text",
-            })))
+            plan : Plan
+            plan = {
+                outputs: List.repeat("x", 8).map_with_index(|_, i| Build.task("//t${i.to_str()}", "all", Capture({
+                    toolchain: "node.lock",
+                    argv: ["/bin/echo", "SLOT", i.to_str()],
+                    env: [],
+                    inputs: [],
+                    output: "text",
+                }))),
+            }
             """))
         wrapper = self.work / 'bwrap'
         wrapper.write_text(f'''#!/bin/bash
@@ -348,7 +354,7 @@ fi
         shutil.copytree(self.work / 'platform', repo / 'platform')
         plan = repo / 'plan.roc'
         own = 'app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }'
-        body = '\n\nimport pf.Build\n\nplan = [Build.group("//all", "runtime", [])]\n'
+        body = '\n\nimport pf.Build\nimport pf.Plan\n\nplan : Plan\nplan = { outputs: [Build.group("//all", "runtime", [])] }\n'
         for header in (
             own.replace('.out/platform', 'evil'),
             own.replace('.out/platform/main.roc', 'https://127.0.0.1:1/evil.tar.zst'),
@@ -388,14 +394,18 @@ fi
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
 
-            plan = [Build.task("//t", "runtime", Capture({
-                toolchain: "LOCK",
-                argv: ["/bin/sh", "-c", "echo output >&2"],
-                env: [],
-                inputs: [],
-                output: "text",
-            }))]
+            plan : Plan
+            plan = {
+                outputs: [Build.task("//t", "runtime", Capture({
+                    toolchain: "LOCK",
+                    argv: ["/bin/sh", "-c", "echo output >&2"],
+                    env: [],
+                    inputs: [],
+                    output: "text",
+                }))],
+            }
             """).replace('LOCK', toolchain))
         store = repo.parent / 'cache/six/.out/toolchains'
         store.mkdir(parents=True)
@@ -530,10 +540,12 @@ fi
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
 
             first = Build.task("//first", "runtime", Capture({ toolchain: "node.lock", argv: ["/bin/echo", "honest"], env: [], inputs: [], output: "text" }))
 
-            plan = [first]
+            plan : Plan
+            plan = { outputs: [first] }
             """)
         both = first.replace('[first]', """[first.and_then(|built| Build.task("//second", "runtime", Capture({
                 toolchain: "node.lock", argv: ["/bin/cat", "in"], env: [], inputs: [Build.artifact(built, "text", "in")], output: "text",
@@ -604,9 +616,11 @@ fi
             app [plan] {{ pf: platform ".out/platform/main.roc", roc: "0.1.0"{package} }}
 
             import pf.Build
+            import pf.Plan
             {imports}
 
-            plan = [Build.fetch({{ name: "//t", group: "runtime", url: "https://127.0.0.1:1/${{{text}}}", digest: Sha256("{'0' * 64}"), unpack: File }})]
+            plan : Plan
+            plan = {{ outputs: [Build.fetch({{ name: "//t", group: "runtime", url: "https://127.0.0.1:1/${{{text}}}", digest: Sha256("{'0' * 64}"), unpack: File }})] }}
             """)
         written = repo / '.out/plan.json'
 
@@ -683,6 +697,7 @@ fi
                 app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
                 import pf.Build
+                import pf.Plan
 
                 sh = |name, script, inputs, outputs| Build.task(name, "runtime", Run({
                     toolchain: "node.lock",
@@ -696,7 +711,8 @@ fi
 
                 use = |name, built| sh(name, "cat text tree/leaf > /tmp/out/text", [Build.artifact(built, "text", "text"), Build.artifact(built, "tree", "tree")], [])
 
-                plan = [TASKS]
+                plan : Plan
+                plan = { outputs: [TASKS] }
                 """).replace('TASKS', tasks))
 
         entries = lambda: sorted(path.name for path in (self.out / 'store').iterdir())
@@ -732,14 +748,16 @@ fi
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
 
-            plan = [Build.task("//who", "who", Run({
+            plan : Plan
+            plan = { outputs: [Build.task("//who", "who", Run({
                 toolchain: "node.lock",
                 argv: ["/bin/sh", "-ec", "{ id -u; id -g; hostname; umask; stat -c %a data /tmp/work; } > /tmp/out/text"],
                 env: [{ name: "PATH", value: "/bin:/usr/bin" }],
                 inputs: [Build.source("data", "data")],
                 outputs: [Build.output("text", "text")],
-            }))]
+            }))] }
             """))
         for umask in (0o077, 0o002):
             shutil.rmtree(self.out)
@@ -1011,6 +1029,7 @@ fi
 
                 import pf.Build
                 import pf.Cargo
+                import pf.Plan
 
                 ndk = { release: "r28c", sha256: "dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f" }
 
@@ -1019,7 +1038,8 @@ fi
                 	Cargo.android({ name: "//droid", root: "", sources: ["src", "build.rs"], member: "droid", features: [], cpu, api: 24, ndk }).and_then(|graph| Cargo.compile(graph.root)),
                 )
 
-                plan = [shared(Arm64, "arm64"), shared(X64, "x64")]
+                plan : Plan
+                plan = { outputs: [shared(Arm64, "arm64"), shared(X64, "x64")] }
                 """,
         }
         for path, text in files.items():
@@ -1112,10 +1132,12 @@ fi
 
             import pf.Build
             import pf.Cargo
+            import pf.Plan
 
             workspace = { name: "//app", root: "ws", sources: ["app", "level", "native", "shout"], member: "app", binary: "app", features: [] }
 
-            plan = [Build.target({ name: "//app", group: "app", outputs: ["app"] }, Cargo.unit_graph(workspace).and_then(|graph| Cargo.compile(graph.root)))]
+            plan : Plan
+            plan = { outputs: [Build.target({ name: "//app", group: "app", outputs: ["app"] }, Cargo.unit_graph(workspace).and_then(|graph| Cargo.compile(graph.root)))] }
             """))
         binary = '//cargo:app@0.1.0/app:chosen'
         log = self.cli('build', 'app')
@@ -1190,12 +1212,14 @@ fi
 
             import pf.Build
             import pf.Cargo
+            import pf.Plan
 
             sum = { name: "//sum", root: "pkg", sources: ["src", "examples", "tests", "../vendor/cases"], member: "sum", features: [] }
 
             check = |group, build| Build.target({ name: "//${group}", group, outputs: [] }, build)
 
-            plan = [check("test", Cargo.test(sum)), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum))]
+            plan : Plan
+            plan = { outputs: [check("test", Cargo.test(sum)), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum))] }
             """))
         ran = lambda log: sorted(re.findall('building //cargo:sum@0.1.0/(\\S+)', log))
         log = self.cli('build', 'test')
@@ -1254,18 +1278,22 @@ fi
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
             import pf.Zig
 
             spec = |name, main, output| { name, main, output, group: "app", root: "zig", sources: [], inputs: [], extra: [], link: [], system: [], optimize: Safe }
 
             half = Zig.library(spec("//half", "half.zig", "libhalf.a"))
 
-            plan = [half.and_then(|built| Zig.executable({
-                ..spec("//app", "main.zig", "app"),
-                sources: ["words", "twice.c"],
-                extra: ["twice.c"],
-                link: [{ built, output: "libhalf.a" }],
-            }))]
+            plan : Plan
+            plan = {
+                outputs: [half.and_then(|built| Zig.executable({
+                    ..spec("//app", "main.zig", "app"),
+                    sources: ["words", "twice.c"],
+                    extra: ["twice.c"],
+                    link: [{ built, output: "libhalf.a" }],
+                }))],
+            }
             """))
 
         def build():
@@ -1324,6 +1352,7 @@ fi
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
 
             sh = |name, group, script, inputs, outputs| Build.task(name, group, Run({
                 toolchain: "node.lock",
@@ -1341,11 +1370,14 @@ fi
                 Build.overlay(built, "files", "src"),
             ].concat(extra(built)), [Build.output("text", "text")]))
 
-            plan = [
-                use("read", "{ ls tree src | wc -l; cat tree/l5000 src/own src/f1; touch tree/new; } > /tmp/out/text", |_| []),
-                use("write", "echo changed > tree/pkg/file", |_| []),
-                use("escape", "true", |built| [Build.overlay(built, "files", "tree/out")]),
-            ]
+            plan : Plan
+            plan = {
+                outputs: [
+                    use("read", "{ ls tree src | wc -l; cat tree/l5000 src/own src/f1; touch tree/new; } > /tmp/out/text", |_| []),
+                    use("write", "echo changed > tree/pkg/file", |_| []),
+                    use("escape", "true", |built| [Build.overlay(built, "files", "tree/out")]),
+                ],
+            }
             """))
         log = self.cli('build', 'read')
         text = (self.work / log.split('artifact //read/text: ')[1].splitlines()[0]).read_text()
@@ -1370,6 +1402,7 @@ fi
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
 
             sh = |name, script, inputs, outputs| Build.task("//${name}", name, Run({
                 toolchain: "node.lock",
@@ -1381,13 +1414,16 @@ fi
 
             text = [Build.output("text", "text")]
 
-            plan = [
-                sh("read", "cd src; { for l in in dir up abs gone; do readlink \\$l; done; cat in dir/file; cat up/secret abs gone 2>/dev/null || echo; } > /tmp/out/text", [], text),
-                sh("input", "touch /tmp/out/text", [Build.text("x", "src/up/written")], text),
-                sh("beside", "touch /tmp/out/text", [Build.source("plan.roc", "src/up/written")], text),
-                sh("output", "true", [], [Build.tree("tree", "src/up/tree")]),
-                sh("publish", "cp -r src /tmp/out/text", [], text),
-            ]
+            plan : Plan
+            plan = {
+                outputs: [
+                    sh("read", "cd src; { for l in in dir up abs gone; do readlink \\$l; done; cat in dir/file; cat up/secret abs gone 2>/dev/null || echo; } > /tmp/out/text", [], text),
+                    sh("input", "touch /tmp/out/text", [Build.text("x", "src/up/written")], text),
+                    sh("beside", "touch /tmp/out/text", [Build.source("plan.roc", "src/up/written")], text),
+                    sh("output", "true", [], [Build.tree("tree", "src/up/tree")]),
+                    sh("publish", "cp -r src /tmp/out/text", [], text),
+                ],
+            }
             """))
 
         def read():
@@ -1416,11 +1452,13 @@ fi
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
             import pf.Pnpm
 
             report = EXAMPLE
 
-            plan = [Build.target({ name: "//app", group: "runtime", outputs: ["log", "files"] }, report)]
+            plan : Plan
+            plan = { outputs: [Build.target({ name: "//app", group: "runtime", outputs: ["log", "files"] }, report)] }
             """).replace('EXAMPLE', example.replace('examples/pnpm', '').replace('outputs: [] }', 'outputs: ["node_modules/.cache"] }')))
 
         def build(code=0):
@@ -1570,11 +1608,13 @@ fi
 
             import pf.Build
             import pf.Node
+            import pf.Plan
             import pf.Pnpm
 
             app_ = Pnpm.install({ name: "//app", group: "app", root: "", node: Node.release("24.24.0", Musl), pins: "pnpm.pins", config: [".npmrc", "pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] }).with_origins(["https://npm.jsr.io", "https://codeload.github.com", "https://registry.yarnpkg.com"])
 
-            plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
+            plan : Plan
+            plan = { outputs: [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))] }
             """)
         (repo / 'plan.roc').write_text(plan)
         log = self.cli('pin', 'pnpm.pins', cwd=repo)
@@ -1639,8 +1679,8 @@ fi
         (repo / 'pnpm-lock.yaml').write_text(lock)
         newer = {'11.29.1': '+sha512.c13adfdbf6ba9addb9714ca4dc9538819d49c16ed3f142ff1d509c259df825378f6884aa6c673b0c67ded5d08e7ca5e052393a4d638f72ef3981472989836c73', '12.30.1': ''}
         example = self.plan.read_text().split('pnpm_report = ')[1].split('\n\n')[0].replace('examples/pnpm', '')
-        plan = ('app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Node\nimport pf.Pnpm\n\nreport = ' + example +
-                '\n\nplan = [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)]\n')
+        plan = ('app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Node\nimport pf.Plan\nimport pf.Pnpm\n\nreport = ' + example +
+                '\n\nplan : Plan\nplan = { outputs: [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)] }\n')
 
         def build(six, code=0):
             result = subprocess.run([six, 'build', '-v'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
@@ -1711,11 +1751,13 @@ fi
 
             import pf.Build
             import pf.Node
+            import pf.Plan
             import pf.Pnpm
 
             app_ = Pnpm.install({ name: "//app", group: "app", root: "", node: NODE, pins: "", config: [], sources: [], scripts: [], outputs: [], env: [] })
 
-            plan = [Build.target({ name: "//version", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:version", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
+            plan : Plan
+            plan = { outputs: [Build.target({ name: "//version", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:version", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))] }
             """)
         ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
         # pnpm 10 and later versions describe the executable differently.
@@ -1784,6 +1826,7 @@ fi
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
             import pf.Pnpm
 
             typegen = Pnpm.script("typegen", { writes: ["src/kind.txt"] })
@@ -1794,7 +1837,8 @@ fi
 
             check = Pnpm.script("check", { needs: [bundle] })
 
-            plan = Pnpm.workspace({ node: Build.ready("node.lock"), root: [bundle, check], each_package: [typegen, build] })
+            plan : Plan
+            plan = { outputs: Pnpm.workspace({ node: Build.ready("node.lock"), root: [bundle, check], each_package: [typegen, build] }) }
             """)
         (repo / 'plan.roc').write_text(plan)
 
@@ -1818,6 +1862,7 @@ fi
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
             import pf.Pnpm
 
             made = Build.task("//made", "x", Run({ toolchain: "node.lock", argv: ["/bin/sh", "-c", "echo made > /tmp/out/text"], env: [], inputs: [], outputs: [Build.output("text", "text")] }))
@@ -1828,7 +1873,8 @@ fi
 
             show = Pnpm.command("show", ["run", "print", "it's here"], { needs: [build], inputs: made.map(|built| [Build.artifact(built, "text", "made/text")]) })
 
-            plan = Pnpm.workspace({ node: Build.ready("node.lock"), root: [show], each_package: [typegen, build], only: ["greeting"] })
+            plan : Plan
+            plan = { outputs: Pnpm.workspace({ node: Build.ready("node.lock"), root: [show], each_package: [typegen, build], only: ["greeting"] }) }
             """)
         scripts('package.json', {'print': "f() { cat made/text; echo \"$1\"; test -f greeting/dist/index.js && test ! -e app/dist; }; f"})
         (repo / 'plan.roc').write_text(plan)
@@ -1855,6 +1901,7 @@ fi
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
             import pf.Pnpm
 
             other = Build.fetch({ name: "//other", group: "x", url: "BASE/other.tgz", digest: Sha256("HASH"), unpack: TarGz({ strip: 1 }) })
@@ -1863,7 +1910,8 @@ fi
 
             start = Pnpm.command("start", ["--silent", "start"], { needs: [build] })
 
-            plan = Pnpm.workspace({ source: Fetched(other), node: Build.ready("node.lock"), root: [start], each_package: [build] })
+            plan : Plan
+            plan = { outputs: Pnpm.workspace({ source: Fetched(other), node: Build.ready("node.lock"), root: [start], each_package: [build] }) }
             """).replace('BASE', base).replace('HASH', hashlib.sha256(data.getvalue()).hexdigest()))
         # npm's registry needs the usual certificates beside the local server's.
         bundle = self.work / 'all.pem'
@@ -1920,13 +1968,17 @@ fi
 
             import pf.Build
             import pf.Node
+            import pf.Plan
             import pf.Pnpm
 
-            plan = Pnpm.workspace({
-                node: Node.release("24.9.0", Musl),
-                install_scripts: Build.ready({ env: [{ name: "npm_config_listed_module", value: Build.input_path("given/module") }], inputs: [Build.text(" with a module", "given/module")] }),
-                root: [Pnpm.command("ran", ["--silent", "start"], {})],
-            })
+            plan : Plan
+            plan = {
+                outputs: Pnpm.workspace({
+                    node: Node.release("24.9.0", Musl),
+                    install_scripts: Build.ready({ env: [{ name: "npm_config_listed_module", value: Build.input_path("given/module") }], inputs: [Build.text(" with a module", "given/module")] }),
+                    root: [Pnpm.command("ran", ["--silent", "start"], {})],
+                }),
+            }
             """))
         ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
         listed, everything = 'listed ran offline with a module', 'dangerouslyAllowAllBuilds: true\n'
@@ -1958,8 +2010,10 @@ fi
 
             import pf.Build
             import pf.Elm
+            import pf.Plan
 
-            plan = [Build.target({ name: "//elm", group: "runtime", outputs: ["home"] }, Elm.home({ name: "//elm:home", group: "elm", projects: ["elm.json"], extra: ["elm/json@1.1.3"], pins: "elm.pins", node: Build.ready("node.lock") }))]
+            plan : Plan
+            plan = { outputs: [Build.target({ name: "//elm", group: "runtime", outputs: ["home"] }, Elm.home({ name: "//elm:home", group: "elm", projects: ["elm.json"], extra: ["elm/json@1.1.3"], pins: "elm.pins", node: Build.ready("node.lock") }))] }
             """))
         pins = repo / 'elm.pins'
         pins.write_text('')
@@ -2022,6 +2076,7 @@ fi
                 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
                 import pf.Build
+                import pf.Plan
                 import pf.Pub
 
                 sdk = Pub.dart({ version: "3.14.5", amd64: "c12faf4e7179d93dc156380066e5a7065bbc31e5ad2118e6f0747c25402d6dad", arm64: "01ba312da655bfdbf22792b25bf2608ca110a34f28fd3d9820597ea362f97eb8" })
@@ -2030,10 +2085,13 @@ fi
 
                 run = |name, directory, argv, sources| project.and_then(|workspace| Pub.run(workspace, { name, group: "pub", directory, argv, sources, inputs: [], outputs: ["made"] }))
 
-                plan = [
-                \tBuild.target({ name: "//app", group: "runtime", outputs: ["log"] }, run("//pub:app", "", ["dart", "run", "bin/app.dart"], ["bin"])),
-                \tBuild.target({ name: "//say", group: "runtime", outputs: ["log", "files"] }, run("//pub:say", "packages/greeting", ["dart", "run", "bin/say.dart", "a b", "it's"], ["packages/greeting"])),
-                ]
+                plan : Plan
+                plan = {
+                    outputs: [
+                    \tBuild.target({ name: "//app", group: "runtime", outputs: ["log"] }, run("//pub:app", "", ["dart", "run", "bin/app.dart"], ["bin"])),
+                    \tBuild.target({ name: "//say", group: "runtime", outputs: ["log", "files"] }, run("//pub:say", "packages/greeting", ["dart", "run", "bin/say.dart", "a b", "it's"], ["packages/greeting"])),
+                    ],
+                }
                 """),
         }
         for path, text in files.items():
@@ -2102,6 +2160,7 @@ fi
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
             import pf.Pub
 
             project = Pub.workspace({
@@ -2113,12 +2172,15 @@ fi
             PINS\t],
             })
 
-            plan = [
-            \tBuild.target(
-            \t\t{ name: "//lint", group: "runtime", outputs: ["log"] },
-            \t\tproject.and_then(|workspace| Pub.run(workspace, { name: "//plugins:analyze", group: "pub", directory: "", argv: ["dart", "analyze", "bin"], sources: ["bin", "vendor", "analysis_options.yaml"], inputs: [], outputs: [] })),
-            \t),
-            ]
+            plan : Plan
+            plan = {
+                outputs: [
+                \tBuild.target(
+                \t\t{ name: "//lint", group: "runtime", outputs: ["log"] },
+                \t\tproject.and_then(|workspace| Pub.run(workspace, { name: "//plugins:analyze", group: "pub", directory: "", argv: ["dart", "analyze", "bin"], sources: ["bin", "vendor", "analysis_options.yaml"], inputs: [], outputs: [] })),
+                \t),
+                ],
+            }
             """)
         files = {
             'pubspec.yaml': f'name: app\n{spec}',
@@ -2279,6 +2341,7 @@ fi
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
             import pf.Pnpm
 
             all = Pnpm.install({
@@ -2294,7 +2357,8 @@ fi
                 env: [],
             }).and_then(|workspace| Pnpm.run(workspace, { name: "//local:all", group: "x", member: ".", args: ["--silent", "all"], modules: Shared, sources: [], inputs: [], outputs: [] }))
 
-            plan = [Build.target({ name: "//all", group: "runtime", outputs: ["log"] }, all)]
+            plan : Plan
+            plan = { outputs: [Build.target({ name: "//all", group: "runtime", outputs: ["log"] }, all)] }
             """))
 
         def build():
@@ -2337,6 +2401,7 @@ fi
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
 
             get = |name, path, sha256, unpack| Build.fetch({ name, group: "x", url: "BASE${path}", digest: Sha256(sha256), unpack })
 
@@ -2367,24 +2432,27 @@ fi
 
             moved = data("//moved", "/moved.txt")
 
-            plan = [
-                static,
-                kit,
-                wrong,
-                moved,
-                static.and_then(|file| kit.and_then(|tree| cat("//use", "use", ["in", "kit/inner/data.txt", "kit/note"], [
-                    Build.artifact(file, "source", "in"),
-                    Build.artifact(tree, "source", "kit"),
-                    Build.text("+text", "kit/note"),
-                ]))),
-                wrong.and_then(|file| Build.group("//wrong-digest", "wrong", [file])),
-                moved.and_then(|file| Build.group("//redirect", "redirect", [file])),
-                choose("//chosen", "chosen", ["BASE"], fetching),
-                choose("//undeclared", "undeclared", [], fetching),
-                choose("//prefix", "prefix", ["PREFIX"], fetching),
-                choose("//widen", "widen", [], |_| choose("//inner", "x", ["BASE"], fetching)),
-                choose("//declared", "declared", [], |_| static.and_then(|file| show("//again", file))),
-            ]
+            plan : Plan
+            plan = {
+                outputs: [
+                    static,
+                    kit,
+                    wrong,
+                    moved,
+                    static.and_then(|file| kit.and_then(|tree| cat("//use", "use", ["in", "kit/inner/data.txt", "kit/note"], [
+                        Build.artifact(file, "source", "in"),
+                        Build.artifact(tree, "source", "kit"),
+                        Build.text("+text", "kit/note"),
+                    ]))),
+                    wrong.and_then(|file| Build.group("//wrong-digest", "wrong", [file])),
+                    moved.and_then(|file| Build.group("//redirect", "redirect", [file])),
+                    choose("//chosen", "chosen", ["BASE"], fetching),
+                    choose("//undeclared", "undeclared", [], fetching),
+                    choose("//prefix", "prefix", ["PREFIX"], fetching),
+                    choose("//widen", "widen", [], |_| choose("//inner", "x", ["BASE"], fetching)),
+                    choose("//declared", "declared", [], |_| static.and_then(|file| show("//again", file))),
+                ],
+            }
             """).replace('PREFIX', base[:-1]).replace('BASE', base).replace('DATA', pin('/data.txt')).replace('KIT', pin('/kit.tgz')))
         (self.work / 'path.txt').write_text('/data.txt')
         log = self.cli('build', 'use', env=env)
@@ -2445,8 +2513,10 @@ fi
                 app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
                 import pf.Build
+                import pf.Plan
 
-                plan = [FETCHES]
+                plan : Plan
+                plan = { outputs: [FETCHES] }
                 """).replace('FETCHES', ', '.join(
                 f'Build.fetch({{ name: "//file{path}", group: "file", url: "{base}{path}", digest: Sha256("{hashlib.sha256(files[path]).hexdigest()}"), unpack: File }})' for path in paths)))
 
@@ -2496,6 +2566,7 @@ exec {shutil.which('bwrap')} "$@"
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
+            import pf.Plan
 
             cat = |name, group, inputs| Build.task(name, group, Capture({
                 toolchain: "node.lock",
@@ -2549,22 +2620,25 @@ exec {shutil.which('bwrap')} "$@"
 
             stranger = cat("//stranger", "x", [Build.artifact({ producer: "//shared" }, "text", "text")])
 
-            plan = [
-                join("//both", "share", [pick("a"), pick("b")]),
-                branches,
-                again,
-                grow("//grow"),
-                waits,
-                choose("//cycle", "cycle", |_| waits),
-                choose("//self", "self-cycle", |_| loop),
-                choose("//clash", "clash", |_| cat("//held", "x", [file("b")])),
-                choose("//scope", "scope", |_| stranger),
-                choose("//refuse", "refuse", |data| Build.fail("refused ${data}")),
-                choose("//fan", "fan", |_| List.repeat("//twin", 40).fold(read(held).and_then(|_| held), |last, name| join(name, "x", [last, last]))),
-                choose("//wide", "wide", |_| join("//all", "x", List.repeat("x", 20000).map_with_index(
-                    |_, i| cat("//leaf-${i.to_str()}", "x", [file("a")]),
-                ))),
-            ]
+            plan : Plan
+            plan = {
+                outputs: [
+                    join("//both", "share", [pick("a"), pick("b")]),
+                    branches,
+                    again,
+                    grow("//grow"),
+                    waits,
+                    choose("//cycle", "cycle", |_| waits),
+                    choose("//self", "self-cycle", |_| loop),
+                    choose("//clash", "clash", |_| cat("//held", "x", [file("b")])),
+                    choose("//scope", "scope", |_| stranger),
+                    choose("//refuse", "refuse", |data| Build.fail("refused ${data}")),
+                    choose("//fan", "fan", |_| List.repeat("//twin", 40).fold(read(held).and_then(|_| held), |last, name| join(name, "x", [last, last]))),
+                    choose("//wide", "wide", |_| join("//all", "x", List.repeat("x", 20000).map_with_index(
+                        |_, i| cat("//leaf-${i.to_str()}", "x", [file("a")]),
+                    ))),
+                ],
+            }
             """))
         log = self.cli('build', 'share', env=env)
         ran = {'shared': 1, 'local': 2, 'last': 2, 'slow': 1, 'unrelated': 1, 'after': 1, 'joined': 1}
@@ -2579,8 +2653,73 @@ exec {shutil.which('bwrap')} "$@"
                               ('fan', 'name the builds it repeats with Build.target')]:
             with self.subTest(group):
                 self.assertIn(reason, self.cli('build', group, code=1))
-        self.plan.write_text(self.plan.read_text().replace('plan = [', 'plan = [\n    read(held).and_then(|_| held),'))
+        self.plan.write_text(self.plan.read_text().replace('outputs: [\n', 'outputs: [\n    read(held).and_then(|_| held),'))
         self.assertIn('name it with Build.target', self.cli('build', 'share', code=1))
+
+    def test_workflows(self):
+        plan = textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Ci
+            import pf.Plan
+
+            echo = |name, group| Build.task("//t:${name}", group, Capture({ toolchain: "node.lock", argv: ["/bin/echo", name], env: [], inputs: [], output: "text" }))
+
+            site = echo("site", "runtime")
+
+            # A job can wait for data that another task builds.
+            chosen = echo("data", "x").and_then(|built| Build.read(built, "text", |text| Ok(text.trim()))).and_then(|text| echo("from-${text}", "x"))
+
+            plan : Plan
+            plan = {
+                FIELDS
+            }
+            """)
+        write = lambda *fields: self.plan.write_text(plan.replace('FIELDS', ', '.join(fields)))
+        ran = lambda *args: sorted(re.findall(r'^(?:building|cache hit) //t:([\w-]+)', self.cli('build', *args), re.M))
+        ci = 'Ci.workflow("ci", { on: [Push("main"), PullRequest], jobs: [Ci.job("lint", [echo("lint", "x")]), Ci.job("test", [chosen, site])] })'
+        nightly = 'Ci.workflow("nightly", { on: [Schedule("0 6 * * *"), Push("main")], jobs: [Ci.job("lint", [echo("slow-lint", "x")])] })'
+        write('outputs: [site]', f'workflows: [{ci}, {nightly}]')
+        self.assertEqual(ran(), ['site'])
+        self.assertEqual(ran('ci'), ['data', 'from-data', 'lint', 'site'])
+        self.assertEqual(ran('ci/lint'), ['lint'])
+        self.assertEqual(ran('ci/test'), ['data', 'from-data', 'site'])
+        self.assertEqual(ran('nightly'), ['slow-lint'])
+        self.assertEqual(ran('nightly/lint'), ['slow-lint'])
+        listing = self.cli()
+        for name in ('runtime', 'ci', 'ci/lint', 'ci/test', 'nightly', 'nightly/lint'):
+            self.assertRegex(listing, rf'(?m)^{name} ')
+        self.assertNotIn(':all', listing)
+        self.assertNotIn('on:', listing)
+
+        # CI names an event, and every workflow that lists it runs.
+        # A job of one build goes by the name of what it built.
+        event = lambda *args, code=0: self.cli('ci', *args, code=code)
+        jobs = lambda log: re.findall(r'^✓ (\S+)', log, re.M)
+        self.assertEqual(jobs(event('push', 'main')), ['t:lint', 'ci/test', 't:slow-lint'])
+        self.assertEqual(jobs(event('pull_request')), ['t:lint', 'ci/test'])
+        self.assertEqual(jobs(event('schedule', '0 6 * * *')), ['t:slow-lint'])
+        self.assertIn('cache hit //t:slow-lint', event('push', 'main', '-v'))
+        server = self.serve()
+        self.assertEqual(event('push', 'next'), 'No workflow runs on push next.\n')
+        self.assertEqual(jobs(event('pull_request')), ['t:lint', 'ci/test'])
+        self.cli('stop')
+        server.wait(timeout=5)
+        self.assertEqual(event('push', 'next'), 'No workflow runs on push next.\n')
+        for wrong in (['pul_request'], ['push'], ['push', ''], ['pull_request', 'main'], []):
+            self.assertIn('usage:', event(*wrong, code=2))
+
+        # Either field can be left out.
+        write(f'workflows: [{ci}]')
+        self.assertEqual(ran('ci/lint'), ['lint'])
+        for fields, reason in [
+            ((f'workflows: [{ci}, {ci}]',), 'two workflows named ci'),
+            (('workflows: [Ci.workflow("ci", { on: [], jobs: [Ci.job("a", []), Ci.job("a", [])] })]',), 'the workflow ci has two jobs named a'),
+            (('outputs: [echo("site", "ci")]', f'workflows: [{ci}]'), 'the workflow ci has the name of a group in outputs'),
+        ]:
+            write(*fields)
+            self.assertIn(reason, self.cli('build', 'ci', code=1))
 
     def test_plan_replacement_and_recovery(self):
         server = self.serve()

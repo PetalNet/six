@@ -19,7 +19,7 @@ const configurer_path = ".out/six-configure";
 const configure_log_path = ".out/configure.log";
 const plan_path = ".out/plan.json";
 const magic = "SXR";
-const version = "3";
+const version = "4";
 const max_group_bytes = 4096;
 const max_plan_bytes = 16 * 1024 * 1024;
 
@@ -32,6 +32,8 @@ const Kind = enum(u8) {
     // Its group is the file of pins, a newline and the group to build.
     pin = 'H',
     list = 'T',
+    // Its group is an event, such as `on:push main`.
+    ci = 'C',
 };
 
 /// Sends one request to a server and streams its log to `out`. Returns null
@@ -250,7 +252,7 @@ fn headerToken(rest: *[]const u8) []const u8 {
     return text[0..len];
 }
 
-const platform_files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Recipe.roc", "Zig.roc" };
+const platform_files = .{ "main.roc", "Build.roc", "Cargo.roc", "Ci.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Plan.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Recipe.roc", "Zig.roc" };
 const musl = if (arm) "arm64musl" else "x64musl";
 const host_library = @embedFile("platform/targets/" ++ musl ++ "/libhost.a");
 
@@ -460,7 +462,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             state.totals.hits, state.totals.misses, state.jobs,
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
-        .build, .pin, .list => {
+        .build, .ci, .pin, .list => {
             try engine.loadTracked(io, scratch);
             try engine.claimOutput(io, scratch, if (brief) |b| b.out else log);
             // Plans read their pins, so even a first run needs the file.
@@ -476,6 +478,9 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
                 if (std.mem.find(u8, roc, "warning") != null and std.mem.find(u8, roc, " and 0 warnings") == null) try b.out.writeAll(roc);
                 if (kind == .list) return engine.list(scratch, b.out, &state.plan.?);
             }
+            if (kind == .ci) for (state.plan.?.tasks) |task| {
+                if (std.mem.eql(u8, task.group, group)) break;
+            } else return (if (brief) |b| b.out else log).print("No workflow runs on {s}.\n", .{group[engine.event_prefix.len..]});
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
     }
@@ -485,7 +490,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         state.totals.misses += stats.misses;
     }
     errdefer state.failed += 1;
-    if (kind == .build) {
+    if (kind != .pin) {
         try engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group, null, brief);
         if (brief) |b| try b.out.print("{d} run, {d} cached, {d:.1} s\n", .{ stats.misses, stats.hits, engine.secondsSince(io, start) });
         return;
@@ -663,8 +668,15 @@ fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
     return error.WorkspaceNotFound;
 }
 
+/// Whether `six ci` knows an event. A misspelled one must not pass as an event
+/// that no workflow wants.
+fn isEvent(name: []const u8, values: []const [:0]const u8) bool {
+    if (std.mem.eql(u8, name, "pull_request")) return values.len == 0;
+    return values.len == 1 and values[0].len > 0 and (std.mem.eql(u8, name, "push") or std.mem.eql(u8, name, "schedule"));
+}
+
 fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env: std.process.Environ) !u8 {
-    const long = given.len > 2 and std.mem.eql(u8, given[1], "build") and std.mem.eql(u8, given[given.len - 1], "-v");
+    const long = given.len > 2 and (std.mem.eql(u8, given[1], "build") or std.mem.eql(u8, given[1], "ci")) and std.mem.eql(u8, given[given.len - 1], "-v");
     const args = given[0 .. given.len - @intFromBool(long)];
     const name = if (args.len >= 2) args[1] else "";
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
@@ -683,17 +695,20 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
         .build
     else if (std.mem.eql(u8, name, "pin") and (args.len == 3 or args.len == 4))
         .pin
+    else if (std.mem.eql(u8, name, "ci") and args.len >= 3 and isEvent(args[2], args[3..]))
+        .ci
     else {
-        std.debug.print("usage: six | build [GROUP] [-v] | pin FILE [GROUP] | serve | status | stop\n", .{});
+        std.debug.print("usage: six | build [GROUP] [-v] | ci push BRANCH|pull_request|schedule CRON [-v] | pin FILE [GROUP] | serve | status | stop\n", .{});
         return 2;
     };
-    const verbose = long or (kind != .build and kind != .list);
+    const verbose = long or (kind != .build and kind != .ci and kind != .list);
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
     var request_buffer: [max_group_bytes]u8 = undefined;
     const group = switch (kind) {
         .build => if (args.len == 3) args[2] else "runtime",
         .pin => try std.fmt.bufPrint(&request_buffer, "{s}\n{s}", .{ args[2], if (args.len == 4) args[3] else "runtime" }),
+        .ci => try std.fmt.bufPrint(&request_buffer, "{s}{s}{s}{s}", .{ engine.event_prefix, args[2], if (args.len == 4) " " else "", if (args.len == 4) args[3] else "" }),
         .status, .stop, .list => "",
     };
     var buffer: [4096]u8 = undefined;

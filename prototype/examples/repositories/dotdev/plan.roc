@@ -5,6 +5,7 @@ app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 import pf.Build
 import pf.Elm
 import pf.Node
+import pf.Plan
 import pf.Pnpm
 
 node = Node.file("pnpm-lock.yaml", Glibc)
@@ -58,15 +59,18 @@ build = Pnpm.script(
 
 check = |name, files| Pnpm.script(name, { reads: files })
 
-plan = Pnpm.workspace({
-	node,
-	config: ["pnpm-workspace.yaml", "patches"],
-	env: [{ name: "ELM_HOME", value: Build.input_path(".elm-home") }],
-	root: [
-		build,
-		check("typecheck", typescript),
-		check("lint:markdown", markdown),
-		check("format:elm:check", elm),
-		check("format:prettier:check", elm.concat(typescript).concat(markdown).concat(site).concat([".gitignore", ".prettierignore", ".prettierrc.json", ".github", ".vscode", "lychee.toml"])),
-	],
-})
+plan : Plan
+plan = {
+	outputs: Pnpm.workspace({
+		node,
+		config: ["pnpm-workspace.yaml", "patches"],
+		env: [{ name: "ELM_HOME", value: Build.input_path(".elm-home") }],
+		root: [
+			build,
+			check("typecheck", typescript),
+			check("lint:markdown", markdown),
+			check("format:elm:check", elm),
+			check("format:prettier:check", elm.concat(typescript).concat(markdown).concat(site).concat([".gitignore", ".prettierignore", ".prettierrc.json", ".github", ".vscode", "lychee.toml"])),
+		],
+	}),
+}

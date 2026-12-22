@@ -2008,11 +2008,15 @@ fn isPart(tasks: []const Task, task: Task) bool {
     } else false;
 }
 
+/// What the groups of Plan.roc's workflow triggers start with.
+pub const event_prefix = "on:";
+
 /// Prints each group that a build can name, with its tasks in the plan.
 pub fn list(allocator: std.mem.Allocator, out: *std.Io.Writer, plan: *const Plan) !void {
     var groups: std.StringArrayHashMapUnmanaged(void) = .empty;
     var width: usize = 0;
     for (plan.tasks) |task| {
+        if (std.mem.startsWith(u8, task.group, event_prefix)) continue;
         try groups.put(allocator, task.group, {});
         width = @max(width, task.group.len);
     }

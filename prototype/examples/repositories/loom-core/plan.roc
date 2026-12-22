@@ -4,6 +4,7 @@ app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Cargo
+import pf.Plan
 import pf.Pub
 
 vendored = ["vendor/ruma-client-api", "vendor/ruma-identifiers-validation"]
@@ -50,13 +51,16 @@ android = |name, cpu| Build.target(
 
 check = |name, build| Build.target({ name: "//rust:${name}", group: "rust", outputs: [] }, build)
 
-plan = [
-	check("core-format", Cargo.format(core)),
-	check("core-clippy", Cargo.clippy(core)),
-	check("core-test", Cargo.test(core)),
-	check("bridge-format", Cargo.format(bridge)),
-	check("bridge-clippy", Cargo.clippy(bridge)),
-	Build.target({ name: "//lints", group: "dart", outputs: ["log"] }, analyze),
-	android("arm64", Arm64),
-	android("x64", X64),
-]
+plan : Plan
+plan = {
+	outputs: [
+		check("core-format", Cargo.format(core)),
+		check("core-clippy", Cargo.clippy(core)),
+		check("core-test", Cargo.test(core)),
+		check("bridge-format", Cargo.format(bridge)),
+		check("bridge-clippy", Cargo.clippy(bridge)),
+		Build.target({ name: "//lints", group: "dart", outputs: ["log"] }, analyze),
+		android("arm64", Arm64),
+		android("x64", X64),
+	],
+}

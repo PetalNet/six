@@ -86,6 +86,54 @@ identical sources produce the same action keys in every clone.
 Run Six from the directory that holds `plan.roc` or any directory below it. Six
 walks up to the nearest one, stopping at a Git or `.out` boundary.
 
+### A plan has outputs and workflows
+
+`outputs` lists what the repository builds, and `workflows` what CI checks:
+
+```roc
+app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+import pf.Ci
+import pf.Plan
+
+plan : Plan
+plan = {
+	outputs: [site],
+	workflows: [
+		Ci.workflow("ci", {
+			on: [Push("main"), PullRequest],
+			jobs: [Ci.job("lint", [lint]), Ci.job("test", [unit, browser])],
+		}),
+		Ci.workflow("nightly", { on: [Schedule("0 6 * * *")], jobs: [Ci.job("links", [links])] }),
+	],
+}
+```
+
+- `six build` builds the outputs in the group `runtime`, and `six build GROUP` those
+  in another. It runs no workflow.
+- `six build ci` runs every job of that workflow.
+- `six build ci/test` runs one job. Another workflow can have a `test` of its own.
+
+A CI server passes on what happened, and Six runs the workflows whose `on` lists it:
+
+```sh
+six ci push main
+six ci pull_request
+six ci schedule "0 6 * * *"
+```
+
+If no workflow does, Six says so and the command succeeds. Branch names and cron
+expressions must match exactly. `on` chooses only what runs. A pull request can
+change its own plan, so the server must decide from the event itself, and never from
+the plan, whether to trust a run with secrets.
+
+`six` alone lists every group, workflow and job. A build in several jobs runs once.
+Six refuses two workflows with one name, two such jobs in a workflow, and a workflow
+named after a group in `outputs`.
+
+[`Plan`](platform/Plan.roc) gives each field a default, which works only with the
+line `plan : Plan`. Without it, Roc asks for the fields that the plan leaves out.
+
 ### Adopt a pnpm project
 
 In a repository whose `package.json` pins pnpm 9, 10, 11 or 12 in
@@ -96,17 +144,21 @@ package, then runs the root's `test` script:
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Node
+import pf.Plan
 import pf.Pnpm
 
 build = Pnpm.script("build", { writes: ["dist"] })
 
 test = Pnpm.script("test", { needs: [build], reads: ["tsconfig.json"] })
 
-plan = Pnpm.workspace({
-	node: Node.file(".nvmrc", Musl),
-	root: [test],
-	each_package: [build],
-})
+plan : Plan
+plan = {
+	outputs: Pnpm.workspace({
+		node: Node.file(".nvmrc", Musl),
+		root: [test],
+		each_package: [build],
+	}),
+}
 ```
 
 Each script is an action with its own sandbox and cache entry. It sees the packages
@@ -287,8 +339,8 @@ To reinstall after changing the self-build recipe inside that plan, remove
 
 [`plan.roc`](plan.roc) is a pure application configuration. It imports the
 platform's [`Build`](platform/Build.roc) and [`Cargo`](platform/Cargo.roc)
-modules and exports a `plan` value—no `main!`, command-line plumbing, JSON
-encoder, or stdout handoff. `Cargo.run` and `Cargo.binary` supply Cargo's
+modules and exports a [`plan`](#a-plan-has-outputs-and-workflows) value—no `main!`,
+command-line plumbing, JSON encoder, or stdout handoff. `Cargo.run` and `Cargo.binary` supply Cargo's
 command, environment, manifest inputs, and output conventions.
 
 A `Build(a)` is a pure description of work that ends in a value of type `a`.
@@ -388,13 +440,19 @@ file that large.
 ```roc
 core = { name: "//core", root: "core", sources: ["src", "tests"], member: "core", features: [] }
 
-check = |name, build| Build.target({ name: "//rust:${name}", group: "rust", outputs: [] }, build)
-
-plan = [
-	check("format", Cargo.format(core)),
-	check("clippy", Cargo.clippy(core)),
-	check("test", Cargo.test(core)),
-]
+plan : Plan
+plan = {
+	workflows: [
+		Ci.workflow("ci", {
+			on: [Push("main"), PullRequest],
+			jobs: [
+				Ci.job("format", [Cargo.format(core)]),
+				Ci.job("clippy", [Cargo.clippy(core)]),
+				Ci.job("test", [Cargo.test(core)]),
+			],
+		}),
+	],
+}
 ```
 
 Each crate and each test program is an action of its own. An edit reruns its own
@@ -674,7 +732,8 @@ hello = Pub.workspace({
 	outputs: ["hello"],
 }))
 
-plan = [Build.target({ name: "//compile", group: "runtime", outputs: ["files"] }, hello)]
+plan : Plan
+plan = { outputs: [Build.target({ name: "//compile", group: "runtime", outputs: ["files"] }, hello)] }
 ```
 
 Every command reads the `sources` of the workspace, so list each workspace member's
@@ -739,7 +798,8 @@ resolved = Package.resolve({
 	target: "x86_64-linux-musl",
 })
 
-plan = [Build.target({ name: "//app", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "app")))]
+plan : Plan
+plan = { outputs: [Build.target({ name: "//app", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "app")))] }
 ```
 
 `six build packages` does this for the [packages](packages) of this checkout.
@@ -894,7 +954,7 @@ libraries, this checkout's own plan and its checks need x86-64.
 `Pnpm` plans work on both CPUs from one `pnpm-lock.yaml`.
 
 The custom [`platform/main.roc`](platform/main.roc) requires
-`List(Build(Build.Built))` and hands it to the Zig host through a structured hosted
+`Plan` and hands it to the Zig host through a structured hosted
 function. [`host.zig`](host.zig) uses generated ABI layouts, copies values into
 Zig-owned storage, and recursively releases the transferred Roc values. Its
 Roc allocator checks for leaks on every configuration.

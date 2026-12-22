@@ -4,6 +4,7 @@ app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 import pf.Build
 import pf.Cargo
 import pf.Package
+import pf.Plan
 import pf.Pnpm
 import pf.Zig
 import Recipes
@@ -111,7 +112,7 @@ welcome = Package.resolve({
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Package.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/PubGrub.roc", "platform/Recipe.roc", "platform/Zig.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Ci.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Package.roc", "platform/Plan.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/PubGrub.roc", "platform/Recipe.roc", "platform/Zig.roc"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",
@@ -177,20 +178,23 @@ configurer = host.and_then(
 	),
 )
 
-plan = [
-	glue,
-	host_object,
-	host,
-	executor,
-	configurer,
-	generate,
-	server,
-	Build.target({ name: "//cargo:app", group: "crates", outputs: ["app"] }, crates),
-	Build.target({ name: "//interop:report", group: "interop", outputs: ["report"] }, rust_program),
-	Build.target({ name: "//interop:count", group: "interop", outputs: ["count"] }, zig_program),
-	Build.target({ name: "//pnpm:app", group: "pnpm", outputs: ["log"] }, pnpm_report),
-	Build.target({ name: "//packages:app", group: "packages", outputs: ["result"] }, welcome),
-	demo("//app:probe", "probe", ["probe"]),
-	example("docs", "README.md", []),
-	example("test", "test.txt", [Build.source("demo/src/message.txt", "message.txt")]),
-]
+plan : Plan
+plan = {
+	outputs: [
+		glue,
+		host_object,
+		host,
+		executor,
+		configurer,
+		generate,
+		server,
+		Build.target({ name: "//cargo:app", group: "crates", outputs: ["app"] }, crates),
+		Build.target({ name: "//interop:report", group: "interop", outputs: ["report"] }, rust_program),
+		Build.target({ name: "//interop:count", group: "interop", outputs: ["count"] }, zig_program),
+		Build.target({ name: "//pnpm:app", group: "pnpm", outputs: ["log"] }, pnpm_report),
+		Build.target({ name: "//packages:app", group: "packages", outputs: ["result"] }, welcome),
+		demo("//app:probe", "probe", ["probe"]),
+		example("docs", "README.md", []),
+		example("test", "test.txt", [Build.source("demo/src/message.txt", "message.txt")]),
+	],
+}
