@@ -11,8 +11,9 @@ Pnpm := [].{
 		## The directory of pnpm-lock.yaml, or empty for the plan's own.
 		root : Str,
 
-		## The toolchain lock that supplies Node, such as `node.lock`.
-		node : Str,
+		## The toolchain that supplies Node: `Node.file`, `Node.release`, or a
+		## lock such as `Build.ready("node.lock")`.
+		node : Build(Str),
 
 		## pnpm's npm integrity, if `packageManager` pins a version without a hash.
 		integrity : Str,
@@ -47,24 +48,7 @@ Pnpm := [].{
 
 	## Installs the packages that pnpm-lock.yaml pins, without install scripts.
 	workspace : Spec -> Build(Workspace)
-	workspace = |spec| Build.all([
-		Build.read_source(under(spec.root, "pnpm-lock.yaml"), |text| Ok(text)),
-		Build.read_source(under(spec.root, "package.json"), |text| Ok(text)),
-		Build.task("${spec.name}:node", "pnpm", Capture({ toolchain: spec.node, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl')"], env: [], inputs: [], output: "platform" })).and_then(
-			|built| Build.read(built, "platform", |text| Ok(text.trim())),
-		),
-	]).and_then(
-		|texts| match texts {
-			[lock, manifest, platform_name] => match (read_lock(lock, platform_name), pinned_pnpm(manifest, spec.integrity)) {
-				(Ok(locked), Ok(pnpm)) => Build.all(
-					members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
-				).map(|members| describe(spec, locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
-				(Err(message), _) => Build.fail(message)
-				(_, Err(message)) => Build.fail(message)
-			}
-			_ => Build.fail("the workspace is incomplete")
-		},
-	).with_origins([npm])
+	workspace = |spec| spec.node.and_then(|toolchain| install_with(spec, toolchain)).with_origins([npm])
 
 	## Runs the build scripts of a member, after those of the members it uses.
 	## The output `files` holds what they wrote, relative to the member.
@@ -76,6 +60,26 @@ Pnpm := [].{
 	run : Workspace, Command -> Build(Build.Built)
 	run = |self, command| (self.run)(command)
 }
+
+install_with : Pnpm.Spec, Str -> Build(Pnpm.Workspace)
+install_with = |spec, toolchain| Build.all([
+	Build.read_source(under(spec.root, "pnpm-lock.yaml"), |text| Ok(text)),
+	Build.read_source(under(spec.root, "package.json"), |text| Ok(text)),
+	Build.task("${spec.name}:node", "pnpm", Capture({ toolchain, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl')"], env: [], inputs: [], output: "platform" })).and_then(
+		|built| Build.read(built, "platform", |text| Ok(text.trim())),
+	),
+]).and_then(
+	|texts| match texts {
+		[lock, manifest, platform_name] => match (read_lock(lock, platform_name), pinned_pnpm(manifest, spec.integrity)) {
+			(Ok(locked), Ok(pnpm)) => Build.all(
+				members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
+			).map(|members| describe(spec, toolchain, locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
+			(Err(message), _) => Build.fail(message)
+			(_, Err(message)) => Build.fail(message)
+		}
+		_ => Build.fail("the workspace is incomplete")
+	},
+)
 
 npm = "https://registry.npmjs.org"
 
@@ -307,8 +311,8 @@ download : Tarball, Build.Unpack -> Build(Build.Built)
 download = |{ id, path, digest }, unpack| Build.fetch({ name: "//npm:${id}", group: "pnpm", url: "${npm}/${path}", digest, unpack })
 
 ## `running` holds the members that may declare executables.
-describe : Pnpm.Spec, Locked, Tarball, List(Str) -> Pnpm.Workspace
-describe = |spec, locked, pinned, running| {
+describe : Pnpm.Spec, Str, Locked, Tarball, List(Str) -> Pnpm.Workspace
+describe = |spec, toolchain, locked, pinned, running| {
 	{ importers, tarballs, local } = locked
 	pnpm_tool = download(pinned, TarGz({ strip: 1 }))
 	members = members_of(locked)
@@ -332,7 +336,7 @@ describe = |spec, locked, pinned, running| {
 			|path| Build.task(
 				"${spec.name}/${path}:bin",
 				"pnpm",
-				Run({ toolchain: spec.node, argv: [node_path, "-e", bin_script, path], env: base_env, inputs: [member_source(path)], outputs: [Build.output("files", "files")] }),
+				Run({ toolchain, argv: [node_path, "-e", bin_script, path], env: base_env, inputs: [member_source(path)], outputs: [Build.output("files", "files")] }),
 			).map(|built| Build.overlay(built, "files", path)),
 		),
 	)
@@ -344,7 +348,7 @@ describe = |spec, locked, pinned, running| {
 					"${spec.name}:install",
 					"pnpm",
 					Run({
-						toolchain: spec.node,
+						toolchain,
 						argv: [node_path, ".six/install.mjs"],
 						env: base_env.append({ name: "CI", value: "true" }),
 						inputs: checkout(
@@ -396,7 +400,7 @@ describe = |spec, locked, pinned, running| {
 				RunIn({
 					directory: if (path == ".") "" else path,
 					stdout: "log",
-					toolchain: spec.node,
+					toolchain,
 					argv: ["/bin/sh", "-c", collect(commands), "six"].concat(outputs),
 					env: base_env.concat([
 						{ name: "npm_config_verify_deps_before_run", value: "false" },

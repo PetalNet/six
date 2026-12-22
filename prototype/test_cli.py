@@ -1283,7 +1283,7 @@ fi
         lock = lock.replace('snapshots:\n', 'snapshots:\n' + ''.join(f"\n  '{name}{key}@2.6.0':\n    optional: true\n" for key in native))
         (repo / 'pnpm-lock.yaml').write_text(lock)
         example = self.plan.read_text().split('pnpm_report = ')[1].split('\n\n')[0].replace('examples/pnpm', '')
-        plan = ('app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Pnpm\n\nreport = ' + example +
+        plan = ('app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Node\nimport pf.Pnpm\n\nreport = ' + example +
                 '\n\nplan = [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)]\n')
 
         def build(six, code=0):
@@ -1292,15 +1292,28 @@ fi
             return result.stdout
 
         for cpu, six in [('x64', SIX)] + ([('arm64', self.arm64())] if EMULATED else []):
-            for node, libc in [('node.lock', 'musl'), ('node-glibc.lock', 'glibc')]:
-                (repo / 'plan.roc').write_text(plan.replace('node.lock', node))
+            # Six's own locks pin releases that `Node` also knows, with the same text.
+            musl = '22.12.0' if cpu == 'x64' else '22.21.1'
+            (repo / '.nvmrc').write_text('v22.12.0\n')
+            for node, libc, lock in [('Build.ready("node.lock")', 'musl', None), (f'Node.release("{musl}", Musl)', 'musl', 'node'),
+                                     ('Node.file(".nvmrc", Glibc)', 'glibc', 'node-glibc')]:
+                (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', node))
                 log = build(six)
                 path = log.split('artifact //pnpm:start/log: ')[1].splitlines()[0]
                 self.assertEqual((repo / path).read_text(), f'Hello, pnpm! 3 is odd.\n{cpu}\nwatcher-linux-{cpu}-{libc}\n')
                 self.assertNotIn('building //', build(six))
+                if lock:
+                    own = (ROOT / f'{lock}{"-aarch64" * (cpu == "arm64")}.lock').read_text()
+                    self.assertIn(own, [path.read_text() for path in (repo / '.out/locks').iterdir() if len(path.stem) == 64])
             if cpu == 'arm64':
-                shutil.copy(ROOT / 'node.lock', repo / 'node-glibc.lock')
-                self.assertIn('node-glibc.lock pins x86-64 tools; add node-glibc-aarch64.lock', build(six, 1))
+                (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', 'Node.file(".nvmrc", Musl)'))
+                self.assertIn('Node 22.12.0 has no musl build for arm64; use Glibc', build(six, 1))
+                (repo / 'plan.roc').write_text(plan)
+                shutil.copy(ROOT / 'node.lock', repo)
+                self.assertIn('node.lock pins x86-64 tools; add node-aarch64.lock', build(six, 1))
+            (repo / '.nvmrc').write_text('lts/*\n')
+            (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', 'Node.file(".nvmrc", Musl)'))
+            self.assertIn('Six knows no Node release lts/*', build(six, 1))
 
     def test_pnpm_local_paths(self):
         repo = self.work / 'local'
@@ -1413,7 +1426,7 @@ fi
                 name: "//local",
                 group: "x",
                 root: "",
-                node: "node.lock",
+                node: Build.ready("node.lock"),
                 integrity: "",
                 config: ["pnpm-workspace.yaml", "patches/n.patch"],
                 sources: [],

@@ -93,13 +93,14 @@ as a cached action, then runs the root's `test` script:
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
+import pf.Node
 import pf.Pnpm
 
 tests = Pnpm.workspace({
 	name: "//app",
 	group: "app",
 	root: "",
-	node: "node.lock",
+	node: Node.file(".nvmrc", Musl),
 	integrity: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
@@ -119,16 +120,16 @@ sees.
 [examples/repositories](examples/repositories) holds complete plans for two public
 repositories, a 20-member workspace and a single package.
 
-`node.lock` means Six's own Node 22.12.0 with musl. Some native packages, such as
-`@duckdb/node-api` 1.x, publish only glibc builds; `node-glibc.lock` runs the
-official Node with glibc from pinned Arch Linux packages. Either way, pnpm
-installs the native packages for that C library and CPU.
+`Node.file` reads the release from `.nvmrc` or `.node-version`. Without such a
+file, name one, as in `Node.release("25.2.1", Musl)`. A shorter version, such as
+`25`, means the newest 25 release that your copy of Six knows. Six carries the
+checksums of the Linux releases since Node 18, so nothing is trusted on download. To
+use a later release, update Six, or give the plan [a lock of your
+own](#any-repository-can-have-a-plan) with `node: Build.ready("node.lock")`.
 
-To use another Node release, commit a `node.lock`: copy
-[Six's](node.lock) and replace its first line with the SHA-256 and URL of that
-release's tarball. The checksums are in `SHASUMS256.txt` beside each release at
-`unofficial-builds.nodejs.org`, or at `nodejs.org` for `node-glibc.lock`. ARM64
-hosts read the same change from [`node-aarch64.lock`](node-aarch64.lock).
+`Musl` or `Glibc` picks the C library, and pnpm installs the native packages for
+it. Some packages, such as `@duckdb/node-api` 1.x, only have builds for glibc.
+Node has musl builds for ARM64 from 22.21.1, 24.9.0 and 25.2.0 on.
 
 ## Run Windows tools natively
 
@@ -658,7 +659,7 @@ report = Pnpm.workspace({
 	name: "//pnpm",
 	group: "pnpm",
 	root: "examples/pnpm",
-	node: "node.lock",
+	node: Build.ready("node.lock"),
 	integrity: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
@@ -705,6 +706,9 @@ Six writes to `.out`, and a lock of the same name in the repository wins:
 ```roc
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 ```
+
+A task's `toolchain` can also be the text of a lock, which is what
+[`Node.release`](platform/Node.roc) returns for any task that needs Node.
 
 The same plan runs on ARM64 Linux, where `NAME.lock` means its ARM64 sibling
 `NAME-aarch64.lock`. Six carries siblings for `bootstrap.lock`, `node.lock` and

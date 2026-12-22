@@ -911,11 +911,30 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
 
 var provisioning: std.Io.Mutex = .init;
 
+/// Writes a lock that no workspace file holds where provisioning can read it.
+fn keepLock(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []const u8) ![]const u8 {
+    provisioning.lockUncancelable(io);
+    defer provisioning.unlock(io);
+    const cwd = std.Io.Dir.cwd();
+    const copy = try std.fmt.allocPrint(a, ".out/locks/{s}.lock", .{name});
+    try cwd.createDirPath(io, ".out/locks");
+    var staged = try cwd.createFileAtomic(io, copy, .{ .replace = true });
+    defer staged.deinit(io);
+    try staged.file.writeStreamingAll(io, text);
+    try staged.replace(io);
+    return copy;
+}
+
 /// The lock that a plan's toolchain `path` means on this host: on ARM64, its
 /// `-aarch64` sibling, such as node-aarch64.lock. The workspace's own lock comes
 /// first, then Six's lock of that name, so a plan can use Six's libraries
-/// without copying their locks.
+/// without copying their locks. A plan can also give the lock's text itself.
 pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, path: []const u8) ![]const u8 {
+    if (std.mem.findScalar(u8, path, '\n') != null) {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(path, &digest, .{});
+        return keepLock(io, a, &std.fmt.bytesToHex(digest, .lower), path);
+    }
     try checkPath(path);
     const cwd = std.Io.Dir.cwd();
     const arm = builtin.cpu.arch == .aarch64 and std.mem.endsWith(u8, path, ".lock") and !std.mem.endsWith(u8, path, "-aarch64.lock");
@@ -933,17 +952,7 @@ pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, path
         .{ "bootstrap-aarch64.lock", "node-aarch64.lock", "node-glibc-aarch64.lock" }
     else
         .{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock" };
-    inline for (own) |name| if (std.mem.eql(u8, sibling, name)) {
-        provisioning.lockUncancelable(io);
-        defer provisioning.unlock(io);
-        const copy = ".out/locks/" ++ name;
-        try cwd.createDirPath(io, ".out/locks");
-        var staged = try cwd.createFileAtomic(io, copy, .{ .replace = true });
-        defer staged.deinit(io);
-        try staged.file.writeStreamingAll(io, @embedFile(name));
-        try staged.replace(io);
-        return copy;
-    };
+    inline for (own) |name| if (std.mem.eql(u8, sibling, name)) return keepLock(io, a, name[0 .. name.len - ".lock".len], @embedFile(name));
     try log.print("missing toolchain lock {s}\n", .{sibling});
     return error.FileNotFound;
 }

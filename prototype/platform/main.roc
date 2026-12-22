@@ -2,7 +2,7 @@ platform "six prototype"
 	requires {
 		plan : List(Build(Build.Built))
 	}
-	exposes [Build, Cargo, Pnpm, Zig]
+	exposes [Build, Cargo, Node, Pnpm, Zig]
 	packages {}
 	provides { "roc_main": main_for_host! }
 	hosted {
@@ -20,6 +20,7 @@ platform "six prototype"
 import Build
 import Cargo
 import Host
+import Node
 import Pnpm
 import Zig
 

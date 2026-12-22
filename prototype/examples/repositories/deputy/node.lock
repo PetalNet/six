@@ -1,5 +1,0 @@
-2cacd704a60accb358852fd565ae85ef83bd368578037bf936b8597ce2935773 https://unofficial-builds.nodejs.org/download/release/v25.2.1/node-v25.2.1-linux-x64-musl.tar.xz
-b255cdcf4f64eb301f4dbd40d1fbdc0fcb021613b3f0d124a41eeff62e2bc7d8 https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/musl-1.2.5-r4.apk
-f348d99e10b5267566afe6f80861661b08cb5aa43a6d4d1c8f1792b5001d0995 https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/libgcc-13.2.1_git20240309-r1.apk
-af0fe894ef5051116e321bf4753a10fffa85abc2b71f30b2e949467775421ace https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/libstdc++-13.2.1_git20240309-r1.apk
-a7c2c34d0e1c60684d3f0a27e1c939c9e25a60514fe2294dfbe7a6534fe531c4 https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86_64/busybox-1.36.1-r31.apk

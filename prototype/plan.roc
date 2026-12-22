@@ -91,7 +91,7 @@ pnpm_report = Pnpm.workspace({
 	name: "//pnpm",
 	group: "pnpm",
 	root: "examples/pnpm",
-	node: "node.lock",
+	node: Build.ready("node.lock"),
 	integrity: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
@@ -102,7 +102,7 @@ pnpm_report = Pnpm.workspace({
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Host.roc", "platform/Pnpm.roc", "platform/Zig.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Pnpm.roc", "platform/Zig.roc"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",

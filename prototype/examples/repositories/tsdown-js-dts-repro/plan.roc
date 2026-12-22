@@ -10,7 +10,7 @@ repro = Pnpm.workspace({
 	name: "//repro",
 	group: "repro",
 	root: "",
-	node: "node.lock",
+	node: Build.ready("node.lock"),
 	integrity: "sha512-rSenlkG0nD5IGhaoBbqnGBegS74Go40X5g4urug/ahRsamiBJfV5LkjdW6MOfaUqXNpMOZK5zPMz+c4iOvhHSA==",
 	config: [],
 	sources: ["src", "tsconfig.json", "tsdown.config.ts", "README.md", "LICENSE"],
