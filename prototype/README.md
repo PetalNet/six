@@ -233,6 +233,38 @@ manifest and refreshing the entire lockfile. `six update` refreshes the same
 graph without editing the manifest, just like `six lock`. Neither command
 changes the registry digest.
 
+## Run Windows tools natively
+
+A toolchain lock whose first line is `# host windows-x86_64` or
+`# host windows-aarch64` pins one zip archive of Windows tools:
+
+```text
+# host windows-x86_64
+b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip
+```
+
+`six.exe` downloads it with Windows curl, checks the hash and unpacks it into
+`.out/toolchains/DIGEST/root` without its top-level directory. Its actions run
+on Windows itself, with no WSL2, and build for that host. Recipe paths keep
+their Linux spelling: `/tmp/work` names the action's input copies, `/tmp/out`
+its output directory, `/tmp` a private temporary directory, and any other
+absolute path the toolchain root, so `/zig` runs `root\zig.exe`. `PATH`
+entries map the same way.
+
+Windows has no mount namespaces, so native actions are contained, not
+sandboxed. Each runs in a fresh directory of private copies of its declared
+inputs, with a clean environment whose profile and temporary directories are
+private, inside a job object that kills everything it starts when the action
+ends. Nothing stops it from reading other files or using the network. Its
+action key records that weaker isolation, so its results never stand in for
+a bubblewrap action's. Links in package layouts need the Linux sandbox and
+fail with `LinkNeedsLinuxSandbox`. Linux refuses these locks with
+`ToolchainNeedsWindowsHost`.
+
+`six init` writes `windows-x86_64.lock` and `windows-aarch64.lock`. On
+Windows, a recipe naming `bootstrap.lock` uses the host's native Zig lock when
+the workspace has one, and WSL2 otherwise.
+
 ## Run the package CLI on Windows with WSL2
 
 `six.exe` manages the workspace, lockfile and cache on Windows. It uses

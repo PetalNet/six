@@ -13,6 +13,9 @@ const Allocator = std.mem.Allocator;
 const native = std.meta.stringToEnum(engine.Platform, engine.native).?;
 /// The CPU sandboxes run binaries for: the host's.
 const host_cpu: pnpm.Cpu = if (builtin.cpu.arch == .aarch64) .arm64 else .x64;
+/// On a Windows host, `bootstrap.lock` recipes use this native Zig instead
+/// of WSL2's, when the workspace has it.
+const windows_lock = "windows-" ++ @tagName(builtin.cpu.arch) ++ ".lock";
 const bootstrap_lock = switch (native) {
     .@"linux-x86_64" => "bootstrap.lock",
     .@"linux-aarch64" => "bootstrap-aarch64.lock",
@@ -241,8 +244,16 @@ const Package = struct {
                 .{ .path = m.dir, .producer = id, .output = "generated", .overlay = true },
             });
         }
+        const toolchain = if (!std.mem.eql(u8, recipe.toolchain, "bootstrap.lock"))
+            try hostLock(io, a, recipe.toolchain)
+        else if (builtin.os.tag == .windows and exists(io, windows_lock))
+            windows_lock
+        else
+            bootstrap_lock;
+        // A Windows host lock's tools run natively and build for that host.
+        const host = try engine.lockHostFile(io, a, toolchain);
         const argv = try a.dupe(Str, recipe.argv);
-        var output = native;
+        var output = host orelse native;
         for (argv) |*arg| {
             if (std.mem.indexOf(u8, arg.*, "{target}") == null) continue;
             if (!discovery) output = target;
@@ -251,12 +262,12 @@ const Package = struct {
         return .{
             .name = if (discovery) try std.fmt.allocPrint(a, "discover:{s}", .{self.id}) else self.id,
             .group = if (discovery) "discovery" else "package",
-            .build = engine.native,
-            .host = engine.native,
+            .build = if (host) |platform| @tagName(platform) else engine.native,
+            .host = if (host) |platform| @tagName(platform) else engine.native,
             .target = @tagName(output),
             .deps = deps,
             .action = .{
-                .toolchain = if (std.mem.eql(u8, recipe.toolchain, "bootstrap.lock")) bootstrap_lock else try hostLock(io, a, recipe.toolchain),
+                .toolchain = toolchain,
                 .argv = argv,
                 .env = recipe.env,
                 .inputs = inputs.items,
@@ -504,6 +515,10 @@ pub fn init(io: std.Io, a: Allocator, name: Str) !void {
     errdefer cwd.deleteFile(io, "bootstrap-aarch64.lock") catch {};
     try create(io, "bootstrap-riscv64.lock", @embedFile("bootstrap-riscv64.lock"));
     errdefer cwd.deleteFile(io, "bootstrap-riscv64.lock") catch {};
+    try create(io, "windows-x86_64.lock", @embedFile("windows-x86_64.lock"));
+    errdefer cwd.deleteFile(io, "windows-x86_64.lock") catch {};
+    try create(io, "windows-aarch64.lock", @embedFile("windows-aarch64.lock"));
+    errdefer cwd.deleteFile(io, "windows-aarch64.lock") catch {};
     try create(io, "six.lock", try jsonBytes(a, lock));
     errdefer cwd.deleteFile(io, "six.lock") catch {};
     try cwd.createDir(io, ".out", .default_dir);

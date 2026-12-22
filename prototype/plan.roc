@@ -99,7 +99,7 @@ host = host_object.and_then(
 executor = bootstrap(
 	"executor",
 	["/zig", "build-exe", "executor.zig", "-femit-bin=/tmp/out/six"].concat(zig_flags),
-	sources(["executor.zig", "engine.zig", "packages.zig", "download.zig", "pnpm.zig", "patch.zig", "packlist.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "bootstrap-riscv64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
+	sources(["executor.zig", "engine.zig", "packages.zig", "download.zig", "pnpm.zig", "patch.zig", "packlist.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "bootstrap-riscv64.lock", "windows-x86_64.lock", "windows-aarch64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
 	"six",
 )
 

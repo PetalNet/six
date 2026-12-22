@@ -24,7 +24,7 @@ if [[ $arch != x86_64 ]]; then
 fi
 
 fingerprint() {
-  sha256sum *.zig platform/*.roc bootstrap*.lock node*.lock run.sh provision.sh | sha256sum
+  sha256sum *.zig platform/*.roc bootstrap*.lock windows-*.lock node*.lock run.sh provision.sh | sha256sum
 }
 
 link_receipt() {
@@ -39,7 +39,7 @@ bootstrap() (
   seed=$(mktemp -d .out/seed.XXXXXX)
   trap 'rm -rf "$seed"' EXIT
   mkdir -p "$seed"/{.out,platform/targets/{x64musl,x64v1musl}}
-  cp *.zig plan.roc bootstrap*.lock node*.lock run.sh provision.sh "$seed/"
+  cp *.zig plan.roc bootstrap*.lock windows-*.lock node*.lock run.sh provision.sh "$seed/"
   cp platform/*.roc "$seed/platform/"
   lock=$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)
   tools="$PWD/.out/toolchains/$lock/root"

@@ -1147,6 +1147,15 @@ exec {shutil.which('bwrap')} "$@"
             warm = self.cli('package', '--frozen', '--target', target, cwd=project)
             self.assertIn(f'cache hit sample@0.1.0: {binary.parent.relative_to(project)}', warm)
         self.assertEqual((project / 'six.lock').read_bytes(), lock)
+        # Windows host locks ride along for native Windows builds, and Linux
+        # refuses one before downloading anything.
+        self.assertTrue((project / 'windows-x86_64.lock').read_text().startswith('# host windows-x86_64\n'))
+        self.assertTrue((project / 'windows-aarch64.lock').read_text().startswith('# host windows-aarch64\n'))
+        manifest = json.loads((project / 'app/six.json').read_text())
+        manifest['build']['toolchain'] = 'windows-x86_64.lock'
+        (project / 'app/six.json').write_text(json.dumps(manifest))
+        self.assertIn('ToolchainNeedsWindowsHost', self.cli('package', '--locked', cwd=project, code=1))
+        self.assertFalse(any((project / '.out/toolchains').glob('*/root/zig.exe')))
 
     def test_add_and_update(self):
         self.serve()

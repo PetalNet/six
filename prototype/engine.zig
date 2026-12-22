@@ -583,6 +583,89 @@ pub fn systemTool(allocator: std.mem.Allocator, comptime name: []const u8) ![]co
 
 const provisioner = @embedFile("provision.sh");
 
+/// The host a toolchain lock names on its first line, as in
+/// `# host windows-x86_64`. Such a lock pins one zip archive of Windows
+/// tools, and its actions run natively on that host instead of in a Linux
+/// sandbox. Other locks have no host line and run in bubblewrap.
+pub fn lockHost(text: []const u8) !?Platform {
+    const prefix = "# host ";
+    if (!std.mem.startsWith(u8, text, prefix)) return null;
+    const line = std.mem.trimEnd(u8, text[prefix.len .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len], "\r");
+    const platform = std.meta.stringToEnum(Platform, line) orelse return error.UnknownLockHost;
+    return switch (platform) {
+        .@"windows-x86_64", .@"windows-aarch64" => platform,
+        else => error.UnknownLockHost,
+    };
+}
+
+pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) !?Platform {
+    try checkPath(lock);
+    return lockHost(try std.Io.Dir.cwd().readFileAlloc(io, lock, allocator, .limited(2048)));
+}
+
+/// Downloads and unpacks a Windows host lock's archive into the workspace's
+/// `.out/toolchains/DIGEST/root`, without its top-level directory.
+fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, text: []const u8, base: []const u8, offline: bool) !void {
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{})) |_| return else |_| {}
+    if (offline) {
+        try log.print("Missing toolchain for {s} in {s}; run six fetch while online.\n", .{ lock, base });
+        return error.ToolchainUnavailable;
+    }
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    _ = lines.next(); // the host line
+    const pin = lines.next() orelse return error.InvalidToolchainLock;
+    if (lines.next() != null) return error.InvalidToolchainLock;
+    const space = std.mem.indexOfScalar(u8, pin, ' ') orelse return error.InvalidToolchainLock;
+    const sha256 = pin[0..space];
+    const url = pin[space + 1 ..];
+    if (sha256.len != 64 or !std.mem.startsWith(u8, url, "https://") or !std.mem.endsWith(u8, url, ".zip")) return error.InvalidToolchainLock;
+    for (sha256) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidToolchainLock;
+
+    const staging = try std.fmt.allocPrint(allocator, "{s}.stage", .{base});
+    try cwd.deleteTree(io, staging);
+    try cwd.createDirPath(io, try std.fmt.allocPrint(allocator, "{s}/unpacked", .{staging}));
+    defer cwd.deleteTree(io, staging) catch {};
+    const archive = try std.fmt.allocPrint(allocator, "{s}/archive.zip", .{staging});
+    try log.print("Provisioning {s} in {s}\n", .{ lock, base });
+    try log.flush();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ try systemTool(allocator, "curl"), "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", "900", "-o", archive, "--", url },
+        .stdin = .ignore,
+    });
+    const term = try child.wait(io);
+    if (term != .exited or term.exited != 0) return error.ToolchainUnavailable;
+
+    const file = try cwd.openFile(io, archive, .{});
+    defer file.close(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    while (true) {
+        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        hash.update(chunk);
+        reader.interface.toss(chunk.len);
+    }
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), sha256)) return error.SourceChecksumMismatch;
+
+    try reader.seekTo(0);
+    var unpacked = try cwd.openDir(io, try std.fmt.allocPrint(allocator, "{s}/unpacked", .{staging}), .{});
+    defer unpacked.close(io);
+    var diagnostics: std.zip.Diagnostics = .{ .allocator = allocator };
+    try std.zip.extract(unpacked, &reader, .{ .diagnostics = &diagnostics });
+    if (diagnostics.root_dir.len == 0) return error.InvalidToolchainArchive;
+    try cwd.rename(try std.fmt.allocPrint(allocator, "{s}/unpacked/{s}", .{ staging, diagnostics.root_dir }), cwd, try std.fmt.allocPrint(allocator, "{s}/root", .{staging}), io);
+    try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/.complete", .{staging}), .data = "" });
+    try cwd.deleteTree(io, try std.fmt.allocPrint(allocator, "{s}/unpacked", .{staging}));
+    try cwd.deleteFile(io, archive);
+    try cwd.rename(staging, cwd, base, io);
+}
+
 /// Makes a workspace toolchain lock usable, assembling its pinned tree in the
 /// user cache on first use. Like run.sh, provisioning runs trusted host tools
 /// (curl, tar and the lock's installers) for a trusted checkout. On Windows
@@ -594,6 +677,10 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     const complete = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}/.complete", .{std.fmt.bytesToHex(digest, .lower)});
+    if (try lockHost(bytes)) |host| {
+        if (host != default_target) return error.ToolchainNeedsWindowsHost;
+        return provisionNative(io, allocator, log, lock, bytes, complete[0 .. complete.len - "/.complete".len], offline);
+    }
     if (!windows) if (cwd.access(io, complete, .{})) |_| return else |_| {};
     var argv: std.ArrayList([]const u8) = .empty;
     if (windows) try argv.appendSlice(allocator, &.{
@@ -626,10 +713,6 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
 }
 
 fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, tasks: []const Task, deps: []const u32, results: []const ?Built, task: Task, declared: Action) ![]const u8 {
-    if (!std.mem.eql(u8, task.build, native) or
-        !std.mem.eql(u8, task.host, native) or std.meta.stringToEnum(Platform, task.target) == null)
-        return error.UnsupportedPlatform;
-
     // A fetched source is pinned like a package's download: its digest stands
     // for its bytes, and the action mounts it in place.
     var action = declared;
@@ -650,7 +733,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     std.crypto.hash.sha2.Sha256.hash(toolchain, &toolchain_digest, .{});
     const base = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}", .{std.fmt.bytesToHex(toolchain_digest, .lower)});
     const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
-    if (!windows) try std.Io.Dir.cwd().access(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
+    // A Windows host lock runs natively on that host; any other in bubblewrap.
+    const lock_host = try lockHost(toolchain);
+    const expected = if (lock_host) |platform| @tagName(platform) else native;
+    if (!std.mem.eql(u8, task.build, expected) or !std.mem.eql(u8, task.host, expected) or
+        std.meta.stringToEnum(Platform, task.target) == null or (lock_host != null and lock_host != default_target))
+        return error.UnsupportedPlatform;
+    if (!windows or lock_host != null) _ = try std.Io.Dir.cwd().statFile(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{});
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashBytes(&hash, "six-action-v5"); // file or tree inputs: writable private copies keeping the execute bit
     // Exclusions only shape the trees hashed below, so leave them out: a
@@ -666,6 +755,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     keyed.action = keyed_action;
     hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, keyed, .{}));
     hashBytes(&hash, toolchain);
+    if (lock_host != null) hashBytes(&hash, "native: input copies, private profile, job object");
     const cwd = std.Io.Dir.cwd();
     var inputs = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer inputs.deinit();
@@ -792,6 +882,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     // A miss gets fresh scratch space, including after an interrupted failure.
     try std.Io.Dir.cwd().deleteTree(io, work);
     try std.Io.Dir.cwd().createDirPath(io, work);
+    if (lock_host != null) return runNative(io, allocator, log, stats, task, action, trees, contents, work, store, rootfs);
     const root = try std.process.currentPathAlloc(io, allocator);
     const output_dir = if (windows) work else try std.fs.path.join(allocator, &.{ root, work });
     const toolchain_root = if (windows) rootfs else try std.fs.path.join(allocator, &.{ root, rootfs });
@@ -957,14 +1048,59 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     defer if (windows) cwd.deleteFile(io, args_path) catch {};
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
-    try log.print("building {s} (pinned toolchain, network off, declared workspace files only)\n", .{task.name});
+    try runTool(io, allocator, log, stats, task, action, work, command.items, "pinned toolchain, network off, declared workspace files only", null);
+    try publishResults(io, allocator, log, task, action, work, store);
+    return store;
+}
+
+/// How a native Windows tool starts: in its input copies, with its own environment.
+const Native = struct { cwd: []const u8, env: *const std.process.Environ.Map };
+
+extern "kernel32" fn CreateJobObjectW(attributes: ?*anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?std.os.windows.HANDLE;
+extern "kernel32" fn SetInformationJobObject(job: std.os.windows.HANDLE, class: c_int, info: *const anyopaque, size: u32) callconv(.winapi) i32;
+extern "kernel32" fn AssignProcessToJobObject(job: std.os.windows.HANDLE, process: std.os.windows.HANDLE) callconv(.winapi) i32;
+extern "kernel32" fn ResumeThread(thread: std.os.windows.HANDLE) callconv(.winapi) u32;
+extern "kernel32" fn GetSystemWindowsDirectoryW(path: [*]u16, size: u32) callconv(.winapi) u32;
+
+const JobLimits = extern struct {
+    per_process_user_time: i64 = 0,
+    per_job_user_time: i64 = 0,
+    flags: u32,
+    min_working_set: usize = 0,
+    max_working_set: usize = 0,
+    active_process_limit: u32 = 0,
+    affinity: usize = 0,
+    priority_class: u32 = 0,
+    scheduling_class: u32 = 0,
+    io_counters: [6]u64 = @splat(0),
+    process_memory: usize = 0,
+    job_memory: usize = 0,
+    peak_process_memory: usize = 0,
+    peak_job_memory: usize = 0,
+};
+
+/// A job object that kills every process in it once its handle closes, so
+/// nothing a native tool starts outlives the action or Six.
+fn killingJob() !std.os.windows.HANDLE {
+    const job = CreateJobObjectW(null, null) orelse return error.JobObjectFailed;
+    errdefer std.os.windows.CloseHandle(job);
+    // KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED_EXCEPTION; class 9 is extended limits.
+    const limits: JobLimits = .{ .flags = 0x2000 | 0x400 };
+    if (SetInformationJobObject(job, 9, &limits, @sizeOf(JobLimits)) == 0) return error.JobObjectFailed;
+    return job;
+}
+
+/// Runs the tool, sends its log to the caller's log and fails on a nonzero exit.
+fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, task: Task, action: Action, work: []const u8, argv: []const []const u8, isolation: []const u8, native_run: ?Native) !void {
+    const cwd = std.Io.Dir.cwd();
+    try log.print("building {s} ({s})\n", .{ task.name, isolation });
     try log.flush();
     stats.misses += 1;
     // Tool output goes to a host-side log beside (not inside) the scratch
     // directory, then to the caller's log, which may be a remote client.
     const log_path = try std.fmt.allocPrint(allocator, "{s}.log", .{work});
     const term = blk: {
-        const log_file = try std.Io.Dir.cwd().createFile(io, log_path, .{});
+        const log_file = try cwd.createFile(io, log_path, .{});
         defer log_file.close(io);
         const stdout_file = if (action.stdout) |path| out: {
             try checkPath(path);
@@ -974,17 +1110,33 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         } else null;
         defer if (stdout_file) |file| file.close(io);
         var child = std.process.spawn(io, .{
-            .argv = command.items,
+            .argv = argv,
             .stdin = .ignore,
             .stdout = .{ .file = stdout_file orelse log_file },
             .stderr = .{ .file = log_file },
+            .cwd = if (native_run) |n| .{ .path = n.cwd } else .inherit,
+            .environ_map = if (native_run) |n| n.env else null,
+            .start_suspended = native_run != null,
+            .create_no_window = native_run != null,
         }) catch |err| {
-            if (windows and err == error.FileNotFound) return error.WslUnavailable;
+            if (windows and native_run == null and err == error.FileNotFound) return error.WslUnavailable;
             return err;
         };
+        if (windows and native_run != null) {
+            const job = killingJob() catch |err| {
+                child.kill(io);
+                return err;
+            };
+            defer std.os.windows.CloseHandle(job);
+            if (AssignProcessToJobObject(job, child.id.?) == 0 or ResumeThread(child.thread_handle) == std.math.maxInt(u32)) {
+                child.kill(io);
+                return error.JobObjectFailed;
+            }
+            break :blk try child.wait(io);
+        }
         break :blk try child.wait(io);
     };
-    if (std.Io.Dir.cwd().readFileAlloc(io, log_path, allocator, .limited(1024 * 1024))) |bytes| {
+    if (cwd.readFileAlloc(io, log_path, allocator, .limited(1024 * 1024))) |bytes| {
         try log.writeAll(bytes);
     } else |err| try log.print("(tool log {s} unavailable: {s})\n", .{ log_path, @errorName(err) });
     if (term != .exited or term.exited != 0) {
@@ -994,11 +1146,126 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         } else |_| {};
         return error.BuildFailed;
     }
+}
+
+fn publishResults(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, task: Task, action: Action, work: []const u8, store: []const u8) !void {
     try publish(io, allocator, work, store, action.outputs);
     for (action.outputs) |output| {
         const artifact = try std.fs.path.join(allocator, &.{ store, output.name });
         try log.print("artifact {s}/{s}: {s}\n", .{ task.name, output.name, artifact });
     }
+}
+
+/// The places a recipe's absolute paths name, as on Linux: `/tmp/work` (the
+/// inputs), `/tmp/out` (the outputs), the rest of `/tmp`, and the toolchain
+/// root for any other absolute path, such as `/zig` or `/lib`.
+const Places = struct {
+    work: []const u8,
+    out: []const u8,
+    tmp: []const u8,
+    toolchain: []const u8,
+
+    fn path(self: Places, allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
+        const base, const rest = for ([_]struct { []const u8, []const u8 }{
+            .{ "/tmp/work", self.work }, .{ "/tmp/out", self.out }, .{ "/tmp", self.tmp },
+        }) |pair| {
+            if (std.mem.startsWith(u8, value, pair[0]) and (value.len == pair[0].len or value[pair[0].len] == '/'))
+                break .{ pair[1], value[pair[0].len..] };
+        } else .{ self.toolchain, value };
+        const joined = try std.mem.concat(allocator, u8, &.{ base, rest });
+        std.mem.replaceScalar(u8, joined, '/', '\\');
+        return joined;
+    }
+
+    /// An argument that is, or ends in after `=`, an absolute path.
+    fn arg(self: Places, allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
+        if (std.mem.startsWith(u8, value, "/")) return self.path(allocator, value);
+        const at = std.mem.indexOf(u8, value, "=/") orelse return value;
+        return std.mem.concat(allocator, u8, &.{ value[0 .. at + 1], try self.path(allocator, value[at + 1 ..]) });
+    }
+};
+
+/// Runs an action with a Windows host toolchain. Windows has no mount
+/// namespaces, so the tool sees its declared inputs as private copies in a
+/// fresh directory, gets its own temporary and profile directories and a
+/// clean environment, and runs in a job object that kills whatever it starts.
+/// Unlike bubblewrap, nothing stops it from reading other files or using the
+/// network, so its key records that weaker isolation.
+fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, task: Task, action: Action, trees: []const ?Tree, contents: []const []const []const u8, work: []const u8, store: []const u8, rootfs: []const u8) ![]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    const inputs = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{work});
+    for ([_][]const u8{ inputs, tmp }) |dir| {
+        try cwd.deleteTree(io, dir);
+        try cwd.createDirPath(io, dir);
+    }
+    defer for ([_][]const u8{ inputs, tmp }) |dir| cwd.deleteTree(io, dir) catch {};
+    // Overlays copy last, so their files replace copied ones.
+    for ([_]bool{ false, true }) |pass| for (action.inputs, trees, contents) |input, entry, blobs| {
+        if (input.overlay != pass) continue;
+        if (input.link != null) return error.LinkNeedsLinuxSandbox;
+        const destination = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inputs, input.path });
+        if (entry) |tree| {
+            for (tree.files, blobs) |file, bytes| {
+                const copy = try tree.join(allocator, destination, file);
+                if (std.fs.path.dirname(copy)) |parent| try cwd.createDirPath(io, parent);
+                try cwd.writeFile(io, .{ .sub_path = copy, .data = bytes });
+            }
+            continue;
+        }
+        // A pinned source, verified when fetched: copy it as it is.
+        const source = input.source.?;
+        const tree = try Tree.list(io, allocator, source, &.{});
+        for (tree.files) |file| {
+            const copy = try tree.join(allocator, destination, file);
+            if (std.fs.path.dirname(copy)) |parent| try cwd.createDirPath(io, parent);
+            try cwd.copyFile(try tree.join(allocator, source, file), cwd, copy, io, .{});
+        }
+    };
+    // An output directory replaces any copied source there, as on Linux.
+    for (action.outputs) |output| if (output.mount) |dir| {
+        const place = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inputs, dir });
+        try cwd.deleteTree(io, place);
+        try cwd.createDirPath(io, place);
+    };
+
+    const root = try std.process.currentPathAlloc(io, allocator);
+    const places: Places = .{
+        .work = try std.fs.path.join(allocator, &.{ root, inputs }),
+        .out = try std.fs.path.join(allocator, &.{ root, work }),
+        .tmp = try std.fs.path.join(allocator, &.{ root, tmp }),
+        .toolchain = try std.fs.path.join(allocator, &.{ root, rootfs }),
+    };
+    const argv = try allocator.alloc([]const u8, action.argv.len);
+    for (argv, action.argv) |*mapped, arg| mapped.* = try places.arg(allocator, arg);
+    if (std.mem.startsWith(u8, action.argv[0], "/") and std.fs.path.extension(argv[0]).len == 0)
+        argv[0] = try std.mem.concat(allocator, u8, &.{ argv[0], ".exe" });
+    // A private profile: Windows programs expect these variables.
+    var env = std.process.Environ.Map.init(allocator);
+    var system: [32768]u16 = undefined;
+    const n = if (windows) GetSystemWindowsDirectoryW(&system, system.len) else 0;
+    if (windows and (n == 0 or n >= system.len)) return error.SystemDirectoryUnavailable;
+    const system_root = try std.unicode.wtf16LeToWtf8Alloc(allocator, system[0..n]);
+    for ([_][]const u8{ "SystemRoot", "windir" }) |name| try env.put(name, system_root);
+    for ([_][]const u8{ "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME" }) |name| try env.put(name, places.tmp);
+    for (action.env) |entry| {
+        if (!std.ascii.eqlIgnoreCase(entry.name, "PATH")) {
+            try env.put(entry.name, try places.arg(allocator, entry.value));
+            continue;
+        }
+        var parts: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, entry.value, ':');
+        while (it.next()) |part| try parts.append(allocator, try places.arg(allocator, part));
+        try env.put("PATH", try std.mem.join(allocator, ";", parts.items));
+    }
+    try runTool(io, allocator, log, stats, task, action, work, argv, "native Windows toolchain, declared inputs copied, network not isolated", .{ .cwd = places.work, .env = &env });
+    for (action.outputs) |output| if (output.mount) |dir| {
+        const built = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work, output.path });
+        try cwd.deleteTree(io, built);
+        if (std.fs.path.dirname(built)) |parent| try cwd.createDirPath(io, parent);
+        try cwd.rename(try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inputs, dir }), cwd, built, io);
+    };
+    try publishResults(io, allocator, log, task, action, work, store);
     return store;
 }
 
