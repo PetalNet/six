@@ -262,7 +262,7 @@ pub const Download = struct {
         try cwd.createDirPath(io, ".out/sources");
         try cwd.deleteTree(io, tmp);
         var child = try engine.spawn(io, .{
-            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--retry", "3", "--retry-all-errors", "--retry-delay", "1", "--max-time", "600", "--max-filesize", std.fmt.comptimePrint("{d}", .{max_bytes}), "-o", tmp, "--", self.url },
+            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--retry", "3", "--retry-all-errors", "--retry-delay", "1", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "--max-time", "600", "--max-filesize", std.fmt.comptimePrint("{d}", .{max_bytes}), "-o", tmp, "--", self.url },
             .stdin = .ignore,
         });
         const term = try child.wait(io);
