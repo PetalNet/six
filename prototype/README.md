@@ -442,7 +442,8 @@ local packages. A name shared by both sources is an error, even across versions.
 before extraction. [`bootstrap.lock`](bootstrap.lock) supplies [Zig 0.17.1](https://github.com/roc-lang/roc/blob/0.1.0/build.zig.zon#L4),
 Roc 0.1.0, its glue generator, and the platform's musl CRT
 and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, the Rust
-standard library, Alpine musl and libgcc. Each lock selects its own read-only
+standard library, Alpine musl, libgcc and BusyBox, and the same Zig, which
+compiles C. Each lock selects its own read-only
 action root at `.out/toolchains/<lockfile-sha256>/root/`.
 
 1. [`run.sh`](run.sh) uses the pinned tools on the host to compile a temporary
@@ -525,8 +526,14 @@ crates after it stay cached. A crate that both the binary and a macro use, with
 different settings, is built once for each, as `//cargo:NAME` and
 `//cargo:host:NAME`.
 
-Scripts run without a network, and see only their package, the outputs of the
-scripts they depend on, and the Rust toolchain, which has no C compiler.
+Scripts can compile C and C++, as those that use the `cc` crate do. `CC`, `CXX`
+and `AR` name Six's pinned Zig, and a crate that links `c++` gets Zig's C++
+standard library. Scripts run without a network, and see only their package, the
+outputs of the scripts they depend on, and `toolchain.lock`, which has a shell
+but no CMake, Make, Perl or Python. If a script passes on the path of a file in
+its own package, such as a header, the scripts after it see that package too.
+Links in `OUT_DIR` become copies of what they name.
+
 `Cargo.unit_graph` names the crate it refuses when a build uses link-time
 optimization, a git dependency or another registry.
 

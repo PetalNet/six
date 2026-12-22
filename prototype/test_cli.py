@@ -1074,8 +1074,15 @@ fi
             #[proc_macro]
             pub fn shout(_: TokenStream) -> TokenStream { format!("\\"macro {}\\"", level::LEVEL).parse().unwrap() }
             """}, '[lib]\nproc-macro = true\n[dependencies]\nlevel = { path = "../level" }\n')
-        # A native library that the script builds in OUT_DIR, beside its sources.
-        crate('native', {'triple.rs': '#![no_std] #[no_mangle] pub extern "C" fn triple(x: i32) -> i32 { x.wrapping_mul(3) }',
+        # Native libraries that the script builds in OUT_DIR, one of C and C++ with
+        # the flags that the cc crate would pass. It names a header of its own.
+        crate('native', {'native.h': 'extern "C" int twice(int x);', 'twice.c': 'int twice(int x) { return x * 2; }',
+                         'loud.cc': """
+            #include <string>
+            #include "native.h"
+            extern "C" int loud(int x) { try { throw std::to_string(twice(x)); } catch (const std::string &text) { return text.size(); } }
+            """,
+                         'triple.rs': '#![no_std] #[no_mangle] pub extern "C" fn triple(x: i32) -> i32 { x.wrapping_mul(3) }',
                          'build.rs': """
             use std::{env, fs, process::Command};
             fn main() {
@@ -1085,22 +1092,31 @@ fi
                 let library = format!("{out}/libtriple.a");
                 let rustc = Command::new(env::var("RUSTC").unwrap()).args(["--crate-type=rlib", "triple.rs", "-o", &library]).status();
                 assert!(rustc.unwrap().success());
+                let run = |tool: &str, args: &[&str]| assert!(Command::new(env::var(tool).unwrap()).args(args).status().unwrap().success());
+                run("CC", &["--target=x86_64-unknown-linux-musl", "-c", "twice.c", "-o", &format!("{out}/twice.o")]);
+                run("CXX", &["--target=x86_64-unknown-linux-musl", "-c", "loud.cc", "-o", &format!("{out}/loud.o")]);
+                run("AR", &["crs", &format!("{out}/libloud.a"), &format!("{out}/twice.o"), &format!("{out}/loud.o")]);
                 println!("cargo:rustc-link-search=native={out}\\ncargo:rustc-link-lib=static=triple\\ncargo:include-dir={out}/include");
+                println!("cargo:rustc-link-lib=static=loud\\ncargo:rustc-link-lib={}", env::var("CXXSTDLIB").unwrap());
+                println!("cargo:header={}/native.h", env::var("CARGO_MANIFEST_DIR").unwrap());
             }
             """, 'src/lib.rs': """
-            extern "C" { fn triple(x: i32) -> i32; }
-            pub fn go(x: i32) -> i32 { unsafe { triple(x) } }
+            extern "C" { fn triple(x: i32) -> i32; fn loud(x: i32) -> i32; }
+            pub fn go(x: i32) -> i32 { unsafe { triple(x) * 10 + loud(700) } }
             """}, 'links = "six-native"\n')
         crate('app', {'build.rs': """
             use std::{env, fs};
             fn main() {
                 let note = fs::read_to_string(env::var("DEP_SIX_NATIVE_INCLUDE_DIR").unwrap() + "/note.txt").unwrap();
                 let note = format!("pub const NOTE: &str = \\"{note} {}\\";", env::var("CARGO_CFG_TARGET_ENV").unwrap());
-                fs::write(env::var("OUT_DIR").unwrap() + "/note.rs", note).unwrap();
+                let out = env::var("OUT_DIR").unwrap();
+                fs::write(format!("{out}/note.rs"), note).unwrap();
+                std::os::unix::fs::symlink(env::var("DEP_SIX_NATIVE_HEADER").unwrap(), format!("{out}/native.h")).unwrap();
                 println!("cargo:rustc-cfg=told");
             }
             """, 'src/main.rs': """
             include!(concat!(env!("OUT_DIR"), "/note.rs"));
+            const _: &str = include_str!(concat!(env!("OUT_DIR"), "/native.h"));
             fn main() { println!("{} {} {} {} {}", level::LEVEL, shout::shout!(), native::go(14), NOTE, cfg!(told)); }
             """}, '[dependencies]\nlevel = { path = "../level" }\nshout = { path = "../shout" }\nnative = { path = "../native" }\n')
         names = ['app', 'level', 'native', 'shout']
@@ -1122,7 +1138,7 @@ fi
         binary = '//cargo:app@0.1.0/app:chosen'
         log = self.cli('build', 'app')
         built = self.work / log.split(f'artifact {binary}/app: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([built], text=True), '3 macro 0 42 shared musl true\n')
+        self.assertEqual(subprocess.check_output([built], text=True), '3 macro 0 424 shared musl true\n')
         self.assertNotIn('building //', self.cli('build', 'app'))
 
         # Only what a script says and writes reaches the crates that depend on it.
@@ -1134,7 +1150,7 @@ fi
         script.write_text(script.read_text().replace('LEVEL={}', 'LEVEL=O{}'))
         log = self.cli('build', 'app')
         built = self.work / log.split(f'artifact {binary}/app: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([built], text=True), 'O3 macro O0 42 shared musl true\n')
+        self.assertEqual(subprocess.check_output([built], text=True), 'O3 macro O0 424 shared musl true\n')
         script.write_text('fn main() { panic!("no compiler here"); }')
         self.assertIn('no compiler here', self.cli('build', 'app', code=1))
 

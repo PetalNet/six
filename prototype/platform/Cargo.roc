@@ -118,6 +118,8 @@ triple = "x86_64-unknown-linux-musl"
 
 tool_env = [{ name: "HOME", value: "/tmp" }, { name: "PATH", value: "/usr/local/bin" }]
 
+script_env = [{ name: "HOME", value: "/tmp" }, { name: "PATH", value: "${Build.input_path("build/tools")}:/usr/local/bin:/usr/bin:/bin" }, { name: "ZIG_LIB_DIR", value: "/lib" }]
+
 linker = "linker=/usr/local/lib/rustlib/x86_64-unknown-linux-musl/bin/rust-lld"
 
 cargo_env = [
@@ -396,7 +398,10 @@ assemble = |context, start, i| if start.contains(i) {
 		program = at(needs.map_try(|need| at(context.crates, need))?.keep_if(|need| need.kind == BuildScript), 0)?
 		|name, told, _| Build.task(name, "cargo", run_script(context.cfg, crate, program, runs, told))
 	} else {
-		|name, told, libraries| Build.task(name, "cargo", with_libraries(rustc(crate, externs, linked, runs, inherited, told), libraries))
+		|name, told, libraries| {
+			action = with_libraries(rustc(crate, externs, linked, runs, inherited, told), libraries)
+			if (told.any(|asked| asked.libraries.contains(cxx_library))) standard_cxx.and_then(|library| Build.task(name, "cargo", with_cxx(action, library))) else Build.task(name, "cargo", action)
+		}
 	}
 	ready = Build.all(built.map(|need| need.build))
 	link = |libraries| if scripts.is_empty() {
@@ -420,6 +425,78 @@ with_libraries = |action, libraries| match action {
 		argv: spec.argv.append("-Lnative=link").concat(libraries.map(|{ output, .. }| "-lstatic=${output.drop_prefix("lib").drop_suffix(".a")}")),
 		inputs: spec.inputs.concat(libraries.map(|{ built, output }| Build.artifact(built, output, "link/${output}"))),
 	})
+	_ => action
+}
+
+## Zig compiles C and C++ for build scripts, which the `cc` crate and others
+## find through these variables.
+compilers : List(Build.Env)
+compilers = [
+	{ name: "CC", value: compiler("cc") },
+	{ name: "CXX", value: compiler("c++") },
+	{ name: "AR", value: compiler("ar") },
+	{ name: "CXXSTDLIB", value: cxx_library },
+]
+
+compiler : Str -> Str
+compiler = |name| Build.input_path("build/tools/${name}")
+
+## Zig names the target in its own way, and refuses the name that Rust uses. It
+## would also add checks to unoptimized C that need a library, and debug
+## information that nobody asked for, which makes SQLite nine times as large.
+## Rust links programs that can load anywhere, so their C must allow it.
+compiler_files : List(Build.Input)
+compiler_files = ["cc", "c++"].map(
+	|name| Build.text(
+		Str.join_with(
+			[
+				"#!/bin/sh",
+				"debug=-g0",
+				"for arg do",
+				"  shift",
+				"  case \$arg in --target=*) continue ;; -g*) debug= ;; esac",
+				"  set -- \"\$@\" \"\$arg\"",
+				"done",
+				"exec /zig ${name} -target x86_64-linux-musl -fPIC -fno-sanitize=undefined \$debug \"\$@\"",
+				"",
+			],
+			"\n",
+		),
+		"build/tools/${name}",
+	),
+).append(Build.text("#!/bin/sh\nexec /zig ar \"\$@\"\n", "build/tools/ar"))
+
+## The C++ standard library that Zig supplies, with all that it needs in one
+## archive, for crates whose scripts compile C++.
+cxx_library = "c++"
+
+standard_cxx : Build(Build.Built)
+standard_cxx = Build.task(
+	"//cargo:libc++",
+	"cargo",
+	Run({
+		toolchain,
+		argv: [
+			"/bin/sh",
+			"-ec",
+			Str.join_with(
+				[
+					"/zig c++ -target x86_64-linux-musl -O2 -s main.cc -o /tmp/main",
+					"cd /tmp/.cache/zig/o",
+					"printf 'create /tmp/out/libc++.a\\naddlib %s\\naddlib %s\\nsave\\nend\\n' */libc++.a */libc++abi.a | /zig ar -M",
+				],
+				"\n",
+			),
+		],
+		env: script_env,
+		inputs: [Build.text("#include <iostream>\nint main() { std::cout << 1; }\n", "main.cc")],
+		outputs: [Build.output("libc++.a", "libc++.a")],
+	}),
+)
+
+with_cxx : Build.Action, Build.Built -> Build.Action
+with_cxx = |action, built| match action {
+	Run(spec) => Run({ ..spec, argv: spec.argv.append("-Lnative=cxx"), inputs: spec.inputs.append(Build.artifact(built, "libc++.a", "cxx/libc++.a")) })
 	_ => action
 }
 
@@ -511,12 +588,22 @@ run_script = |cfg, crate, program, runs, told| {
 			(told.get(i).map_ok(|{ metadata, .. }| metadata) ?? []).map(|{ name, value }| { name: "${prefix}${env_name(name)}", value })
 		},
 	).join()
+	# Such a value may name a file that the other package came with, as cxx's
+	# header does, and not one that its script wrote.
+	named = runs.map_with_index(
+		|run, i| {
+			own = Build.input_path(run.directory)
+			written = Build.input_path(script_directory(run))
+			tells = (told.get(i).map_ok(|{ metadata, .. }| metadata) ?? []).any(|{ value, .. }| value.replace_each(written, "").contains(own))
+			if (tells) run.sources.drop_if(|source| crate.sources.contains(source)) else []
+		},
+	).join()
 	RunIn({
 		directory: crate.directory,
 		stdout: "directives",
 		toolchain,
-		argv: [Build.input_path("build/${program.output}")],
-		env: tool_env.concat(package_env(crate)).concat([
+		argv: ["/bin/sh", "-c", resolving_links, Build.input_path("build/${program.output}")],
+		env: script_env.concat(package_env(crate)).concat(compilers).concat([
 			{ name: "OUT_DIR", value: Build.input_path(out) },
 			{ name: "TARGET", value: triple },
 			{ name: "HOST", value: triple },
@@ -528,10 +615,27 @@ run_script = |cfg, crate, program, runs, told| {
 			{ name: "RUSTDOC", value: "rustdoc" },
 			{ name: "CARGO_ENCODED_RUSTFLAGS", value: "-C\u(1f)${linker}" },
 		]).concat(links).concat(cfg).concat(crate.unit.features.map(|feature| { name: "CARGO_FEATURE_${env_name(feature)}", value: "1" })).concat(passed),
-		inputs: crate.sources.append(Artifact({ producer: program.task, output: program.output, path: "build/${program.output}", overlay: Bool.False })).concat(script_outputs(runs)),
+		inputs: crate.sources.append(Artifact({ producer: program.task, output: program.output, path: "build/${program.output}", overlay: Bool.False })).concat(named).concat(compiler_files).concat(script_outputs(runs)),
 		outputs: [Build.mounted("out", out)],
 	})
 }
+
+## Runs a build script, then replaces the links in OUT_DIR with what they name.
+## cxx links to headers in packages that later actions do not see. A link that
+## leads nowhere, or to a directory that holds the link, leaves nothing.
+resolving_links : Str
+resolving_links = Str.join_with(
+	[
+		"\"\$0\" || exit",
+		"find \"\$OUT_DIR\" -type l | while IFS= read -r link; do",
+		"  real=\$(readlink -f \"\$link\")",
+		"  rm \"\$link\" || exit",
+		"  case \$link in \"\${real%/}\"/*) continue ;; esac",
+		"  [ ! -e \"\$real\" ] || cp -rL \"\$real\" \"\$link\" || exit",
+		"done",
+	],
+	"\n",
+)
 
 env_name : Str -> Str
 env_name = |name| name.with_ascii_uppercased().replace_each("-", "_")
