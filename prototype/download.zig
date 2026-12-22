@@ -159,10 +159,14 @@ pub const Download = struct {
         try log.print("unpacked {s}: {s}\n", .{ self.path, tree });
     }
 
-    /// The unpacked entries that had the execute bit, which only Windows needs.
-    pub fn executables(self: Download, io: std.Io, a: Allocator) ![]const Str {
-        if (builtin.os.tag != .windows or self.unpack == null) return &.{};
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}.exec", .{try self.sourcePath(a)}), a, .limited(16 * 1024 * 1024));
+    /// The entries of the tree unpacked at `path` that had the execute bit,
+    /// which only Windows needs. A file has none.
+    pub fn executables(io: std.Io, a: Allocator, path: Str) ![]const Str {
+        if (builtin.os.tag != .windows) return &.{};
+        const text = std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}.exec", .{path}), a, .limited(16 * 1024 * 1024)) catch |err| {
+            if (err == error.FileNotFound) return &.{};
+            return err;
+        };
         var names: std.ArrayList(Str) = .empty;
         var lines = std.mem.tokenizeScalar(u8, text, '\n');
         while (lines.next()) |line| try names.append(a, line);

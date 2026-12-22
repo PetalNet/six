@@ -131,9 +131,9 @@ lower = |path, task| {
 				action: run(
 					{
 						toolchain: "bootstrap.lock",
-						argv: [Build.input_path("six-configure"), "--expand"].concat(whole.map(|{ name, .. }| name)),
+						argv: [Build.input_path("six-configure"), "--expand", Build.output_path("graph.json")],
 						env: [],
-						inputs: [Build.source(".out/six-configure", "six-configure")].concat(data),
+						inputs: [Build.source(".out/six-configure", "six-configure")].concat(whole.map_with_index(|{ name, .. }, i| Build.text(name, "names/${i.to_str()}"))).concat(data),
 						outputs: [Build.output("graph.json", "graph.json")],
 					},
 					"",

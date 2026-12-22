@@ -529,8 +529,8 @@ fn parseIndex(a: std.mem.Allocator, index: []const u8, oid: usize, prefix: []con
 }
 
 /// Windows records no execute bit: a file git tracks takes git's mode, and
-/// any other file that starts with `#!`, such as a generated script, counts
-/// as executable.
+/// any other script that starts with `#!` or linked Linux program counts as
+/// executable.
 fn windowsExecutable(io: std.Io, dir: std.Io.Dir, basename: []const u8, path: []const u8) bool {
     if (tracked) |modes| {
         var key: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -540,16 +540,18 @@ fn windowsExecutable(io: std.Io, dir: std.Io.Dir, basename: []const u8, path: []
             if (modes.get(key[0..path.len])) |exec| return exec;
         }
     }
-    return script(io, dir, basename);
+    return runnable(io, dir, basename);
 }
 
-fn script(io: std.Io, dir: std.Io.Dir, path: []const u8) bool {
+fn runnable(io: std.Io, dir: std.Io.Dir, path: []const u8) bool {
     if (!windows) return false;
     const file = dir.openFile(io, path, .{}) catch return false;
     defer file.close(io);
-    var head: [2]u8 = undefined;
+    var head: [18]u8 = undefined;
     const n = file.readPositionalAll(io, &head, 0) catch return false;
-    return n == 2 and std.mem.eql(u8, &head, "#!");
+    if (std.mem.startsWith(u8, head[0..n], "#!")) return true;
+    // ET_EXEC or ET_DYN: linkers mark both executable, but not object files.
+    return n == head.len and std.mem.startsWith(u8, &head, "\x7fELF") and (head[16] == 2 or head[16] == 3) and head[17] == 0;
 }
 
 /// An artifact or source: one regular file, or a directory of them. Only the
@@ -889,6 +891,9 @@ fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer
 /// the tree lives in the WSL2 user's cache, where actions run.
 pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, offline: bool) !void {
     try checkPath(lock);
+    // Actions share the provisioner's log and its links in the workspace.
+    provisioning.lockUncancelable(io);
+    defer provisioning.unlock(io);
     const cwd = std.Io.Dir.cwd();
     const bytes = try cwd.readFileAlloc(io, lock, allocator, .limited(2048));
     var digest: [32]u8 = undefined;
@@ -898,7 +903,9 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
         if (host != default_target) return error.ToolchainNeedsWindowsHost;
         return provisionNative(io, allocator, log, lock, bytes, complete[0 .. complete.len - "/.complete".len], offline);
     }
-    if (!windows) if (cwd.access(io, complete, .{})) |_| return else |_| {};
+    if (windows) {
+        for (provisioned.items) |done| if (std.mem.eql(u8, &done, &digest)) return;
+    } else if (cwd.access(io, complete, .{})) |_| return else |_| {}
     var argv: std.ArrayList([]const u8) = .empty;
     if (windows) try argv.appendSlice(allocator, &.{
         try systemTool(allocator, "wsl"), "--cd", try std.process.currentPathAlloc(io, allocator), "--exec",
@@ -926,8 +933,11 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
         try log.writeAll(text);
     } else |_| {}
     if (term != .exited or term.exited != 0) return error.ToolchainUnavailable;
-    if (!windows) try cwd.access(io, complete, .{});
+    if (windows) try provisioned.append(std.heap.page_allocator, digest) else try cwd.access(io, complete, .{});
 }
+
+/// Locks whose toolchains this process already found in WSL.
+var provisioned: std.ArrayList([32]u8) = .empty;
 
 var provisioning: std.Io.Mutex = .init;
 
@@ -949,7 +959,10 @@ fn keepLock(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []const u8
 /// `-aarch64` sibling, such as node-aarch64.lock. The workspace's own lock comes
 /// first, then Six's lock of that name, so a plan can use Six's libraries
 /// without copying their locks. A plan can also give the lock's text itself.
-pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, path: []const u8) ![]const u8 {
+///
+/// A plan's tasks on Windows itself use Six's Windows Zig for `bootstrap.lock`.
+pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, named: []const u8, host: []const u8) ![]const u8 {
+    const path = if (windows and std.mem.eql(u8, host, @tagName(default_target)) and std.mem.eql(u8, named, "bootstrap.lock")) @tagName(default_target) ++ ".lock" else named;
     if (std.mem.findScalar(u8, path, '\n') != null) {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(path, &digest, .{});
@@ -969,9 +982,9 @@ pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, path
         return found;
     }
     const own = if (builtin.cpu.arch == .aarch64)
-        .{ "bootstrap-aarch64.lock", "node-aarch64.lock", "node-glibc-aarch64.lock" }
+        .{ "bootstrap-aarch64.lock", "node-aarch64.lock", "node-glibc-aarch64.lock", "windows-aarch64.lock" }
     else
-        .{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock" };
+        .{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock", "windows-x86_64.lock" };
     inline for (own) |name| if (std.mem.eql(u8, sibling, name)) return keepLock(io, a, name[0 .. name.len - ".lock".len], @embedFile(name));
     try log.print("missing toolchain lock {s}\n", .{sibling});
     return error.FileNotFound;
@@ -1010,12 +1023,12 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         // A path inside an archive keys on its own bytes, not the archive's.
         if (!std.mem.eql(u8, input.output.?, "source")) continue;
         if (input.overlay) return error.InvalidInput;
-        input.* = .{ .path = input.path, .source = built.path, .digest = digest };
+        input.* = .{ .path = input.path, .source = built.path, .digest = digest, .executables = try download.Download.executables(io, allocator, built.path) };
     }
     action.inputs = inputs_built;
 
     if (action.argv.len == 0 or action.outputs.len == 0) return error.InvalidAction;
-    const lock = try toolchainLock(io, allocator, log, action.toolchain);
+    const lock = try toolchainLock(io, allocator, log, action.toolchain, task.host);
     const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, lock, allocator, .limited(2048));
     var toolchain_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(toolchain, &toolchain_digest, .{});
@@ -1023,16 +1036,15 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{base});
     // A Windows host lock runs natively on that host; any other in bubblewrap.
     const lock_host = try lockHost(toolchain);
+    if (windows and lock_host == null and !std.mem.eql(u8, task.host, native)) {
+        try log.print("{s} pins Linux tools for {s}; set SIX_WINDOWS_ACTIONS=wsl to run this plan in WSL2\n", .{ lock, task.name });
+        return error.ToolchainNeedsLinuxHost;
+    }
     const expected = if (lock_host) |platform| @tagName(platform) else native;
     if (!std.mem.eql(u8, task.build, expected) or !std.mem.eql(u8, task.host, expected) or
         std.meta.stringToEnum(Platform, task.target) == null or (lock_host != null and lock_host != default_target))
         return error.UnsupportedPlatform;
-    if (!windows or lock_host != null) {
-        // Actions share the provisioner's log and its links in the workspace.
-        provisioning.lockUncancelable(io);
-        defer provisioning.unlock(io);
-        try provision(io, allocator, log, lock, false);
-    }
+    if (!windows or lock_host != null) try provision(io, allocator, log, lock, false);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashBytes(&hash, "six-action-v5"); // file or tree inputs: writable private copies keeping the execute bit
     // Exclusions only shape the trees hashed below, so leave them out: a
@@ -1212,6 +1224,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try std.Io.Dir.cwd().deleteTree(io, work);
     try std.Io.Dir.cwd().createDirPath(io, work);
     if (lock_host != null) return runNative(io, allocator, log, stats, task, action, trees, contents, work, store, rootfs);
+    // Starting WSL is slow, so only an action that runs there looks.
+    if (windows) try provision(io, allocator, log, lock, false);
     const root = try std.process.currentPathAlloc(io, allocator);
     const output_dir = if (windows) work else try std.fs.path.join(allocator, &.{ root, work });
     const toolchain_root = if (windows) rootfs else try std.fs.path.join(allocator, &.{ root, rootfs });
@@ -1607,7 +1621,8 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     };
     const argv = try allocator.alloc([]const u8, action.argv.len);
     for (argv, action.argv) |*mapped, arg| mapped.* = try places.arg(allocator, arg);
-    if (std.mem.startsWith(u8, action.argv[0], "/") and std.fs.path.extension(argv[0]).len == 0)
+    // The toolchain's own programs; a program among the inputs has its full name.
+    if (std.mem.startsWith(u8, action.argv[0], "/") and !std.mem.startsWith(u8, action.argv[0], "/tmp/work/") and std.fs.path.extension(argv[0]).len == 0)
         argv[0] = try std.mem.concat(allocator, u8, &.{ argv[0], ".exe" });
     // A private profile: Windows programs expect these variables.
     var env = std.process.Environ.Map.init(allocator);

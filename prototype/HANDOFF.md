@@ -92,8 +92,8 @@ and generated recursive teardown handles nested/shared ownership.
 Following the [June 30 Zig devlog](https://ziglang.org/devlog/2026/#2026-06-30)'s
 configurer/maker split (borrowed for process separation, not as a hermeticity
 claim), `.out/six` is the executor and entry point. Each `six build` compiles
-`plan.roc` into `.out/six-configure`, runs it, and reads the plan from an
-inherited pipe; there is no in-process build path. `six serve` keeps one
+`plan.roc` into `.out/six-configure`, runs it, and reads the plan that it
+writes to `.out/plan.json`; there is no in-process build path. `six serve` keeps one
 executor alive across builds and retains the last accepted plan; without a
 server, `six build` is a one-shot executor. An exclusive `.out/executor.lock`
 serializes executors on the store. The README describes the protocol, recovery

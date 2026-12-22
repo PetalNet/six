@@ -1,7 +1,8 @@
 // Zig host for the six Roc platform: the configurer. The executor (`six`)
-// compiles and runs it, then reads the plan from the pipe it was handed.
+// compiles and runs it, then reads the plan from the file it named.
 // Generated glue owns the ABI layouts.
 const std = @import("std");
+const builtin = @import("builtin");
 const abi = @import(".out/roc_platform_abi.zig");
 const engine = @import("engine.zig");
 
@@ -110,9 +111,9 @@ fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]const engine.Ta
     for (values.items(), tasks) |value, *task| task.* = .{
         .name = try copyString(value.name),
         .group = try copyString(value.group),
-        .build = engine.native,
-        .host = engine.native,
-        .target = engine.native,
+        .build = @tagName(engine.default_target),
+        .host = @tagName(engine.default_target),
+        .target = @tagName(engine.default_target),
         .deps = try copyStrings(value.deps),
         .action = try copyAction(value.action),
         .chooses = value.chooses,
@@ -123,9 +124,8 @@ fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]const engine.Ta
     return tasks;
 }
 
-// The host, not the app, serializes its Zig-owned copies: the plan onto the
-// executor's private pipe, or a chosen graph into the action's output.
-// stdout and stderr stay human-facing.
+// The host, not the app, serializes its Zig-owned copies: the plan, or a
+// chosen graph. stdout and stderr stay human-facing.
 fn write(graph: abi.HostConfigureArgs) !void {
     const tasks = try copyTasks(graph.tasks);
     var buffer: [4096]u8 = undefined;
@@ -188,54 +188,45 @@ export fn roc_crashed(bytes: [*]const u8, len: usize) callconv(.c) void {
     abi.DefaultHandlers.rocCrashed(roc_host, bytes, len);
 }
 
-/// `--expand NAME...` runs inside an action, with the data in `data/INDEX`.
-fn readTrail(io: std.Io, allocator: std.mem.Allocator, args: []const [*:0]u8) !Trail {
-    const names = try allocator.alloc([]const u8, args.len);
-    for (names, args) |*name, arg| name.* = std.mem.span(arg);
-    var data: std.ArrayList([]const u8) = .empty;
+/// The texts in `KIND/0`, `KIND/1` and so on.
+fn readTexts(io: std.Io, allocator: std.mem.Allocator, kind: []const u8) ![]const []const u8 {
+    var texts: std.ArrayList([]const u8) = .empty;
     while (true) {
-        const path = try std.fmt.allocPrint(allocator, "data/{d}", .{data.items.len});
+        const path = try std.fmt.allocPrint(allocator, "{s}/{d}", .{ kind, texts.items.len });
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024)) catch |err| {
-            if (err == error.FileNotFound) break;
+            if (err == error.FileNotFound) return texts.items;
             return err;
         };
         // Roc strings must be UTF-8.
         if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
-        try data.append(allocator, bytes);
+        try texts.append(allocator, bytes);
     }
-    return .{ .names = names, .data = data.items };
 }
 
-fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
-    const args = argv[0..@intCast(argc)];
-    const expand = args.len >= 3 and std.mem.eql(u8, std.mem.span(args[1]), "--expand");
-    const fd = if (args.len == 3 and std.mem.eql(u8, std.mem.span(args[1]), "--plan-fd"))
-        std.fmt.parseInt(std.posix.fd_t, std.mem.span(args[2]), 10) catch null
-    else
-        null;
-    if (!expand and (fd == null or fd.? <= 2)) {
+/// `six-configure FILE` writes the plan to FILE. An action runs
+/// `six-configure --expand FILE` for the graph that choices lead to: `names`
+/// holds their names, and `data` all that they read.
+fn run(process_args: std.process.Args) !c_int {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const args = try process_args.toSlice(allocator);
+    const expand = args.len == 3 and std.mem.eql(u8, args[1], "--expand");
+    if (args.len != 2 and !expand) {
         std.debug.print("six-configure is run by the executor; use `.out/six build [GROUP]`\n", .{});
         return 2;
     }
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    var io = std.Io.Threaded.init(arena.allocator(), .{ .async_limit = .nothing });
-    defer io.deinit();
-    const trail: Trail = if (expand) readTrail(io.io(), arena.allocator(), args[2..]) catch |err| {
-        std.debug.print("six-configure: cannot read the data that chooses tasks: {s}\n", .{@errorName(err)});
-        return 1;
-    } else .{};
-    const out: std.Io.File = if (fd) |handle| .{ .handle = handle, .flags = .{ .nonblocking = false } } else std.Io.Dir.cwd().createFile(io.io(), "/tmp/out/graph.json", .{}) catch |err| {
-        std.debug.print("six-configure: {s}\n", .{@errorName(err)});
-        return 1;
-    };
+    var threaded = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const trail: Trail = if (expand) .{ .names = try readTexts(io, allocator, "names"), .data = try readTexts(io, allocator, "data") } else .{};
     var ctx = Context{
-        .io = io.io(),
-        .allocator = arena.allocator(),
-        .out = out,
+        .io = io,
+        .allocator = allocator,
+        .out = try std.Io.Dir.cwd().createFile(io, args[args.len - 1], .{}),
         .trail = trail,
     };
-    defer out.close(ctx.io);
+    defer ctx.out.close(io);
     context = &ctx;
     var roc_gpa: std.heap.DebugAllocator(.{}) = .init;
     var roc_env = abi.RocEnv{ .allocator = roc_gpa.allocator(), .roc_io = abi.RocIo.default() };
@@ -246,6 +237,26 @@ fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
     return code;
 }
 
+fn start(args: std.process.Args) c_int {
+    return run(args) catch |err| {
+        std.debug.print("six-configure: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+}
+
+fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
+    return start(.{ .vector = argv[0..@intCast(argc)] });
+}
+
+/// Windows programs start without a C runtime, so nothing calls `main`.
+fn mainCRTStartup() callconv(.winapi) noreturn {
+    const line = std.os.windows.peb().ProcessParameters.CommandLine;
+    std.process.exit(@truncate(@as(c_uint, @bitCast(start(.{ .vector = line.slice() })))));
+}
+
 comptime {
-    @export(&main, .{ .name = "main" });
+    if (builtin.os.tag == .windows)
+        @export(&mainCRTStartup, .{ .name = "mainCRTStartup" })
+    else
+        @export(&main, .{ .name = "main" });
 }

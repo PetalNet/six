@@ -169,6 +169,25 @@ the workspace has one, and WSL2 otherwise. Set `SIX_WINDOWS_ACTIONS=wsl` to
 run those recipes in bubblewrap under WSL2 anyway, for full isolation and the
 same action keys as Linux; `native` is the default.
 
+### Roc plans run on Windows too
+
+`six build` and `six pin` read a repository's `plan.roc` on x86-64 Windows, with the
+[platform that Six writes](#any-repository-can-have-a-plan) to `.out/platform`. The
+whole plan runs in one place:
+
+- Natively, by default. Windows' own Roc compiles the plan, its choices run as native
+  actions, and `bootstrap.lock` means Six's native Zig lock, or the workspace's
+  `windows-x86_64.lock`. A task whose lock pins Linux tools, such as `toolchain.lock`
+  or `node.lock`, fails with `ToolchainNeedsLinuxHost`.
+- In WSL2, with `SIX_WINDOWS_ACTIONS=wsl`. Linux Roc compiles the plan there, and
+  each action runs in bubblewrap with the key it has on Linux, apart from the choices.
+
+A task runs a program among its inputs by its full name, such as
+`/tmp/work/tool.exe`. `Zig.roc` builds for Linux in both modes, while `Package.resolve`
+takes a `target`, such as `x86_64-windows-gnu`. Outputs that keep links, which
+`Pnpm.roc` needs, fail with `TreeOutputUnsupported`. This checkout's own plan builds
+only on Linux.
+
 ## Run the package CLI on Windows with WSL2
 
 `six.exe` manages the workspace, lockfile and cache on Windows. It uses
@@ -176,8 +195,8 @@ Windows system curl for downloads. On a cache miss it runs the scanner or
 compiler inside bubblewrap in the default WSL2 distribution. There is no
 unsandboxed fallback. A root recipe with a `{target}` argument builds for
 Windows by default. A recipe without one, such as a Node build, produces the
-same Linux output as on Linux and shares its cache entries. Roc plans and the
-server require Linux.
+same Linux output as on Linux and shares its cache entries. The server requires
+Linux.
 
 A Windows drive records no execute bits, and WSL may report its files as
 0644, so Six marks files executable inside the sandbox itself: entries a
@@ -196,26 +215,23 @@ them from a tar into its own `/tmp`.
 Use a local drive accessible to WSL2. In the default distribution, install
 the Linux prerequisites above and enable unprivileged user namespaces for
 `/usr/bin/bwrap`. `six.exe` assembles missing toolchains in the WSL user's
-cache, as on Linux. To build `six.exe`, run this from `prototype/` on that drive:
+cache, as on Linux. To build `.out/six.exe`, run `bash windows.sh` from `prototype/`
+on that drive, or on Linux. It builds for this machine's CPU; name `x86_64` or
+`aarch64` for another. ARM64 Windows needs ARM64 WSL2.
 
-```sh
-bash provision.sh --cache
-tools="${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains/$(sha256sum bootstrap.lock | cut -d ' ' -f 1)/root"
-mkdir -p .out
-"$tools/zig" build-exe executor.zig -target x86_64-windows-gnu -O ReleaseSafe -fstrip -femit-bin=.out/six.exe
-```
-
-For ARM64 Windows with ARM64 WSL2, use `bootstrap-aarch64.lock` and
-`aarch64-windows-gnu`. From PowerShell in `prototype/`, run:
+From PowerShell in `prototype/`, run:
 
 ```powershell
 .\check-windows.cmd
+.\check-windows.cmd wsl
 .\.out\six.exe package --locked
 .\.out\six.exe package --frozen
 ```
 
 The check creates a temporary workspace, builds from its member directory,
-checks the cache hit and runs the executable. The package commands build
+checks the cache hit and runs the executable. It then does the same with a
+[Roc plan](examples/windows/plan.roc). With `wsl`, both run their actions in WSL2,
+and without it, natively. The package commands build
 the dynamic example. Keep the WSL toolchains in place and use one host
 per workspace: the Windows and Linux store locks are independent.
 
@@ -539,8 +555,8 @@ optimization, a git dependency or another registry.
 
 A function cannot leave the program that defines it, so each choice becomes an
 ordinary action that runs the configurer itself in the sandbox, as
-`six-configure --expand NAME...`, with the data mounted as inputs. It replays
-only the choices that lead to NAME and writes the chosen graph as `graph.json`.
+`six-configure --expand`, with the names of the choices and their data mounted as
+inputs. It replays only those choices and writes the chosen graph as `graph.json`.
 A target that reads again after its first choice continues as `NAME#2`. The
 action's key covers the configurer and the data. Editing `plan.roc` therefore
 repeats the choices, which take milliseconds, while the tasks they choose keep
@@ -879,7 +895,7 @@ installs toolchains outside the sandbox. Its `downloads` need `with_origins`. An
 `Index` source is a JSON list of descriptions, like a [pinned
 registry](#resolve-packages-from-a-pinned-registry). `links` and `tasks` work only
 with the `six package` and `six run` commands, which also remain the way to build
-packages on Windows and RISC-V, where Roc plans do not run.
+packages natively on ARM64 Windows and on RISC-V, where Roc does not run.
 
 ### A plan can pin what no lockfile hashes
 
@@ -931,10 +947,9 @@ Roc allocator checks for leaks on every configuration.
 Following the configurer/maker split from the
 [June 30 Zig devlog](https://ziglang.org/devlog/2026/#2026-06-30), every build
 goes through the [executor](executor.zig). It verifies the installed link inputs,
-runs the pinned `roc build` on `plan.roc`, then runs `.out/six-configure`, passing the number of an inherited pipe
-descriptor, much as Zig passes `ZIG_PROGRESS` to children. The configurer
-writes the host's Zig-owned copies of the plan to that pipe, copied before the
-Roc values are released; the Roc app never encodes anything, and the
+runs the pinned `roc build` on `plan.roc`, then runs `.out/six-configure .out/plan.json`.
+The configurer writes the host's Zig-owned copies of the plan to that file, copied
+before the Roc values are released; the Roc app never encodes anything, and the
 configurer's stdout and stderr stay human-facing, forwarded with Roc's
 diagnostics from `.out/configure.log`. Configuration runs on the host with the
 executor's environment, like running `roc` directly; only actions are sandboxed.

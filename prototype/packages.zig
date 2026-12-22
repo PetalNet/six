@@ -178,7 +178,7 @@ const Package = struct {
             for (self.manifest.downloads) |download| {
                 if (!covers(source, download.path)) continue;
                 pinned = pinned or std.mem.eql(u8, download.path, source);
-                try inputs.append(a, .{ .path = download.path, .source = try download.sourcePath(a), .digest = try download.identity(a), .executables = try download.executables(io, a) });
+                try inputs.append(a, .{ .path = download.path, .source = try download.sourcePath(a), .digest = try download.identity(a), .executables = try Download.executables(io, a, try download.sourcePath(a)) });
             }
             for (self.manifest.links) |link| {
                 if (!covers(source, link.path)) continue;
@@ -202,7 +202,7 @@ const Package = struct {
             try inputs.append(a, .{ .path = try std.fmt.allocPrint(a, "deps/{s}", .{name}), .producer = id, .output = "result" });
         }
         const toolchain = if (!std.mem.eql(u8, recipe.toolchain, "bootstrap.lock"))
-            try engine.toolchainLock(io, a, log, recipe.toolchain)
+            try engine.toolchainLock(io, a, log, recipe.toolchain, engine.native)
         else if (builtin.os.tag == .windows and !use_wsl and exists(io, windows_lock))
             windows_lock
         else

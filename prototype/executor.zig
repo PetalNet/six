@@ -1,6 +1,6 @@
 // The six executor and command-line entry point. Like Zig's maker process, it
 // owns the configurer: each build compiles plan.roc into `.out/six-configure`,
-// runs it, and reads the plan from a private pipe. `six serve` keeps one
+// runs it, and reads the plan that it writes. `six serve` keeps one
 // executor alive across builds; `six build` without a server runs one
 // executor for that build. Either way, only an executor holding
 // `.out/executor.lock` writes the action store.
@@ -16,6 +16,7 @@ const socket_path = ".out/executor.sock";
 const lock_path = ".out/executor.lock";
 const configurer_path = ".out/six-configure";
 const configure_log_path = ".out/configure.log";
+const plan_path = ".out/plan.json";
 const magic = "SXR";
 const version = "2";
 const max_group_bytes = 4096;
@@ -213,15 +214,22 @@ fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         if (!std.mem.eql(u8, line[0..64], &std.fmt.bytesToHex(digest, .lower))) return error.IncompleteInstall;
     }
-    return std.fmt.allocPrint(allocator, ".out/toolchains/{s}/root/roc", .{receipt[0..64]});
+    return std.fmt.allocPrint(allocator, ".out/toolchains/{s}/root", .{receipt[0..64]});
 }
 
 /// Writes Six's Roc platform to `.out/platform`, for a plan.roc outside this
-/// checkout that names `.out/platform/main.roc`. Returns the pinned compiler.
+/// checkout that names `.out/platform/main.roc`. Returns the directory of the
+/// pinned compiler, which for a Linux lock on Windows is relative to the WSL
+/// user's cache.
 fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
     const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc" };
     const cwd = std.Io.Dir.cwd();
-    const lock = try engine.toolchainLock(io, a, log, "bootstrap.lock");
+    const lock = if (windows and !packages.use_wsl) blk: {
+        if (arm) return error.UnsupportedRocHost;
+        try cwd.createDirPath(io, ".out/locks");
+        try cwd.writeFile(io, .{ .sub_path = ".out/locks/roc.lock", .data = @embedFile("windows-roc-x86_64.lock") });
+        break :blk ".out/locks/roc.lock";
+    } else try engine.toolchainLock(io, a, log, "bootstrap.lock", engine.native);
     try engine.provision(io, a, log, lock, false);
     const pins = try cwd.readFileAlloc(io, lock, a, .limited(2048));
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -231,78 +239,82 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
     const musl = if (arm) "arm64musl" else "x64musl";
     const host = @embedFile("platform/targets/" ++ musl ++ "/libhost.a");
     hash.update(host);
+    if (windows and !arm) inline for (windows_libraries) |name| hash.update(@embedFile("platform/targets/x64mingw/" ++ name));
     const digest = std.fmt.bytesToHex(hash.finalResult(), .lower);
-    const roc = try std.fmt.allocPrint(a, "{s}/roc", .{tools});
     const receipt = ".out/platform/.complete";
     if (cwd.readFileAlloc(io, receipt, a, .limited(64 + 1))) |text| {
-        if (std.mem.eql(u8, text, &digest)) return roc;
+        if (std.mem.eql(u8, text, &digest)) return tools;
     } else |_| {}
     try cwd.deleteTree(io, ".out/platform");
     inline for (if (arm) .{"arm64musl"} else .{ "x64musl", "x64v1musl" }) |target| {
         const dir = ".out/platform/targets/" ++ target;
         try cwd.createDirPath(io, dir);
-        for ([_][]const u8{ "rcrt1.o", "libc.a" }) |name|
+        // On Windows, `wsl_configure` links these from the toolchain in WSL.
+        if (!windows) for ([_][]const u8{ "rcrt1.o", "libc.a" }) |name|
             try cwd.copyFile(try std.fmt.allocPrint(a, "{s}/targets/{s}/{s}", .{ tools, musl, name }), cwd, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name }), io, .{});
         try cwd.writeFile(io, .{ .sub_path = dir ++ "/libhost.a", .data = host });
     }
+    if (windows and !arm) {
+        const dir = ".out/platform/targets/x64mingw";
+        try cwd.createDirPath(io, dir);
+        inline for (windows_libraries) |name| try cwd.writeFile(io, .{ .sub_path = dir ++ "/" ++ name, .data = @embedFile("platform/targets/x64mingw/" ++ name) });
+    }
     inline for (files) |name| try cwd.writeFile(io, .{ .sub_path = ".out/platform/" ++ name, .data = @embedFile("platform/" ++ name) });
     try cwd.writeFile(io, .{ .sub_path = receipt, .data = &digest });
-    return roc;
+    return tools;
 }
 
-/// Compiles plan.roc into the configurer, runs it with the write end of a
-/// pipe, and decodes the plan it sends. Configuration runs on the host like
-/// `roc build` itself; only actions are sandboxed.
+const windows_libraries = .{ "host.lib", "kernel32.lib", "ntdll.lib" };
+
+/// Compiles and runs the configurer in WSL, where its choices also run.
+const wsl_configure =
+    \\set -e
+    \\tools="${XDG_CACHE_HOME:-$HOME/.cache}/six/$1"
+    \\for target in .out/platform/targets/*musl; do
+    \\  case $target in *arm64*) from=arm64musl ;; *) from=x64musl ;; esac
+    \\  cp -- "$tools/targets/$from/rcrt1.o" "$tools/targets/$from/libc.a" "$target/"
+    \\done
+    \\"$tools/roc" build plan.roc --opt=dev "--output=$2"
+    \\exec "./$2" "$3"
+;
+
+/// Compiles plan.roc into the configurer, runs it, and decodes the plan it
+/// writes. Configuration runs on the host like `roc build` itself; only
+/// actions are sandboxed.
 fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]engine.Task {
-    const roc = if (!try exists(io, "platform/main.roc")) try installPlatform(io, allocator, log) else installedCompiler(io, allocator) catch |err| {
+    const cwd = std.Io.Dir.cwd();
+    const tools = if (!try exists(io, "platform/main.roc")) try installPlatform(io, allocator, log) else installedCompiler(io, allocator) catch |err| {
         try log.print("Invalid bootstrap installation ({s}); stop the server and run bash run.sh\n", .{@errorName(err)});
         return error.IncompleteInstall;
     };
-    const log_file = try std.Io.Dir.cwd().createFile(io, configure_log_path, .{});
-    defer log_file.close(io);
-    var compiler = try engine.spawn(io, .{
-        // The default, --opt=speed, spends seconds optimizing milliseconds of work.
-        .argv = &.{ roc, "build", "plan.roc", "--opt=dev", "--output=" ++ configurer_path },
-        .stdin = .ignore,
-        .stdout = .{ .file = log_file },
-        .stderr = .{ .file = log_file },
-    });
-    if (!succeeded(try compiler.wait(io))) {
-        try forwardLog(io, allocator, log);
-        return error.ConfigureFailed;
+    // The default, --opt=speed, spends seconds optimizing milliseconds of work.
+    const compile = [_][]const u8{ try std.fmt.allocPrint(allocator, if (windows) "{s}/roc.exe" else "{s}/roc", .{tools}), "build", "plan.roc", "--opt=dev", "--output=" ++ configurer_path };
+    const commands: []const []const []const u8 = if (windows and packages.use_wsl) &.{&.{
+        try engine.systemTool(allocator, "wsl"), "--cd",          try std.process.currentPathAlloc(io, allocator), "--exec",
+        "/bin/sh",                               "-c",            wsl_configure,                                   "six",
+        tools,                                   configurer_path, plan_path,
+    }} else &.{ if (windows) &(compile ++ .{"--target=x64mingw"}) else &compile, &.{ configurer_path, plan_path } };
+    {
+        const log_file = try cwd.createFile(io, configure_log_path, .{});
+        defer log_file.close(io);
+        for (commands) |argv| {
+            var child = engine.spawn(io, .{
+                .argv = argv,
+                .stdin = .ignore,
+                .stdout = .{ .file = log_file },
+                .stderr = .{ .file = log_file },
+            }) catch |err| {
+                if (windows and packages.use_wsl and err == error.FileNotFound) return error.WslUnavailable;
+                return err;
+            };
+            if (succeeded(try child.wait(io))) continue;
+            try forwardLog(io, allocator, log);
+            return error.ConfigureFailed;
+        }
     }
-
-    // Like ZIG_PROGRESS, the configurer inherits one pipe descriptor; only the
-    // write end crosses exec, and the executor closes its copy before reading.
-    var fds: [2]i32 = undefined;
-    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.PipeFailed;
-    const plan_pipe: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
-    defer plan_pipe.close(io);
-    var write_end: ?std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
-    defer if (write_end) |file| file.close(io);
-    if (linux.errno(linux.fcntl(fds[1], linux.F.SETFD, 0)) != .SUCCESS) return error.PipeFailed;
-    const fd_arg = try std.fmt.allocPrint(allocator, "{d}", .{fds[1]});
-    var configurer = try engine.spawn(io, .{
-        .argv = &.{ configurer_path, "--plan-fd", fd_arg },
-        .stdin = .ignore,
-        .stdout = .{ .file = log_file },
-        .stderr = .{ .file = log_file },
-    });
-    write_end.?.close(io);
-    write_end = null;
-    var buffer: [4096]u8 = undefined;
-    var reader = plan_pipe.readerStreaming(io, &buffer);
-    const payload = reader.interface.allocRemaining(allocator, .limited(max_plan_bytes)) catch |err| {
-        // Waiting without draining can deadlock a writer stuck on a full pipe.
-        _ = linux.kill(configurer.id.?, .KILL);
-        _ = try configurer.wait(io);
-        try forwardLog(io, allocator, log);
-        return err;
-    };
-    const ok = succeeded(try configurer.wait(io));
     try forwardLog(io, allocator, log);
-    if (!ok) return error.ConfigureFailed;
-    return std.json.parseFromSliceLeaky([]engine.Task, allocator, payload, .{ .allocate = .alloc_always });
+    const plan = try cwd.readFileAlloc(io, plan_path, allocator, .limited(max_plan_bytes));
+    return std.json.parseFromSliceLeaky([]engine.Task, allocator, plan, .{ .allocate = .alloc_always });
 }
 
 /// Configures and validates a replacement plan before swapping it in; a
@@ -365,7 +377,12 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build, .pin => {
-            if (windows or comptime !(std.mem.eql(u8, engine.native, "linux-x86_64") or arm)) return error.UnsupportedRocHost;
+            if (comptime !(std.mem.eql(u8, engine.native, "linux-x86_64") or arm)) return error.UnsupportedRocHost;
+            if (windows) {
+                // This checkout's own plan needs what run.sh installs on Linux.
+                if (try exists(io, "platform/main.roc")) return error.UnsupportedRocHost;
+                try engine.loadTracked(io, scratch);
+            }
             // Plans read their pins, so even a first run needs the file.
             if (kind == .pin) {
                 const file = group[0 .. std.mem.findScalar(u8, group, '\n') orelse return error.BadRequest];

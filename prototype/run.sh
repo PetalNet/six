@@ -69,8 +69,8 @@ bootstrap() (
     cp -T "$seed"/.out/store/*/"$name" "$seed/$name"
   done
   (cd "$seed" && sha256sum six six-configure libhost.a host.o roc_platform_abi.zig) >"$seed/stage1.sha256"
-  "$seed/six-configure" --plan-fd 3 3>"$seed/plan.json"
-  "$seed/.out/six-configure" --plan-fd 3 3>"$seed/seed.json"
+  "$seed/six-configure" "$seed/plan.json"
+  "$seed/.out/six-configure" "$seed/seed.json"
   cmp "$seed/seed.json" "$seed/plan.json"
   for arch in x64musl x64v1musl; do
     cp "$seed/libhost.a" "$seed/platform/targets/$arch/"
