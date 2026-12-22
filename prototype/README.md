@@ -23,6 +23,7 @@ bash prototype/run.sh internal # run just the generator
 bash prototype/run.sh test     # run the demo and verify its output
 bash prototype/run.sh docs     # generate a Markdown usage example from the demo
 bash prototype/run.sh crates   # compile a Cargo workspace, one cached action per crate
+bash prototype/run.sh packages # choose and build Six packages with the Roc library
 bash prototype/run.sh interop  # link Zig into a Rust program, and Rust into a Zig program
 bash prototype/run.sh probe    # expected failure: undeclared private.txt
 cargo install --path prototype/demo --root /tmp/six-demo-install --offline
@@ -798,6 +799,73 @@ Tests and `flutter build web` need nothing else, and work with Flutter 3.47 and 
 Android and Linux desktop builds need compilers that Six does not supply. The [plan
 for legacy_checks](examples/repositories/legacy_checks/plan.roc) analyzes and tests a
 workspace of packages for Flutter.
+
+### A plan can use Six packages, from here or another project
+
+[`Package.resolve`](platform/Package.roc) reads the [package
+descriptions](#workspace-and-package-contracts) in `six.json` files, chooses a
+release of each package, and builds them as cached actions. This plan takes one
+package from its own repository, whose dependencies come from another Six project:
+
+```roc
+resolved = Package.resolve({
+	name: "//packages",
+	sources: [
+		Local(""),
+		Project({ namespace: "acme/tools", url: "https://codeload.github.com/acme/tools/tar.gz/COMMIT", directory: "" }),
+	],
+	needs: [Package.require("app", "^1.0.0"), Package.require("acme/tools/parser", "^2.1.0")],
+	pins: "six.pins",
+	target: "x86_64-linux-musl",
+})
+
+plan = [Build.target({ name: "//app", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "app")))]
+```
+
+`six build packages` does this for the [packages](packages) of this checkout.
+
+The plan gives each project a namespace, and a project's packages find each other
+there by their plain names. A `hello` in another project therefore never stands in
+for a local `hello`. A local `six.json` names a package from elsewhere in full, as in
+`"acme/tools/parser"`, and finds it at `deps/acme/tools/parser`. A package
+cannot bring in a project that the plan does not list.
+
+The library keeps four things apart:
+
+- A requirement says which versions would do: `1.2.3` or `^1.2.3`.
+- A package URL says which release was chosen, such as
+  `pkg:six/acme/tools/parser@2.1.4`. `releases` lists them. Six defines this
+  type, which the package URL standard does not have yet.
+- A source says where files come from. `six pin six.pins` records the SHA-256 of each
+  archive and index.
+- An action's key says whether a result can be reused. It covers the package's own
+  files and not the archive that they came in, so a new commit rebuilds only the
+  packages that it changed.
+
+The choice depends only on the plan and on pinned or local files, so there is no
+lockfile. Changing a commit in the plan is how to update.
+
+[`PubGrub.solve`](platform/PubGrub.roc) makes the choice. Unlike `six package`, it
+picks one release of each package for the whole plan, the newest that fit together.
+If none do, it says why:
+
+```text
+Because b needs c ^2.0.0 and a needs c ^1.0.0, b and a cannot be used together.
+Because the plan needs a ^1.0.0, b and the plan cannot be used together.
+Because the plan needs b ^1.0.0, the plan's requirements cannot be met.
+```
+
+A `discover` recipe can find more requirements. Six builds what the recipe needs, runs
+it, and chooses again, until nothing is left to discover. Only then do the other
+packages build, since a later discovery could change which release they use. A chain
+of packages in which each is discovered by the last can be about 60 long.
+
+A package from another project must use a toolchain that Six carries, because Six
+installs toolchains outside the sandbox. Its `downloads` need `with_origins`. An
+`Index` source is a JSON list of descriptions, like a [pinned
+registry](#resolve-packages-from-a-pinned-registry). `links` and `tasks` work only
+with the `six package` and `six run` commands, which also remain the way to build
+packages on Windows and RISC-V, where Roc plans do not run.
 
 ### A plan can pin what no lockfile hashes
 

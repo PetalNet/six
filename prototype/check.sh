@@ -8,6 +8,7 @@ bash provision.sh node.lock node-glibc.lock
 .out/zig fmt --check *.zig
 .out/roc fmt --check plan.roc platform/*.roc
 .out/roc check plan.roc
+.out/roc test platform/PubGrub.roc
 python3 test_cli.py
 
 install=$(mktemp -d .out/native.XXXXXX)

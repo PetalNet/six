@@ -219,7 +219,7 @@ fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
 /// Writes Six's Roc platform to `.out/platform`, for a plan.roc outside this
 /// checkout that names `.out/platform/main.roc`. Returns the pinned compiler.
 fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
-    const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Pnpm.roc", "Pub.roc", "Zig.roc" };
+    const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc" };
     const cwd = std.Io.Dir.cwd();
     const lock = try engine.toolchainLock(io, a, log, "bootstrap.lock");
     try engine.provision(io, a, log, lock, false);

@@ -136,13 +136,20 @@ pub const Task = struct {
         try w.endObject();
     }
 
+    /// `name` is an output, or a path inside one that is a directory. Whether
+    /// such a path exists is known only once the task has run.
     fn provides(self: Task, name: []const u8) !void {
-        if (self.fetch != null) return if (std.mem.eql(u8, name, "source")) {} else error.UnknownOutput;
+        try checkPath(name);
+        if (self.fetch != null) return if (holds("source", name)) {} else error.UnknownOutput;
         const action = self.action orelse return error.NoDependencyOutput;
         if (self.chooses) {
-            for (self.expands) |output| if (std.mem.eql(u8, output, name)) return;
-        } else for (action.outputs) |output| if (std.mem.eql(u8, output.name, name)) return;
+            for (self.expands) |output| if (holds(output, name)) return;
+        } else for (action.outputs) |output| if (holds(output.name, name)) return;
         return error.UnknownOutput;
+    }
+
+    fn holds(output: []const u8, name: []const u8) bool {
+        return std.mem.eql(u8, output, name) or nested(output, name);
     }
 };
 
@@ -188,7 +195,15 @@ pub const Plan = struct {
 
 /// A finished task's outputs: a directory in the store that holds each by
 /// name, or, with a digest, one verified source to mount in place.
-pub const Built = struct { path: []const u8, digest: ?[]const u8 = null };
+pub const Built = struct {
+    path: []const u8,
+    digest: ?[]const u8 = null,
+
+    /// Where the output `name`, or a path inside it, is.
+    fn find(self: Built, a: std.mem.Allocator, name: []const u8) ![]const u8 {
+        return std.fs.path.join(a, &.{ self.path, if (self.digest == null) name else name["source".len..] });
+    }
+};
 
 pub const Stats = struct { hits: u32 = 0, misses: u32 = 0 };
 
@@ -987,6 +1002,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             continue;
         };
         const digest = built.digest orelse continue;
+        // A path inside an archive keys on its own bytes, not the archive's.
+        if (!std.mem.eql(u8, input.output.?, "source")) continue;
         if (input.overlay) return error.InvalidInput;
         input.* = .{ .path = input.path, .source = built.path, .digest = digest };
     }
@@ -1081,7 +1098,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             break :blk source;
         } else blk: {
             const producer = try Plan.producerOf(tasks, deps, task, input);
-            break :blk try std.fs.path.join(allocator, &.{ results[producer].?.path, input.output.? });
+            break :blk try results[producer].?.find(allocator, input.output.?);
         };
         const tree = Tree.list(io, allocator, path, input.exclude) catch |err| {
             try log.print("cannot read input {s} of {s}\n", .{ path, task.name });

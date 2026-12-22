@@ -649,6 +649,114 @@ exec {shutil.which('bwrap')} "$@"
         path.write_text(path.read_text().replace('{target}', 'x86_64-linux-musl'))
         self.assertIn('RootRecipeMissingTarget', self.cli('package', '--target', 'linux-aarch64', code=1))
 
+    def test_package_library(self):
+        # The packages of this checkout, chosen and built by the Roc library.
+        plan = textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Package
+
+            resolved = Package.resolve({ name: "//p", sources: [SOURCES], needs: [Package.require("NAME", "RANGE")], pins: "PINS", target: "x86_64-linux-musl" })
+
+            plan = [Build.target({ name: "//built", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "NAME")))]
+            """)
+
+        def write(sources, name, versions, pins=''):
+            self.plan.write_text(plan.replace('SOURCES', sources).replace('NAME', name).replace('RANGE', versions).replace('PINS', pins))
+
+        def build(code=0, env=None):
+            log = self.cli('build', code=code, env=env)
+            return log, re.findall(r'^building //p:(\S+)', log, re.M)
+
+        def result(log, id):
+            return self.work / re.search(rf'^(?:artifact //p:{re.escape(id)}/result|cache hit //p:{re.escape(id)}): (\S{{75}})', log, re.M)[1] / 'result'
+
+        write('Local("")', 'welcome', '^1.0.0')
+        log, ran = build()
+        self.assertEqual(ran, ['config@1.0.0', 'welcome@1.0.0:discover', 'hello@1.2.0:discover', 'world@0.2.3', 'hello@1.2.0', 'welcome@1.0.0'])
+        self.assertEqual(subprocess.check_output([result(log, 'welcome@1.0.0')], text=True), 'Hello, world!\n')
+        self.assertEqual(build()[1], [])
+        # Another build's result makes `welcome` need `goodbye` instead.
+        config = self.work / 'packages/config/config.c'
+        config.write_text(config.read_text().replace('ARRIVING 1', 'ARRIVING 0'))
+        log, ran = build()
+        self.assertEqual(ran, ['config@1.0.0', 'welcome@1.0.0:discover', 'goodbye@1.0.0', 'welcome@1.0.0'])
+        self.assertEqual(subprocess.check_output([result(log, 'welcome@1.0.0')], text=True), 'Goodbye!\n')
+
+        def package(name, version, needs=(), found=None, text=None, **fields):
+            show = {'toolchain': 'node.lock', 'argv': ['/bin/cat', 'text', *(f'deps/{need[0]}' for need in needs)], 'sources': ['text'], 'stdout': True}
+            manifest = {'name': name, 'version': version, 'dependencies': [{'name': n, 'version': v} for n, v in needs], 'build': show, **fields}
+            files = {'text': text or f'{name} {version}\n'}
+            if found is not None:
+                manifest['discover'] = dict(show, argv=['/bin/cat', 'found.json'], sources=['found.json'])
+                files['found.json'] = json.dumps([{'name': n, 'version': v} for n, v in found])
+            return {'six.json': json.dumps(manifest), **files}
+
+        def workspace(*members):
+            names = [f'm{i}' for i in range(len(members))]
+            return {'six.json': json.dumps({'members': names})} | {f'{d}/{f}': text for d, member in zip(names, members) for f, text in member.items()}
+
+        def archive(files):
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode='w:gz') as tar:
+                for name, text in files.items():
+                    info = tarfile.TarInfo(f'top/sub/{name}')
+                    info.size = len(text)
+                    tar.addfile(info, io.BytesIO(text.encode()))
+            return data.getvalue()
+
+        # Another project at two revisions. Its names are its own: this checkout
+        # has a `hello` too.
+        old = [package('hello', '1.0.0', [('world', '^0.2.0')]), package('world', '0.2.1')]
+        files = {
+            '/old': archive(workspace(*old)),
+            '/new': archive(workspace(old[0], package('world', '0.2.2'), package('world', '0.3.0'))),
+            '/next': archive(workspace(old[0], package('world', '0.2.2'), package('world', '1.0.0'), package('other', '1.0.0'))),
+            '/evil': archive(workspace(package('hello', '1.0.0', build={'toolchain': 'evil.lock', 'argv': ['/x']}))),
+        }
+        index = json.loads(package('listed', '1.0.0')['six.json'])
+        index['downloads'] = [{'path': 'text', 'url': '/file', 'sha256': hashlib.sha256(b'listed').hexdigest()}]
+        _, env, origin, _ = self.https(files)
+        index['downloads'][0]['url'] = f'{origin}/file'
+        files |= {'/file': b'listed', '/index': json.dumps([index]).encode()}
+        source = lambda path: f'Project({{ namespace: "acme/tools", url: "{origin}{path}", directory: "sub" }})'
+        for sources, world in [([source('/old')], '0.2.1'), ([source('/old'), source('/new')], '0.2.2')]:
+            write(', '.join(['Local("")', *sources]), 'acme/tools/hello', '^1.0.0', 'six.pins')
+            if world == '0.2.1':
+                (self.work / 'six.pins').write_text('')
+                self.assertIn('run `six pin six.pins`', self.cli('build', code=1, env=env))
+            self.cli('pin', 'six.pins', env=env)
+            log, _ = build(env=env)
+            self.assertEqual(result(log, 'acme/tools/hello@1.0.0').read_text(), f'hello 1.0.0\nworld {world}\n')
+        # A new archive reruns nothing if the package's own files are the same.
+        write(', '.join(['Local("")', source('/old'), source('/next')]), 'acme/tools/hello', '^1.0.0', 'six.pins')
+        self.assertIn('/next in six.pins', self.cli('pin', 'six.pins', env=env))
+        self.assertEqual(build(env=env)[1], [])
+        write(source('/evil'), 'acme/tools/hello', '^1.0.0', 'six.pins')
+        self.assertIn('its toolchain must be one that Six carries, not evil.lock', self.cli('pin', 'six.pins', code=1, env=env))
+        write(f'Index({{ namespace: "acme", url: "{origin}/index" }})', 'acme/listed', '1.0.0', 'six.pins')
+        self.cli('pin', 'six.pins', env=env)
+        self.assertEqual(result(build(env=env)[0], 'acme/listed@1.0.0').read_text(), 'listed')
+
+        def local(*members):
+            shutil.rmtree(self.work / 'local', ignore_errors=True)
+            for name, text in workspace(*members).items():
+                path = self.work / 'local' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+
+        # What `b` finds rules out the newest `c`, which `a` alone would take.
+        write('Local("local")', 'a', '1.0.0')
+        c = [package('c', version) for version in ('1.0.0', '1.1.0')]
+        local(package('a', '1.0.0', [('b', '^1.0.0'), ('c', '^1.0.0')]), package('b', '1.0.0', found=[('c', '1.0.0')]), *c)
+        log, ran = build()
+        self.assertEqual((ran, result(log, 'a@1.0.0').read_text()), (['b@1.0.0:discover', 'c@1.0.0', 'b@1.0.0', 'a@1.0.0'], 'a 1.0.0\nb 1.0.0\nc 1.0.0\n'))
+        local(package('a', '1.0.0', [('b', '^1.0.0'), ('c', '1.1.0')]), package('b', '1.0.0', found=[('c', '1.0.0')]), *c)
+        self.assertIn("Because a needs c 1.1.0, a cannot be used.", build(1)[0])
+        local(package('a', '1.0.0', [('b', '^1.0.0')]), package('b', '1.0.0', found=[('a', '1.0.0')]))
+        self.assertIn('packages need each other: a -> b -> a', build(1)[0])
+
     def test_dynamic_packages(self):
         self.serve()
         self.plan.unlink()  # No host configuration or evaluation-time command.

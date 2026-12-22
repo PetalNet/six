@@ -3,6 +3,7 @@ app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Cargo
+import pf.Package
 import pf.Pnpm
 import pf.Zig
 
@@ -100,9 +101,18 @@ pnpm_report = Pnpm.workspace({
 	env: [],
 }).and_then(|workspace| Pnpm.run(workspace, { name: "//pnpm:start", group: "pnpm", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] }))
 
+# Six's own packages, whose releases a solver in Roc chooses.
+welcome = Package.resolve({
+	name: "//packages",
+	sources: [Local("")],
+	needs: [Package.require("welcome", "^1.0.0")],
+	pins: "",
+	target: "x86_64-linux-musl",
+}).and_then(|resolved| Package.build(resolved, "welcome"))
+
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/Zig.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Package.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/PubGrub.roc", "platform/Zig.roc"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",
@@ -179,6 +189,7 @@ plan = [
 	Build.target({ name: "//interop:report", group: "interop", outputs: ["report"] }, rust_program),
 	Build.target({ name: "//interop:count", group: "interop", outputs: ["count"] }, zig_program),
 	Build.target({ name: "//pnpm:app", group: "pnpm", outputs: ["log"] }, pnpm_report),
+	Build.target({ name: "//packages:app", group: "packages", outputs: ["result"] }, welcome),
 	demo("//app:probe", "probe", ["probe"]),
 	example("docs", "README.md", []),
 	example("test", "test.txt", [Build.source("demo/src/message.txt", "message.txt")]),

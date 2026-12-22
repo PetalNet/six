@@ -82,8 +82,9 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	group : Str, Str, List(Built) -> Build(Built)
 	group = |name, group_name, members| single(name, group_name, members.map(|built| built.producer), Aggregate)
 
-	## The value that `decode` finds in a task's output. Decoding runs as a
-	## cached, sandboxed action, and `Err` stops the build with its message.
+	## The value that `decode` finds in a task's output, or in a file of one that
+	## is a directory, such as `files/package.json`. Decoding runs as a cached,
+	## sandboxed action, and `Err` stops the build with its message.
 	read : Built, Str, (Str -> Try(a, Str)) -> Build(a)
 	read = |built, output_name, decode| waiting(Output({ producer: built.producer, output: output_name }), decode)
 
@@ -144,6 +145,8 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	source_without : Str, Str, List(Str) -> Input
 	source_without = |src, path, exclude| Source({ source: src, path, exclude })
 
+	## Puts a task's output at `path`, or a file or directory inside it, such as
+	## `source/src`. Editing what else is there does not repeat the action.
 	artifact : Built, Str, Str -> Input
 	artifact = |built, output_name, path| Artifact({ producer: built.producer, output: output_name, path, overlay: Bool.False })
 
