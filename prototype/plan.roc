@@ -59,7 +59,7 @@ crates = Cargo.unit_graph({
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Host.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Host.roc", "platform/Zig.roc"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",

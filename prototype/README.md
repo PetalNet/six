@@ -696,6 +696,33 @@ crates.io entry's name, version and checksum into a fetch. It mounts the crates
 for Cargo in the layout `cargo vendor` writes, adding Cargo's checksum file with
 `Build.text`. Git dependencies and other registries are refused.
 
+### A plan can build Zig, C and assembly
+
+[`Zig.executable` and `Zig.library`](platform/Zig.roc) compile sources with the
+pinned Zig. `link` takes a static library from any other task, and `system`
+names libraries that Zig supplies, such as `c`:
+
+```roc
+program = library.and_then(|built| Zig.executable({
+	name: "//app:program",
+	group: "app",
+	root: "src",
+	main: "main.zig",
+	sources: ["helper.c"],
+	inputs: [],
+	extra: ["helper.c"],
+	link: [{ built, output: "libhelp.a" }],
+	system: ["c"],
+	optimize: Safe,
+	output: "program",
+}))
+```
+
+`Zig.project` runs a project's own `zig build` as one action and keeps the
+files it installs. Zig first compiles its build runner, which takes over a
+minute, so a task shared by every project does that once. The project cannot
+download Zig packages.
+
 The custom [`platform/main.roc`](platform/main.roc) requires
 `List(Build(Build.Built))` and hands it to the Zig host through a structured hosted
 function. [`host.zig`](host.zig) uses generated ABI layouts, copies values into

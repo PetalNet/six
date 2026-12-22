@@ -2,7 +2,7 @@ platform "six prototype"
 	requires {
 		plan : List(Build(Build.Built))
 	}
-	exposes [Build, Cargo]
+	exposes [Build, Cargo, Zig]
 	packages {}
 	provides { "roc_main": main_for_host! }
 	hosted {
@@ -19,6 +19,7 @@ platform "six prototype"
 import Build
 import Cargo
 import Host
+import Zig
 
 main_for_host! : {} => I32
 main_for_host! = |{}| match Host.graph(plan, Host.trail!({})) {

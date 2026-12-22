@@ -1643,6 +1643,55 @@ fi
         script.write_text('fn main() { panic!("no compiler here"); }')
         self.assertIn('no compiler here', self.cli('build', 'app', code=1))
 
+    def test_zig(self):
+        for path, text in {
+            'main.zig': """
+                const std = @import("std");
+                const words = @import("words/words.zig");
+                extern fn twice(x: c_int) c_int;
+                extern fn half(x: c_int) c_int;
+                pub fn main() void {
+                    std.debug.print("{s} {d} {d}\\n", .{ words.hello, twice(21), half(14) });
+                }
+                """,
+            'words/words.zig': 'pub const hello = "hello";',
+            'half.zig': 'export fn half(x: c_int) c_int { return @divTrunc(x, 2); }',
+            'twice.c': 'int twice(int x) { return x * 2; }',
+        }.items():
+            (self.work / 'zig' / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / 'zig' / path).write_text(textwrap.dedent(text))
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Zig
+
+            spec = |name, main, output| { name, main, output, group: "app", root: "zig", sources: [], inputs: [], extra: [], link: [], system: [], optimize: Safe }
+
+            half = Zig.library(spec("//half", "half.zig", "libhalf.a"))
+
+            plan = [half.and_then(|built| Zig.executable({
+                ..spec("//app", "main.zig", "app"),
+                sources: ["words", "twice.c"],
+                extra: ["twice.c"],
+                link: [{ built, output: "libhalf.a" }],
+            }))]
+            """))
+
+        def build():
+            log = self.cli('build', 'app')
+            store = re.findall(r'(?://app|//app/app): (\.out/store/[0-9a-f]+)', log)[-1]
+            return sorted(re.findall('building (//.*?) ', log)), subprocess.run([self.work / store / 'app'], capture_output=True, text=True, check=True).stderr
+
+        self.assertEqual(build(), (['//app', '//half', '//half:object'], 'hello 42 7\n'))
+        self.assertEqual(build(), ([], 'hello 42 7\n'))
+        (self.work / 'zig/words/words.zig').write_text('pub const hello = "bye";')
+        self.assertEqual(build(), (['//app'], 'bye 42 7\n'))
+        # A comment leaves the object's bytes alone, so nothing after it runs.
+        library = self.work / 'zig/half.zig'
+        library.write_text(library.read_text() + '\n// A comment.\n')
+        self.assertEqual(build(), (['//half:object'], 'bye 42 7\n'))
+
     def test_fetch(self):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w:gz') as tar:
