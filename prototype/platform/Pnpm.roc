@@ -56,7 +56,9 @@ Pnpm := [].{
 	]).and_then(
 		|texts| match texts {
 			[lock, manifest, libc] => match (read_lock(lock, libc), pinned_pnpm(manifest, spec.integrity)) {
-				(Ok(locked), Ok(pnpm)) => Build.ready(describe(spec, locked, pnpm))
+				(Ok(locked), Ok(pnpm)) => Build.all(
+					members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
+				).map(|members| describe(spec, locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
 				(Err(message), _) => Build.fail(message)
 				(_, Err(message)) => Build.fail(message)
 			}
@@ -83,10 +85,58 @@ under = |root, path| if (root == "" or root == ".") path else if (path == "." or
 ## A tarball in npm's registry. `path` is where the registry serves it.
 Tarball : { id : Str, path : Str, digest : Build.Digest }
 
-## An importer's directory, and those of the workspace members it links.
-Importer : { path : Str, links : List(Str) }
+## An importer's directory, with the members and the other directories that it
+## links, itself or through the packages that it uses.
+Importer : { path : Str, links : List(Str), locals : List(Str) }
 
-Locked : { importers : List(Importer), tarballs : List(Tarball) }
+## `local` holds the directories and tarballs that `file:` dependencies name.
+Locked : { importers : List(Importer), tarballs : List(Tarball), local : List(Str) }
+
+members_of : Locked -> List(Str)
+members_of = |{ importers, .. }| importers.map(|{ path, .. }| path).drop_if(|path| path == ".")
+
+## A dependency as an importer or a package names it.
+Reference : { name : Str, version : Str }
+
+## Every directory that `link:` names among the packages these references
+## reach, relative to the workspace.
+stored_links : Dict(Str, List(Reference)), List(Reference) -> List(Str)
+stored_links = |snapshots, references| {
+	var $seen = Dict.empty()
+	var $links = []
+	var $next = references
+	while !$next.is_empty() {
+		step = $next.map(|{ name, version }| [version, "${name}@${version}"]).join().fold(
+			{ seen: $seen, found: [] },
+			|{ seen, found }, id| match snapshots.get(id) {
+				Ok(uses) if !seen.contains(id) => { seen: seen.insert(id, {}), found: found.concat(uses) }
+				_ => { seen, found }
+			},
+		)
+		$seen = step.seen
+		$links = $links.concat(step.found.keep_if(|{ version, .. }| version.starts_with("link:")).map(|{ version, .. }| version.drop_prefix("link:")))
+		$next = step.found
+	}
+	$links
+}
+
+## A path in the workspace, given relative to `from`.
+confine : Str, Str, Str -> Try(Str, Str)
+confine = |user, from, path| {
+	found = resolve(from, path)
+	if (path.starts_with("/") or found == ".." or found.starts_with("../")) Err("${user} uses ${path}, which is outside the workspace") else Ok(found)
+}
+
+## Whether one of `directories` is `path` or holds it.
+covers : List(Str), Str -> Bool
+covers = |directories, path| directories.any(|directory| directory == path or path.starts_with("${directory}/"))
+
+unique : List(Str) -> List(Str)
+unique = |paths| paths.fold([], |kept, path| if (kept.contains(path)) kept else kept.append(path))
+
+## The paths that no other one holds.
+outermost : List(Str) -> List(Str)
+outermost = |paths| unique(paths).drop_if(|path| paths.any(|other| path.starts_with("${other}/")))
 
 ## The entries of a top-level mapping in the YAML that pnpm writes: each key
 ## with the lines beneath it.
@@ -119,17 +169,54 @@ read_lock = |text, libc| {
 	}
 	listed = entries(text, "importers")
 	paths = listed.map(|{ key, .. }| key)
+	linking = text.contains(": link:")
+	snapshots = if (linking) entries(text, "snapshots").fold(Dict.empty(), |all, { key, lines }| all.insert(key, lines.map(reference).join())) else Dict.empty()
 	importers = listed.map_try(
 		|{ key, lines }| {
-			links = lines.keep_if(|line| line.starts_with("version: link:")).map(|line| resolve(key, line.drop_prefix("version: link:")))
-			match links.find_first(|link| !paths.contains(link)) {
-				Ok(link) => Err("${key} links ${link}, which is not a member of the workspace")
-				Err(_) => Ok({ path: key, links })
-			}
+			uses = lines.fold(
+				{ name: "", found: [] },
+				|{ name, found }, line| if line.starts_with("version: ") {
+					{ name, found: found.append({ name, version: unquote(line.drop_prefix("version: ")) }) }
+				} else {
+					{ name: if (line.ends_with(":")) unquote(line.drop_suffix(":")) else name, found }
+				},
+			).found
+			own = uses.keep_if(|{ version, .. }| version.starts_with("link:")).map_try(|{ version, .. }| confine(key, key, version.drop_prefix("link:")))?
+			stored = (if (linking) stored_links(snapshots, uses) else []).map_try(|path| confine(key, ".", path))?
+			linked = unique(own.concat(stored))
+
+			# A link may lead inside a member, which stands for it.
+			owner = |path| if (paths.contains(path)) Ok(path) else paths.find_first(|member| path.starts_with("${member}/"))
+			Ok({
+				path: key,
+				links: unique(linked.map(|path| owner(path).map_ok(|member| [member]) ?? []).join()),
+				locals: linked.keep_if(|path| owner(path).is_err()),
+			})
 		},
 	)?
-	tarballs = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, libc)).map_try(|{ key, lines }| tarball(key, lines))?
-	Ok({ importers, tarballs })
+	found = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, libc)).map_try(|{ key, lines }| locate(key, lines))?
+	Ok({
+		importers,
+		tarballs: found.map(
+			|place| match place {
+				Registry(pin) => [pin]
+				Local(_) => []
+			},
+		).join(),
+		local: found.map(
+			|place| match place {
+				Registry(_) => []
+				Local(path) => [path]
+			},
+		).join(),
+	})
+}
+
+## Reads `name: version` from a package's dependencies in the lockfile.
+reference : Str -> List(Reference)
+reference = |line| match line.split_first(": ") {
+	Ok({ before, after }) => [{ name: unquote(before), version: unquote(after) }]
+	Err(_) => []
 }
 
 ## Follows a relative link from a directory in the workspace.
@@ -159,18 +246,32 @@ installs = |lines, libc| [("os", "linux"), ("cpu", "x64"), ("libc", libc)].all(
 	},
 )
 
-tarball : Str, List(Str) -> Try(Tarball, Str)
-tarball = |id, lines| {
+## Where a package comes from: npm's registry, or a path in the workspace.
+locate : Str, List(Str) -> Try([Registry(Tarball), Local(Str)], Str)
+locate = |id, lines| {
 	resolution = lines.find_first(|line| line.starts_with("resolution: {")) ?? ""
 	fields = resolution.drop_prefix("resolution: {").drop_suffix("}").split_on(", ")
-	match (fields, id.split_last("@")) {
-		([only], Ok({ before: package_name, after: version })) if only.starts_with("integrity: sha512-") => Ok({
-			id,
-			path: tarball_path(package_name, version),
-			digest: Integrity(only.drop_prefix("integrity: ")),
-		})
-		_ => Err("pnpm-lock.yaml: ${id} is not a tarball from npm's registry with a SHA-512 integrity")
+	field = |key| fields.find_first(|text| text.starts_with("${key}: ")).map_ok(|text| unquote(text.drop_prefix("${key}: ")))
+	sha512 = (field("integrity") ?? "").starts_with("sha512-")
+	match (field("directory"), field("tarball"), id.split_last("@")) {
+		(Ok(directory), _, _) => local_path(id, directory)
+		(_, Ok(file), _) if file.starts_with("file:") and sha512 => local_path(id, file.drop_prefix("file:"))
+		(_, Err(_), Ok({ before: package_name, after: version })) if sha512 => Ok(
+			Registry({
+				id,
+				path: tarball_path(package_name, version),
+				digest: Integrity(field("integrity") ?? ""),
+			}),
+		)
+		_ => Err("pnpm-lock.yaml: ${id} is not a local path or a tarball from npm's registry with a SHA-512 integrity")
 	}
+}
+
+local_path : Str, Str -> Try([Registry(Tarball), Local(Str)], Str)
+local_path = |id, path| match confine(id, ".", path) {
+	Ok(".") => Err("pnpm-lock.yaml: ${id} is the whole workspace")
+	Ok(found) => Ok(Local(found))
+	Err(message) => Err("pnpm-lock.yaml: ${message}")
 }
 
 tarball_path : Str, Str -> Str
@@ -205,29 +306,55 @@ pinned_pnpm = |manifest, integrity| {
 download : Tarball, Build.Unpack -> Build(Build.Built)
 download = |{ id, path, digest }, unpack| Build.fetch({ name: "//npm:${id}", group: "pnpm", url: "${npm}/${path}", digest, unpack })
 
-describe : Pnpm.Spec, Locked, Tarball -> Pnpm.Workspace
-describe = |spec, { importers, tarballs }, pinned| {
+## `running` holds the members that may declare executables.
+describe : Pnpm.Spec, Locked, Tarball, List(Str) -> Pnpm.Workspace
+describe = |spec, locked, pinned, running| {
+	{ importers, tarballs, local } = locked
 	pnpm_tool = download(pinned, TarGz({ strip: 1 }))
-	members = importers.map(|{ path, .. }| path).drop_if(|path| path == ".")
+	members = members_of(locked)
 	modules = |path| under(path, "node_modules")
-	manifests = ["package.json"].concat(spec.config).map(|path| Build.source(under(spec.root, path), path))
+	checkout = |paths| paths.map(|path| Build.source(under(spec.root, path), path))
+	manifests = ["package.json"].concat(spec.config)
+
+	## A directory without what a local install or build may have left there.
+	clean = |path, extra| {
+		holds = members.keep_if(|member| member.starts_with("${path}/")).map(|member| member.drop_prefix("${path}/"))
+		built = |member| ["node_modules"].concat(if (members.contains(under(path, member))) spec.outputs else []).map(|name| under(member, name))
+		Build.source_without(under(spec.root, path), path, [""].concat(holds).map(built).join().concat(extra))
+	}
+	member_source = |path| clean(path, members.keep_if(|other| other.starts_with("${path}/")).map(|other| other.drop_prefix("${path}/")))
+
+	# pnpm links an executable only if its file exists. Installing from the
+	# files alone keeps other edits to a member from repeating the install.
+	install_local = outermost(local.concat(importers.map(|{ locals, .. }| locals).join()))
+	executables = Build.all(
+		running.drop_if(|path| covers(install_local, path)).map(
+			|path| Build.task(
+				"${spec.name}/${path}:bin",
+				"pnpm",
+				Run({ toolchain: spec.node, argv: [node_path, "-e", bin_script, path], env: base_env, inputs: [member_source(path)], outputs: [Build.output("files", "files")] }),
+			).map(|built| Build.overlay(built, "files", path)),
+		),
+	)
 
 	install = Build.all(tarballs.map(|pin| download(pin, File))).and_then(
-		|fetched| pnpm_tool.and_then(
-			|pnpm| Build.task(
-				"${spec.name}:install",
-				"pnpm",
-				Run({
-					toolchain: spec.node,
-					argv: [node_path, ".six/install.mjs"],
-					env: base_env.append({ name: "CI", value: "true" }),
-					inputs: manifests.append(Build.source(under(spec.root, "pnpm-lock.yaml"), "pnpm-lock.yaml")).concat(
-						members.map(|path| Build.source(under(spec.root, "${path}/package.json"), "${path}/package.json")),
-					).concat(
-						tarballs.map_with_index(|{ path, .. }, i| Build.artifact(fetched.get(i) ?? pnpm, "source", ".six/registry/${path}")),
-					).concat([Build.artifact(pnpm, "source", ".six/pnpm"), Build.text(install_script, ".six/install.mjs")]),
-					outputs: importers.map(|{ path, .. }| Build.tree(modules(path), modules(path))),
-				}),
+		|fetched| executables.and_then(
+			|bins| pnpm_tool.and_then(
+				|pnpm| Build.task(
+					"${spec.name}:install",
+					"pnpm",
+					Run({
+						toolchain: spec.node,
+						argv: [node_path, ".six/install.mjs"],
+						env: base_env.append({ name: "CI", value: "true" }),
+						inputs: checkout(
+							manifests.append("pnpm-lock.yaml").concat(members.map(|path| "${path}/package.json")).drop_if(|path| covers(install_local, path)),
+						).concat(install_local.map(|path| clean(path, []))).concat(bins).concat(
+							tarballs.map_with_index(|{ path, .. }, i| Build.artifact(fetched.get(i) ?? pnpm, "source", ".six/registry/${path}")),
+						).concat([Build.artifact(pnpm, "source", ".six/pnpm"), Build.text(install_script, ".six/install.mjs")]),
+						outputs: importers.map(|{ path, .. }| Build.tree(modules(path), modules(path))),
+					}),
+				),
 			),
 		),
 	)
@@ -238,9 +365,9 @@ describe = |spec, { importers, tarballs }, pinned| {
 		var $next = links_of(importers, path)
 		while !$next.is_empty() {
 			new = $next.drop_if(|link| $found.contains(link) or link == ".")
-			unique = new.fold([], |kept, link| if (kept.contains(link)) kept else kept.append(link))
-			$found = $found.concat(unique)
-			$next = unique.map(|link| links_of(importers, link)).join()
+			added = unique(new)
+			$found = $found.concat(added)
+			$next = added.map(|link| links_of(importers, link)).join()
 		}
 		$found
 	}
@@ -249,19 +376,17 @@ describe = |spec, { importers, tarballs }, pinned| {
 
 	## What a script finds in the workspace: the members in `visible`, with the
 	## built files of those in `ready`.
-	scene = |installed, pnpm, sources, visible, ready| manifests.concat(spec.sources.concat(sources).map(|path| Build.source(under(spec.root, path), path))).concat(
-		visible.map(
-			|path| {
-				nested = members.keep_if(|other| other.starts_with("${path}/")).map(|other| other.drop_prefix("${path}/"))
-				Build.source_without(under(spec.root, path), path, ["node_modules"].concat(spec.outputs).concat(nested))
-			},
-		),
-	).concat(["."].concat(visible).map(|path| Build.artifact(installed, modules(path), modules(path)))).concat(
-		ready.map(|path| Build.overlay({ producer: build_name(path) }, "files", path)),
-	).concat([
-		Build.artifact(pnpm, "source", "node_modules/.six/pnpm"),
-		Build.text("#!/bin/sh\nexec ${node_path} ${Build.input_path("node_modules/.six/pnpm/bin/pnpm.cjs")} \"\$@\"\n", "node_modules/.six/bin/pnpm"),
-	])
+	scene = |installed, pnpm, sources, visible, ready| {
+		stated = unique(manifests.concat(spec.sources).concat(sources))
+		linked = importers.keep_if(|{ path, .. }| path == "." or visible.contains(path)).map(|{ locals, .. }| locals).join()
+		others = outermost(linked).drop_if(|path| covers(stated, path))
+		checkout(stated).concat(visible.map(member_source)).concat(others.map(|path| clean(path, []))).concat(["."].concat(visible).map(|path| Build.artifact(installed, modules(path), modules(path)))).concat(
+			ready.map(|path| Build.overlay({ producer: build_name(path) }, "files", path)),
+		).concat([
+			Build.artifact(pnpm, "source", "node_modules/.six/pnpm"),
+			Build.text("#!/bin/sh\nexec ${node_path} ${Build.input_path("node_modules/.six/pnpm/bin/pnpm.cjs")} \"\$@\"\n", "node_modules/.six/bin/pnpm"),
+		])
+	}
 
 	script = |name, group, path, commands, sources, outputs, visible, ready| install.and_then(
 		|installed| pnpm_tool.and_then(
@@ -326,6 +451,23 @@ collect = |commands| Str.join_with(
 		"  cp -R \"\$path\" \"/tmp/out/files/\$path\"",
 		"done",
 	]),
+	"\n",
+)
+
+## Copies the files that a member's package.json declares as executables.
+bin_script : Str
+bin_script = Str.join_with(
+	[
+		"const { cpSync, existsSync, mkdirSync, readFileSync } = require(\"node:fs\");",
+		"const { join, normalize } = require(\"node:path\");",
+		"const member = process.argv[1];",
+		"const { bin, directories } = JSON.parse(readFileSync(join(member, \"package.json\"), \"utf8\"));",
+		"mkdirSync(\"/tmp/out/files\");",
+		"for (const file of [...(typeof bin === \"string\" ? [bin] : Object.values(bin ?? {})), directories?.bin ?? []].flat().map(normalize)) {",
+		"  if (file.startsWith(\"..\") || !existsSync(join(member, file))) continue;",
+		"  cpSync(join(member, file), join(\"/tmp/out/files\", file), { recursive: true });",
+		"}",
+	],
 	"\n",
 )
 

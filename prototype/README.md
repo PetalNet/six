@@ -789,9 +789,15 @@ The `sources` of a workspace are visible to all scripts, so changing one reruns
 them all. Give a file that one command reads to that command instead.
 
 It needs a version 9 lockfile, and pnpm 9 or 10 pinned in `packageManager`. If
-the pin has no hash, pass pnpm's npm integrity as `integrity`. Every package must
-be a tarball from npm's registry: `file:` and git dependencies, and other
-registries, are refused. Install scripts do not run.
+the pin has no hash, pass pnpm's npm integrity as `integrity`. Packages come from
+npm's registry or from the workspace. Git dependencies and other registries are
+refused. Install scripts do not run.
+
+Six gives pnpm the directories and tarballs that `file:` and `link:` dependencies
+name, and pnpm packs or checks them itself. Editing one repeats the install, and
+then the scripts whose packages changed. A script also sees the directories that
+its member reaches through `link:`. Paths outside the workspace are refused, and
+so are symlinks inside those directories. List patch files in `config`.
 
 ### Any repository can have a plan
 
@@ -914,7 +920,13 @@ ignored `node_modules`. Workspace inputs and outputs must not contain symlinks o
 special files, so neither hashing nor collection follows a link into the host
 filesystem; manifest links exist only inside the sandbox.
 
-`Build.tree` is the exception. It keeps an output directory as the tool wrote it,
+`Build.source_without` leaves out some of a directory's paths, and
+`Build.overlay` adds the files of an output directory among those that other
+inputs put at the same path. Prefer these helpers to writing `Source`, `Artifact`
+and `Output` records, which must state every field: `exclude`, `overlay`, and
+`tree`.
+
+`Build.tree` is the exception to the rule on symlinks. It keeps an output directory as the tool wrote it,
 including relative links, which Six records but never follows. Later actions key
 on the tree's digest and mount its entries read-only in place, so it does not
 count toward the 64 MiB limit. They can add entries beside them, such as

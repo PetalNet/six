@@ -1818,13 +1818,157 @@ fi
         lock = repo / 'pnpm-lock.yaml'
         text = lock.read_text()
         for old, new, reason in [('sha512-CQpnW', 'sha512-DQpnW', 'SourceChecksumMismatch'),
-                                 ('link:../greeting', 'link:../../greeting', 'app links ../greeting, which is not a member of the workspace'),
+                                 ('link:../greeting', 'link:../../greeting', 'app uses ../../greeting, which is outside the workspace'),
                                  ("lockfileVersion: '9.0'", "lockfileVersion: '6.0'", 'does not have version 9.0'),
                                  ('{integrity: sha512-CQpnW', '{tarball: https://example.com/x.tgz, integrity: sha512-CQpnW',
-                                  "is-odd@3.0.1 is not a tarball from npm's registry")]:
+                                  "is-odd@3.0.1 is not a local path or a tarball from npm's registry")]:
             self.assertIn(old, text)
             lock.write_text(text.replace(old, new))
             self.assertIn(reason, build(1)[0])
+
+    def test_pnpm_local_paths(self):
+        repo = self.work / 'local'
+        manifests = {
+            '.': {'name': 'root', 'packageManager': json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager'],
+                  'scripts': {'all': 'cat packages/*/dist/out.txt'}},
+            'packages/app': {'name': 'app', 'version': '1.0.0', 'dependencies': {'dir': 'file:../../vendor/dir', 'tool': 'workspace:*'},
+                             'scripts': {'build': 'mkdir dist && { tool; cat node_modules/dir/lib/a.txt $(realpath node_modules/dir)/../linked/note.txt; ls node_modules/dir; } > dist/out.txt'}},
+            'packages/other': {'name': 'other', 'version': '1.0.0', 'dependencies': {'tar': 'file:../../vendor/tar.tgz', 'is-number': '6.0.0'},
+                               'scripts': {'build': 'mkdir dist && { cat node_modules/tar/c.txt; head -1 node_modules/is-number/index.js; } > dist/out.txt'}},
+            'packages/tool': {'name': 'tool', 'version': '1.0.0', 'bin': 'bin/tool.sh'},
+            'vendor/dir': {'name': 'dir', 'version': '1.0.0', 'files': ['lib'], 'dependencies': {'linked': 'link:vendor/linked'}},
+            'vendor/linked': {'name': 'linked', 'version': '1.0.0'},
+        }
+        patch = 'diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n@@ -1,1 +1,2 @@\n+// patched\n /*!\n'
+        files = {f'{path}/package.json': json.dumps(manifest) for path, manifest in manifests.items()}
+        files |= {
+            'pnpm-workspace.yaml': 'packages:\n  - packages/*\npatchedDependencies:\n  is-number@6.0.0: patches/n.patch\n',
+            'patches/n.patch': patch,
+            'packages/tool/bin/tool.sh': '#!/bin/sh\necho tool ran\n',
+            'vendor/dir/lib/a.txt': 'a1\n',
+            'vendor/dir/notes.txt': 'not packed\n',
+            'vendor/linked/note.txt': 'l1\n',
+        }
+        for path, text in files.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text(text)
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            for name, body in {'package.json': b'{"name":"tar","version":"1.0.0"}', 'c.txt': b'c1\n'}.items():
+                info = tarfile.TarInfo('package/' + name)
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+        (repo / 'vendor/tar.tgz').write_bytes(data.getvalue())
+        sri = 'sha512-' + base64.b64encode(hashlib.sha512(data.getvalue()).digest()).decode()
+        number = re.search(r'is-number@6.0.0:\n    resolution: (.*)', (ROOT / 'examples/pnpm/pnpm-lock.yaml').read_text())[1]
+        # As pnpm 10.27 writes it.
+        lock = textwrap.dedent("""\
+            lockfileVersion: '9.0'
+
+            settings:
+              autoInstallPeers: true
+              excludeLinksFromLockfile: false
+
+            patchedDependencies:
+              is-number@6.0.0:
+                hash: HASH
+                path: patches/n.patch
+
+            importers:
+
+              .: {}
+
+              packages/app:
+                dependencies:
+                  dir:
+                    specifier: file:../../vendor/dir
+                    version: file:vendor/dir
+                  tool:
+                    specifier: workspace:*
+                    version: link:../tool
+
+              packages/other:
+                dependencies:
+                  is-number:
+                    specifier: 6.0.0
+                    version: 6.0.0(patch_hash=HASH)
+                  tar:
+                    specifier: file:../../vendor/tar.tgz
+                    version: file:vendor/tar.tgz
+
+              packages/tool: {}
+
+            packages:
+
+              dir@file:vendor/dir:
+                resolution: {directory: vendor/dir, type: directory}
+
+              is-number@6.0.0:
+                resolution: NUMBER
+
+              tar@file:vendor/tar.tgz:
+                resolution: {integrity: SRI, tarball: file:vendor/tar.tgz}
+                version: 1.0.0
+
+            snapshots:
+
+              dir@file:vendor/dir:
+                dependencies:
+                  linked: link:vendor/linked
+
+              is-number@6.0.0(patch_hash=HASH): {}
+
+              tar@file:vendor/tar.tgz: {}
+            """).replace('HASH', hashlib.sha256(patch.encode()).hexdigest()).replace('SRI', sri).replace('NUMBER', number)
+        (repo / 'pnpm-lock.yaml').write_text(lock)
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Pnpm
+
+            all = Pnpm.workspace({
+                name: "//local",
+                group: "x",
+                root: "",
+                node: "node.lock",
+                integrity: "",
+                config: ["pnpm-workspace.yaml", "patches/n.patch"],
+                sources: [],
+                scripts: ["build"],
+                outputs: ["dist"],
+                env: [],
+            }).and_then(|workspace| Pnpm.run(workspace, { name: "//local:all", group: "x", member: ".", args: ["--silent", "all"], sources: [], outputs: [] }))
+
+            plan = [Build.target({ name: "//all", group: "runtime", outputs: ["log"] }, all)]
+            """))
+
+        def build():
+            log = self.cli('build', cwd=repo)
+            text = (repo / re.search(r'^(?:artifact|cache hit) //local:all(?:/log)?: (\S{75})', log, re.M)[1] / 'log').read_text()
+            return set(re.findall(r'^building //local(\S+)', log, re.M)), text
+
+        self.assertEqual(build()[1], 'tool ran\na1\nl1\nlib\npackage.json\nc1\n// patched\n')
+        # An edit that pnpm would not pack changes nothing after the install.
+        (repo / 'vendor/dir/notes.txt').write_text('still not packed\n')
+        self.assertEqual(build()[0], {':install'})
+        # Only the member that reaches a linked directory sees its edits.
+        (repo / 'vendor/linked/note.txt').write_text('l2\n')
+        ran, text = build()
+        self.assertEqual((ran, 'l2' in text), ({':install', '/packages/app:build', ':all'}, True))
+        (repo / 'vendor/dir/lib/a.txt').write_text('a2\n')
+        self.assertIn('a2', build()[1])
+        # Installing needs a member's executables, but none of its other files.
+        (repo / 'packages/tool/readme.txt').write_text('')
+        self.assertEqual(build()[0], {'/packages/tool:bin', '/packages/tool:build', '/packages/app:build', ':all'})
+        (repo / 'vendor/tar.tgz').write_bytes(data.getvalue() + b'\0')
+        self.assertIn('ERR_PNPM_TARBALL_INTEGRITY', self.cli('build', cwd=repo, code=1))
+        for old, new in [('directory: vendor/dir', 'directory: ../outside'), ('linked: link:vendor/linked', 'linked: link:../outside'),
+                         ('linked: link:vendor/linked', 'linked: link:/etc'), ('tarball: file:vendor/tar.tgz', 'tarball: file:../tar.tgz'),
+                         ('version: link:../tool', 'version: link:../../../tool')]:
+            self.assertIn(old, lock)
+            (repo / 'pnpm-lock.yaml').write_text(lock.replace(old, new))
+            self.assertIn('which is outside the workspace', self.cli('build', cwd=repo, code=1), new)
 
     def test_fetch(self):
         archive = io.BytesIO()
