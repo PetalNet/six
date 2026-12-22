@@ -1092,6 +1092,13 @@ fi
                 if lock:
                     own = (ROOT / f'{lock}{"-aarch64" * (cpu == "arm64")}.lock').read_text()
                     self.assertIn(own, [path.read_text() for path in (repo / '.out/locks').iterdir() if len(path.stem) == 64])
+            # The workspace can ask for packages of other platforms too.
+            settings = repo / 'pnpm-workspace.yaml'
+            before = settings.read_text()
+            settings.write_text(before + 'supportedArchitectures:\n  libc:\n    - current\n    - musl\n')
+            path = build(six).split('artifact //pnpm:start/log: ')[1].splitlines()[0]
+            self.assertIn(f'\nwatcher-linux-{cpu}-glibc\nwatcher-linux-{cpu}-musl\n', (repo / path).read_text())
+            settings.write_text(before)
             if cpu == 'arm64':
                 (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', 'Node.file(".nvmrc", Musl)'))
                 self.assertIn('Node 22.12.0 has no musl build for arm64; use Glibc', build(six, 1))
@@ -1192,9 +1199,10 @@ fi
         self.assertIn("pnpm-lock.yaml pins Node 24.9.0, but the plan's Node is 24.10.0", self.cli('build', cwd=repo, code=1))
 
     def test_pnpm_install_scripts(self):
-        # Only packages that the workspace lists run install scripts, and without a network.
+        # Only packages that the workspace lists run install scripts, without a
+        # network, but with what the plan gives them.
         repo = self.work / 'scripts'
-        script = 'node -e "fetch(\'https://registry.npmjs.org\').catch(() => fs.appendFileSync(\'ran.txt\', process.env.npm_package_name + \' ran offline\'))"'
+        script = 'node -e "fetch(\'https://registry.npmjs.org\').catch(() => fs.appendFileSync(\'ran.txt\', process.env.npm_package_name + \' ran offline\' + fs.readFileSync(process.env.npm_config_listed_module)))"'
         for name in ('listed', 'other'):
             (repo / name).mkdir(parents=True)
             (repo / name / 'package.json').write_text(json.dumps({'name': name, 'version': '1.0.0', 'scripts': {'postinstall': script}}))
@@ -1237,12 +1245,15 @@ fi
             import pf.Node
             import pf.Pnpm
 
-            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: Node.release("24.9.0", Musl), pins: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] })
+            app_ = Pnpm.workspace_with(
+                { name: "//app", group: "app", root: "", node: Node.release("24.9.0", Musl), pins: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] },
+                { env: [{ name: "npm_config_listed_module", value: Build.input_path("given/module") }], inputs: [Build.text(" with a module", "given/module")] },
+            )
 
             plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))]
             """))
         ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
-        listed, everything = 'listed ran offline', 'dangerouslyAllowAllBuilds: true\n'
+        listed, everything = 'listed ran offline with a module', 'dangerouslyAllowAllBuilds: true\n'
         for pnpm, before, settings, expected in [
                 (ten, '', 'onlyBuiltDependencies: ["listed"]\n', listed),
                 (ten, '', everything, ''),

@@ -102,11 +102,12 @@ Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
-[examples/repositories](examples/repositories) holds complete plans for eight
-public repositories: a 32-project monorepo of web apps, a 20-member workspace, a
+[examples/repositories](examples/repositories) holds complete plans for nine
+repositories: a 32-project monorepo of web apps, a 20-member workspace, a
 single package, a Nuxt site's command-line tool and the specs that use its
 packages from JSR, an Elm site whose packages run install scripts, a Dart
-command-line tool, packages for Flutter, and a Rust crate with 450 dependencies.
+command-line tool, packages for Flutter, a Rust crate with 450 dependencies, and an
+Astro site.
 
 `Node.file` reads the release from `.nvmrc`, `.node-version`, or the
 `pnpm-lock.yaml` of a project that pins Node in `devEngines.runtime`. Without such
@@ -541,10 +542,27 @@ pnpm runs the install scripts of the packages that the workspace lists in
 `onlyBuiltDependencies` or `allowBuilds`, and of no others, even if it sets
 `dangerouslyAllowAllBuilds`. They have no network and no compiler. That is enough
 for packages such as `esbuild`, `elm` and `lamdera`, whose scripts only link an
-executable from a platform package that the lockfile pins. A script that downloads
-a file fails. pnpm 9 also runs unlisted scripts, so Six runs none for it. The
-workspace's own hooks, such as `prepare`, do not run during the install. Name
-them in `scripts`, or call them with `Pnpm.run`.
+executable from a platform package that the lockfile pins. pnpm 9 also runs unlisted
+scripts, so Six runs none for it. The workspace's own hooks, such as `prepare`, do
+not run during the install. Name them in `scripts`, or call them with `Pnpm.run`.
+
+A script that downloads a native module fails, unless the plan supplies the module.
+`Pnpm.workspace_with` gives install scripts environment variables and inputs. For
+`better-sqlite3` 12, that is the variable `npm_config_better_sqlite3_local_prebuilds`
+and a directory with an archive that Six built:
+
+```roc
+petalnet = sqlite.and_then(|built| Pnpm.workspace_with({ ... }, {
+	env: [{ name: "npm_config_better_sqlite3_local_prebuilds", value: Build.input_path("prebuilds") }],
+	inputs: [Build.artifact(built, "prebuilds", "prebuilds")],
+}))
+```
+
+The [monorepo plan](examples/repositories/monorepo/plan.roc) has the rest. It compiles
+the module with Zig, against the headers of the Node that loads it.
+
+Six downloads the packages for the platform that the plan's Node runs on, and for any
+others that `supportedArchitectures` in `pnpm-workspace.yaml` lists.
 
 pnpm 11 needs Node 22.13 or later. The x86-64 `node.lock` that Six carries is
 older, so name a release with `Node.release` or `Node.file`. pnpm 12 is a native

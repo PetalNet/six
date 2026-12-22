@@ -58,7 +58,13 @@ Pnpm := [].{
 	## the install scripts of the packages that the workspace allows, without a
 	## network. The workspace's own hooks, such as `prepare`, do not run.
 	workspace : Spec -> Build(Workspace)
-	workspace = |spec| spec.node.and_then(|toolchain| install_with(spec, toolchain)).with_origins([npm])
+	workspace = |spec| workspace_with(spec, { env: [], inputs: [] })
+
+	## Like `workspace`, with more for the packages' own install scripts to use.
+	## For one that would download a native module, that is a variable that
+	## names an input with a module that Six built.
+	workspace_with : Spec, { env : List(Build.Env), inputs : List(Build.Input) } -> Build(Workspace)
+	workspace_with = |spec, given| spec.node.and_then(|toolchain| install_with(spec, given, toolchain)).with_origins([npm])
 
 	## Runs the build scripts of a member, after those of the members it uses.
 	## The output `files` holds what they wrote, relative to the member.
@@ -71,8 +77,8 @@ Pnpm := [].{
 	run = |self, command| (self.run)(command)
 }
 
-install_with : Pnpm.Spec, Str -> Build(Pnpm.Workspace)
-install_with = |spec, toolchain| Build.all([
+install_with : Pnpm.Spec, Given, Str -> Build(Pnpm.Workspace)
+install_with = |spec, given, toolchain| Build.all([
 	Build.read_source(under(spec.root, "pnpm-lock.yaml"), |text| Ok(text)),
 	Build.read_source(under(spec.root, "package.json"), |text| Ok(text)),
 	Build.all(spec.config.keep_if(|path| path == ".npmrc" or path == "pnpm-workspace.yaml").map(|path| Build.read_source(under(spec.root, path), |text| Ok(text)))).map(|texts| Str.join_with(texts, "\n")),
@@ -88,10 +94,10 @@ install_with = |spec, toolchain| Build.all([
 				Ok({ before, after }) => (before, after)
 				Err(_) => (probed, "")
 			}
-			match (read_lock(documents(lock).main, platform_name, version, sources), pinned_pnpm(manifest, documents(lock).tools, platform_name, sources)) {
+			match (read_lock(documents(lock).main, supported(settings, platform_name), version, sources), pinned_pnpm(manifest, documents(lock).tools, platform_name, sources)) {
 				(Ok(locked), Ok(pnpm)) => Build.all(
 					members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
-				).map(|members| describe(spec, toolchain, default_registry(sources), locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
+				).map(|members| describe(spec, given, toolchain, default_registry(sources), locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
 				(Err(message), _) => Build.fail(message)
 				(_, Err(message)) => Build.fail(message)
 			}
@@ -101,6 +107,9 @@ install_with = |spec, toolchain| Build.all([
 )
 
 npm = "https://registry.npmjs.org"
+
+## What only install scripts get.
+Given : { env : List(Build.Env), inputs : List(Build.Input) }
 
 under : Str, Str -> Str
 under = |root, path| if (root == "" or root == ".") path else if (path == "." or path == "") root else "${root}/${path}"
@@ -220,8 +229,8 @@ entries = |text, section| text.replace_each("\r\n", "\n").split_on("\n").fold(
 unquote : Str -> Str
 unquote = |text| text.drop_prefix("'").drop_suffix("'")
 
-read_lock : Str, Str, Str, Sources -> Try(Locked, Str)
-read_lock = |text, platform_name, node_version, sources| {
+read_lock : Str, List((Str, List(Str))), Str, Sources -> Try(Locked, Str)
+read_lock = |text, platforms, node_version, sources| {
 	if !text.starts_with("lockfileVersion: '9.0'") {
 		return Err("pnpm-lock.yaml does not have version 9.0, which pnpm 9 to 12 write")
 	}
@@ -252,7 +261,7 @@ read_lock = |text, platform_name, node_version, sources| {
 			})
 		},
 	)?
-	found = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, platform_name)).map_try(|{ key, lines }| locate(key, lines, sources))?
+	found = entries(text, "packages").keep_if(|{ lines, .. }| installs(lines, platforms)).map_try(|{ key, lines }| locate(key, lines, sources))?
 	for place in found {
 		match place {
 			Runtime(version) if version != node_version => {
@@ -302,14 +311,29 @@ resolve = |from, link| {
 	if (parts.is_empty()) "." else Str.join_with(parts, "/")
 }
 
-## Whether a package is for a platform, such as `x64 musl`. pnpm skips the others.
-installs : List(Str), Str -> Bool
-installs = |lines, platform_name| [("os", "linux"), ("cpu", (platform_name.split_first(" ").map_ok(|{ before, .. }| before) ?? "")), ("libc", (platform_name.split_first(" ").map_ok(|{ after, .. }| after) ?? ""))].all(
-	|(field, ours)| match lines.find_first(|line| line.starts_with("${field}: [")) {
+## What pnpm installs packages for: a platform, such as `x64 musl`, or those that
+## `supportedArchitectures` in pnpm-workspace.yaml lists for a field.
+supported : Str, Str -> List((Str, List(Str)))
+supported = |settings, platform_name| {
+	listed = entries(settings, "supportedArchitectures")
+	cpu = platform_name.split_first(" ").map_ok(|{ before, .. }| before) ?? ""
+	libc = platform_name.split_first(" ").map_ok(|{ after, .. }| after) ?? ""
+	[("os", "linux"), ("cpu", cpu), ("libc", libc)].map(
+		|(field, ours)| match listed.find_first(|{ key, .. }| key == field) {
+			Ok({ lines, .. }) => (field, lines.map(|line| unquote(line.drop_prefix("- ").replace_each("\"", "'"))).map(|name| if (name == "current") ours else name))
+			Err(_) => (field, [ours])
+		},
+	)
+}
+
+## Whether a package is for one of the platforms. pnpm skips the others.
+installs : List(Str), List((Str, List(Str))) -> Bool
+installs = |lines, platforms| platforms.all(
+	|(field, wanted)| match lines.find_first(|line| line.starts_with("${field}: [")) {
 		Err(_) => Bool.True
 		Ok(line) => {
 			listed = line.drop_prefix("${field}: [").drop_suffix("]").split_on(",").map(|name| unquote(name.trim()))
-			listed.contains(ours) or listed.contains("any") or (listed.all(|name| name.starts_with("!")) and !listed.contains("!${ours}"))
+			listed.contains("any") or wanted.any(|ours| listed.contains(ours) or (listed.all(|name| name.starts_with("!")) and !listed.contains("!${ours}")))
 		}
 	},
 )
@@ -476,8 +500,8 @@ download = |{ id, url, digest, .. }, unpack| Build.fetch({ name: "//npm:${id}", 
 
 ## `registry` is the default one, or empty for npm's. `running` holds the members
 ## that may declare executables.
-describe : Pnpm.Spec, Str, Str, Locked, Tool, List(Str) -> Pnpm.Workspace
-describe = |spec, toolchain, registry, locked, pinned, running| {
+describe : Pnpm.Spec, Given, Str, Str, Locked, Tool, List(Str) -> Pnpm.Workspace
+describe = |spec, given, toolchain, registry, locked, pinned, running| {
 	{ importers, tarballs, local } = locked
 	pnpm_tool = download(pinned.tarball, TarGz({ strip: 1 }))
 	members = members_of(locked)
@@ -515,12 +539,12 @@ describe = |spec, toolchain, registry, locked, pinned, running| {
 					Run({
 						toolchain,
 						argv: [node_path, ".six/install.mjs", Str.join_with(importers.map(|{ path, .. }| path), "\n"), if (registry == "") "http://127.0.0.1:4873/" else "${registry}/"].concat((pinned.command)(".six/pnpm")).concat(pinned.flags),
-						env: base_env.append({ name: "CI", value: "true" }),
+						env: base_env.append({ name: "CI", value: "true" }).concat(given.env),
 						inputs: checkout(
 							manifests.append("pnpm-lock.yaml").concat(members.map(|path| "${path}/package.json")).drop_if(|path| covers(install_local, path)),
 						).concat(install_local.map(|path| clean(path, []))).concat(bins).concat(
 							tarballs.map_with_index(|{ path, .. }, i| Build.artifact(fetched.get(i) ?? pnpm, "source", ".six/${path}")),
-						).concat([Build.artifact(pnpm, "source", ".six/pnpm"), Build.text(install_script, ".six/install.mjs")]).concat(if (tarballs.any(|{ path, .. }| path.starts_with("git/"))) [Build.text(git_script, ".six/bin/git")] else []),
+						).concat([Build.artifact(pnpm, "source", ".six/pnpm"), Build.text(install_script, ".six/install.mjs")]).concat(if (tarballs.any(|{ path, .. }| path.starts_with("git/"))) [Build.text(git_script, ".six/bin/git")] else []).concat(given.inputs),
 						outputs: importers.map(|{ path, .. }| Build.tree(modules(path), modules(path))),
 					}),
 				),
