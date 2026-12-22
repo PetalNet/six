@@ -5,9 +5,10 @@ The same plan builds [local packages](six.json) that discover dependencies at bu
 Use it on a local filesystem with Linux user namespaces, `flock`, and atomic
 directory rename. The executor and server share a store.
 
-**On Linux and in WSL2, a repository's own tools run only in a sandbox.** Windows
-has none for native actions, so build only repositories that you trust there. [What
-Six trusts](#trust-and-limits) has the details.
+**Run Six only in repositories that you trust.** A `plan.roc` can read any file that
+you can, and may be able to send it to a server, even if you only run `six` to list the
+groups. On Linux and in WSL2, a repository's tools run only in a sandbox. [What Six
+trusts](#trust-and-limits) has the details.
 
 Install Bash, bubblewrap (`bwrap`), curl, GNU tar, xz, zstd, coreutils,
 `cmp` and `flock`. No system Zig or Roc is required. The checks also use
@@ -1027,6 +1028,10 @@ user cache. Moving a workspace within a file system keeps its results.
 A commit could also change an `.out` that Six made. So while Git tracks any file there,
 each build starts over. Six cannot notice other programs that change `.out`, so do not
 unpack an archive from someone else over a workspace.
+
+Roc compiles the plan with your rights. A file import, as in `import "../notes.txt" as
+notes : Str`, can lead out of the workspace through `..` or a link, in `plan.roc`, its
+modules or an imported package. The plan can then put the text in a download's URL.
 
 Native Windows actions have no sandbox, so a plan there can run any program that its
 lock pins, with your rights.
