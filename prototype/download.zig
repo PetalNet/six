@@ -20,8 +20,8 @@ var pinning: std.Io.Mutex = .init;
 /// Unpacking shares one staging directory, and pins may share an archive.
 var unpacking: std.Io.Mutex = .init;
 
-/// Compilers in npm packages can exceed 64 MiB compressed.
-const max_bytes = 512 * 1024 * 1024;
+/// Android's NDK is 689 MiB.
+const max_bytes = 1024 * 1024 * 1024;
 
 pub const Download = struct {
     path: Str,
@@ -170,18 +170,12 @@ pub const Download = struct {
     }
 
     fn verify(self: Download, io: std.Io, path: Str) !void {
-        const cwd = std.Io.Dir.cwd();
         try engine.requireRegular(io, path);
-        const a = std.heap.page_allocator;
-        const bytes = try cwd.readFileAlloc(io, path, a, .limited(max_bytes));
-        defer a.free(bytes);
         if (self.sha256) |hex| {
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            const digest = try hashFile(std.crypto.hash.sha2.Sha256, io, path);
             if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), hex)) return error.SourceChecksumMismatch;
         } else {
-            var digest: [64]u8 = undefined;
-            std.crypto.hash.sha2.Sha512.hash(bytes, &digest, .{});
+            const digest = try hashFile(std.crypto.hash.sha2.Sha512, io, path);
             if (!std.mem.eql(u8, &digest, &try self.sha512())) return error.SourceChecksumMismatch;
         }
     }
@@ -201,7 +195,7 @@ pub const Download = struct {
             return false;
         } else |err| switch (err) {
             error.FileNotFound => {},
-            error.SourceChecksumMismatch, error.StreamTooLong => {}, // replaced below
+            error.SourceChecksumMismatch => {}, // replaced below
             else => return err,
         }
         // Different downloads may run at once, even of the same bytes.
@@ -227,9 +221,7 @@ pub const Download = struct {
         const tmp = try std.fmt.allocPrint(a, ".out/sources/.pinning-{x}", .{std.hash.Wyhash.hash(0, self.url)});
         defer cwd.deleteFile(io, tmp) catch {};
         try self.transfer(io, a, tmp);
-        const bytes = try cwd.readFileAlloc(io, tmp, a, .limited(max_bytes));
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const digest = try hashFile(std.crypto.hash.sha2.Sha256, io, tmp);
         var pinned = self;
         pinned.unpinned = null;
         pinned.sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
@@ -303,6 +295,26 @@ pub const Download = struct {
         return .failed;
     }
 };
+
+/// The digest of a file, without holding all of it.
+fn hashFile(comptime Hash: type, io: std.Io, path: Str) ![Hash.digest_length]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    var hash = Hash.init(.{});
+    while (true) {
+        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => |e| return e,
+        };
+        hash.update(chunk);
+        reader.interface.toss(chunk.len);
+    }
+    var digest: [Hash.digest_length]u8 = undefined;
+    hash.final(&digest);
+    return digest;
+}
 
 /// What a host tool wrote, or null if there is no such tool.
 fn output(io: std.Io, a: Allocator, argv: []const Str, input: Str, stderr: std.process.SpawnOptions.StdIo) !?struct { ok: bool, text: Str } {
