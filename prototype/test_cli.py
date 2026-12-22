@@ -314,8 +314,7 @@ fi
         # Start with just the source and the user cache. run.sh
         # builds stage one in a disposable workspace, then stage two here.
         shutil.rmtree(self.work / 'platform/targets')
-        for path in self.out.iterdir():
-            path.unlink()
+        shutil.rmtree(self.out)
         subprocess.run(['bash', 'run.sh', 'self'], cwd=self.work, check=True, timeout=300)
         lines = (self.out / 'stage1.sha256').read_text().splitlines()
         self.assertEqual(len(lines), 5)

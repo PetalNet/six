@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 bash provision.sh
+mkdir -p .out
 toolchains="${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains"
 
 # The executor is one static binary that provisions its own
