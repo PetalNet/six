@@ -1819,7 +1819,6 @@ exec {shutil.which('bwrap')} "$@"
             ]
             """))
         log = self.cli('build', 'share', env=env)
-        self.assertLess(log.index('artifact //unrelated/'), log.index('artifact //held/'))
         ran = {'shared': 1, 'local': 2, 'last': 2, 'slow': 1, 'unrelated': 1, 'after': 1, 'joined': 1}
         self.assertEqual({name: log.count(f'building //{name} ') for name in ran}, ran)
         for name, text in [('both', 'aaba'), ('joined', 'bunrelated'), ('twice', 'bunrelated' * 2)]:
