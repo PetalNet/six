@@ -1781,6 +1781,10 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
     // Tool output goes to a host-side log beside (not inside) the scratch
     // directory, then to the caller's log, which may be a remote client.
     const log_path = try std.fmt.allocPrint(allocator, "{s}.log", .{work});
+    // Opened before the tool runs, which could put links in their place.
+    var buffer: [2]Tail = undefined;
+    var tails: []Tail = buffer[0..0];
+    defer for (tails) |tail| tail.file.close(io);
     const term = blk: {
         // Never write through a link that came with the repository.
         cwd.deleteFile(io, log_path) catch |err| if (err != error.FileNotFound) return err;
@@ -1795,17 +1799,14 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
             break :out try cwd.createFile(io, captured, .{});
         } else null;
         defer if (stdout_file) |file| file.close(io);
-        // Opened before the tool runs, which could put links in their place.
-        var tails: [2]Tail = undefined;
-        for (job.logs, tails[0..job.logs.len]) |path, *tail| tail.* = .{
-            .held = try .initCapacity(allocator, 64 * 1024),
-            .file = try cwd.openFile(io, path, .{}),
-        };
-        defer for (tails[0..job.logs.len]) |tail| tail.file.close(io);
-        var following = if (job.messages != null) io.concurrent(Tail.follow, .{ tails[0..job.logs.len], io, job }) catch null else null;
+        for (job.logs, 0..) |path, i| {
+            buffer[i] = .{ .path = path, .held = try .initCapacity(allocator, 64 * 1024), .file = try cwd.openFile(io, path, .{}) };
+            tails = buffer[0 .. i + 1];
+        }
+        var following = if (job.messages != null) io.concurrent(Tail.follow, .{ tails, io, job }) catch null else null;
         defer if (job.messages != null) {
             if (following) |*future| future.cancel(io);
-            for (tails[0..job.logs.len]) |*tail| tail.read(io, job, true) catch {};
+            for (tails) |*tail| tail.read(io, job, true) catch {};
         };
         var child = spawn(io, .{
             .argv = argv,
@@ -1834,16 +1835,10 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
         }
         break :blk try child.wait(io);
     };
-    if (cwd.readFileAlloc(io, log_path, allocator, .limited(1024 * 1024))) |bytes| {
-        try log.writeAll(bytes);
-    } else |err| try log.print("(tool log {s} unavailable: {s})\n", .{ log_path, @errorName(err) });
-    if (term != .exited or term.exited != 0) {
-        // A failing check reports on its captured output.
-        if (action.stdout) |path| if (cwd.readFileAlloc(io, try std.fs.path.join(allocator, &.{ work, path }), allocator, .limited(1024 * 1024))) |bytes| {
-            try log.writeAll(bytes);
-        } else |_| {};
-        return error.BuildFailed;
-    }
+    const failed = term != .exited or term.exited != 0;
+    // A failing check reports on its captured output.
+    for (tails[0..if (failed) tails.len else 1]) |tail| try tail.writeEnd(io, allocator, log);
+    if (failed) return error.BuildFailed;
 }
 
 fn publishResults(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, task: Task, action: Action, work: []const u8, receipt: []const u8) ![]const Stored {
@@ -2565,6 +2560,7 @@ const message_allocator = std.heap.smp_allocator;
 
 /// Follows what a tool appends to a file while it runs.
 const Tail = struct {
+    path: []const u8,
     file: std.Io.File,
     offset: u64 = 0,
     /// The start of a line whose end is still to come.
@@ -2583,6 +2579,21 @@ const Tail = struct {
             self.held.replaceRangeAssumeCapacity(0, end, "");
             if (!full) return;
         }
+    }
+
+    /// Writes the last MiB, and where the rest is if there is more.
+    fn writeEnd(self: Tail, io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) !void {
+        const size = try self.file.length(io);
+        const start = size -| 1024 * 1024;
+        const bytes = try a.alloc(u8, @intCast(size - start));
+        const text = bytes[0..try self.file.readPositionalAll(io, bytes, start)];
+        if (start == 0) return log.writeAll(text);
+        // Leave out the line that `start` cuts, unless there is no other.
+        const line = if (std.mem.findScalar(u8, text, '\n')) |at| at + 1 else 0;
+        const shown = if (line < text.len) text[line..] else text;
+        try log.writeAll(shown);
+        if (!std.mem.endsWith(u8, shown, "\n")) try log.writeAll("\n");
+        try log.print("(above is only the end of {s}, which has {d} bytes)\n", .{ self.path, size });
     }
 
     fn follow(tails: []Tail, io: std.Io, job: *Job) void {

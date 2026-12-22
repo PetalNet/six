@@ -524,6 +524,39 @@ fi
             times.write_text('[{"name": 3')
             self.assertFalse([e for e in build('top') if 'expected_ms' in e])
 
+    def test_long_logs(self):
+        # Past 1 MiB, a log shows its end and says where the rest is.
+        count = 60000
+        lines = f'i=0; while [ $i -lt {count} ]; do echo line $i of a long log; i=$((i+1)); done; echo THE END'
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            env = [{ name: "PATH", value: "/bin" }]
+
+            run = |name, script| Build.task("//${name}", name, Run({
+                toolchain: "node.lock", argv: ["/bin/sh", "-c", script], env, inputs: [], outputs: [Build.output("text", "text")],
+            }))
+
+            captured = Build.task("//captured", "captured", Capture({
+                toolchain: "node.lock", argv: ["/bin/sh", "-c", "LINES; exit 1"], env, inputs: [], output: "text",
+            }))
+
+            plan : Plan
+            plan = { outputs: [run("log", "LINES; exit 1"), captured, run("passes", "LINES; echo >/tmp/out/text")] }
+            """).replace('LINES', lines.replace('$', '\\$')))
+        whole = ''.join(f'line {i} of a long log\n' for i in range(count)) + 'THE END\n'
+        self.assertGreater(len(whole), 1 << 20)
+        for group in ('log', 'captured', 'passes'):
+            with self.subTest(group):
+                log = self.cli('build', group, code=group != 'passes')
+                shown, path, size = re.search(r'(?s)files only\)\n(.*)\(above is only the end of (\S+), which has (\d+) bytes\)\n', log).groups()
+                self.assertEqual((int(size), (self.work / path).read_text()), (len(whole), whole))
+                self.assertTrue(whole.endswith('\n' + shown))
+                self.assertGreater(len(shown), (1 << 20) - 40)
+
     def test_self_build(self):
         # Start with just the source and the user cache. run.sh
         # builds stage one in a disposable workspace, then stage two here.

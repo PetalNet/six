@@ -993,7 +993,7 @@ An identical plan keeps its generation; a different one reports added, changed,
 removed, and unchanged tasks. A Roc compile error, failing configurer, or
 invalid plan fails that build and leaves the previous generation in place.
 Sandboxed tool output is captured to `.out/work/<key>.log` and forwarded to the
-client. A server logs a failed build, malformed request, or vanished client and
+client, which gets the last MiB of a longer log and its path. A server logs a failed build, malformed request, or vanished client and
 serves the next request; a build whose client disconnects still runs to
 completion and fills the cache.
 
