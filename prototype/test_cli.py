@@ -1225,6 +1225,11 @@ fi
         self.assertEqual(ran, [':node', ':install', '/greeting:build', '/app:build', ':start'])
         self.assertEqual(output(log, 'log').read_text(), 'Hello, pnpm! 3 is odd.\n')
         self.assertEqual(build()[1], [])
+        # The plans for public repositories still fit the platform.
+        for plan in (ROOT / 'examples/repositories').glob('*/plan.roc'):
+            shutil.copy(plan, repo / 'other.roc')
+            checked = subprocess.run([ROOT / '.out/roc', 'check', 'other.roc'], cwd=repo, capture_output=True, text=True)
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
         # Local installs and builds never reach an action.
         for stale in ('greeting/dist/index.js', 'greeting/node_modules/x.js', 'app/dist/main.js', 'node_modules/is-odd/index.js'):
             (repo / stale).parent.mkdir(parents=True, exist_ok=True)

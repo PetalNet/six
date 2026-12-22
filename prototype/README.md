@@ -116,6 +116,9 @@ Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
+[examples/repositories](examples/repositories) holds complete plans for two public
+repositories, a 20-member workspace and a single package.
+
 `node.lock` means Six's own Node 22.12.0 with musl. Some native packages, such as
 `@duckdb/node-api` 1.x, publish only glibc builds; `node-glibc.lock` runs the
 official Node with glibc from pinned Arch Linux packages. Either way, pnpm
