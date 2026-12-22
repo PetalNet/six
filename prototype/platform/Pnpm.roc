@@ -46,7 +46,9 @@ Pnpm := [].{
 	## `sources` adds files that only this command reads, relative to the root.
 	Command : { name : Str, group : Str, member : Str, args : List(Str), sources : List(Str), outputs : List(Str) }
 
-	## Installs the packages that pnpm-lock.yaml pins, without install scripts.
+	## Installs the packages that pnpm-lock.yaml pins. From version 10, pnpm runs
+	## the install scripts of the packages that the workspace allows, without a
+	## network. The workspace's own hooks, such as `prepare`, do not run.
 	workspace : Spec -> Build(Workspace)
 	workspace = |spec| spec.node.and_then(|toolchain| install_with(spec, toolchain)).with_origins([npm])
 
@@ -347,7 +349,11 @@ pinned_pnpm = |manifest, tools, platform_name, integrity| {
 		described = |digest| {
 			tarball: { id: "pnpm@${version}", path: tarball_path("pnpm", version), digest },
 			command: |directory| [node_path, "${directory}/bin/pnpm.cjs"],
-			flags: if (major == "11") newer else [],
+			flags: match major {
+				"9" => ["--ignore-scripts"]
+				"10" => [allowed_only]
+				_ => newer
+			},
 		}
 		match locked("pnpm") {
 			_ if hash != "" => Ok(described(Sha512(hash)))
@@ -358,10 +364,14 @@ pinned_pnpm = |manifest, tools, platform_name, integrity| {
 	}
 }
 
+# Only the packages that the workspace lists may run install scripts, even if it
+# allows all. pnpm 9 also runs those that it does not list, so there none run.
+allowed_only = "--config.dangerously-allow-all-builds=false"
+
 # From version 11, pnpm asks the registry how old each locked package is and who
 # published it. That is a check on changes to the lockfile, and needs a network.
 # It also lets a project keep packages in pnpm's store, which no output holds.
-newer = ["--config.minimum-release-age=0", "--config.trust-policy=off", "--config.enable-global-virtual-store=false"]
+newer = [allowed_only, "--config.minimum-release-age=0", "--config.trust-policy=off", "--config.enable-global-virtual-store=false"]
 
 download : Tarball, Build.Unpack -> Build(Build.Built)
 download = |{ id, path, digest }, unpack| Build.fetch({ name: "//npm:${id}", group: "pnpm", url: "${npm}/${path}", digest, unpack })
@@ -567,6 +577,13 @@ install_script = Str.join_with(
 		"}",
 		"const missing = [];",
 		"const members = process.argv[2].split(\"\\n\");",
+		"// The workspace's own hooks need sources that this action does not read.",
+		"for (const path of members.map((member) => member + \"/package.json\")) {",
+		"  const manifest = JSON.parse(readFileSync(path, \"utf8\"));",
+		"  const hooks = Object.keys(manifest.scripts ?? {}).filter((name) => /^(pnpm:devPreinstall|(pre|post)?(install|prepare)|prepublish)$/.test(name));",
+		"  for (const name of hooks) delete manifest.scripts[name];",
+		"  if (hooks.length) writeFileSync(path, JSON.stringify(manifest, null, 2));",
+		"}",
 		"createServer((request, response) => {",
 		"  const path = \".six/registry\" + decodeURIComponent(request.url);",
 		"  if (path.endsWith(\".tgz\") && existsSync(path)) return createReadStream(path).pipe(response);",
@@ -574,7 +591,7 @@ install_script = Str.join_with(
 		"  response.writeHead(404).end();",
 		"}).listen(4873, \"127.0.0.1\", () => {",
 		"  const [pnpm, ...first] = process.argv.slice(3);",
-		"  const flags = [\"--frozen-lockfile\", \"--ignore-scripts\", \"--config.save=false\", \"--store-dir\", \"/tmp/store\", \"--registry\", \"http://127.0.0.1:4873/\", \"--reporter\", \"append-only\"];",
+		"  const flags = [\"--frozen-lockfile\", \"--config.save=false\", \"--store-dir\", \"/tmp/store\", \"--registry\", \"http://127.0.0.1:4873/\", \"--reporter\", \"append-only\"];",
 		"  spawn(pnpm, [...first, \"install\", ...flags], { stdio: \"inherit\" }).on(\"exit\", (code) => {",
 		"    for (const path of missing) console.error(\"Six did not download \" + path);",
 		"    for (const name of [\".modules.yaml\", \".pnpm-workspace-state-v1.json\"]) rmSync(\"node_modules/\" + name, { force: true });",

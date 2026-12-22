@@ -1406,6 +1406,75 @@ fi
         (repo / 'plan.roc').write_text(plan.replace('NODE', 'Node.release("24.10.0", Musl)'))
         self.assertIn("pnpm-lock.yaml pins Node 24.9.0, but the plan's Node is 24.10.0", self.cli('build', cwd=repo, code=1))
 
+    def test_pnpm_install_scripts(self):
+        # Only packages that the workspace lists run install scripts, and without a network.
+        repo = self.work / 'scripts'
+        script = 'node -e "fetch(\'https://registry.npmjs.org\').catch(() => fs.appendFileSync(\'ran.txt\', process.env.npm_package_name + \' ran offline\'))"'
+        for name in ('listed', 'other'):
+            (repo / name).mkdir(parents=True)
+            (repo / name / 'package.json').write_text(json.dumps({'name': name, 'version': '1.0.0', 'scripts': {'postinstall': script}}))
+        locked = textwrap.dedent("""\
+            lockfileVersion: '9.0'
+
+            settings:
+              autoInstallPeers: true
+              excludeLinksFromLockfile: false
+
+            importers:
+
+              .:
+                dependencies:
+                  listed:
+                    specifier: file:listed
+                    version: file:listed
+                  other:
+                    specifier: file:other
+                    version: file:other
+
+            packages:
+
+              listed@file:listed:
+                resolution: {directory: listed, type: directory}
+
+              other@file:other:
+                resolution: {directory: other, type: directory}
+
+            snapshots:
+
+              listed@file:listed: {}
+
+              other@file:other: {}
+            """)
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Node
+            import pf.Pnpm
+
+            app_ = Pnpm.workspace({ name: "//app", group: "app", root: "", node: Node.release("24.9.0", Musl), integrity: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] })
+
+            plan = [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], sources: [], outputs: [] })))]
+            """))
+        ten = json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager']
+        listed, everything = 'listed ran offline', 'dangerouslyAllowAllBuilds: true\n'
+        for pnpm, before, settings, expected in [
+                (ten, '', 'onlyBuiltDependencies: ["listed"]\n', listed),
+                (ten, '', everything, ''),
+                ('pnpm@12.30.1', PNPM_12_PIN, 'allowBuilds:\n  "listed@file:listed": true\n  "other@file:other": false\n', listed),
+                ('pnpm@12.30.1', PNPM_12_PIN, everything, None)]:
+            (repo / 'package.json').write_text(json.dumps({
+                'packageManager': pnpm, 'dependencies': {'listed': 'file:listed', 'other': 'file:other'},
+                # The project's own hook does not run either.
+                'scripts': {'prepare': 'exit 1', 'start': 'for name in listed other; do cat node_modules/$name/ran.txt 2>/dev/null || true; done'}}))
+            (repo / 'pnpm-workspace.yaml').write_text('packages: []\n' + settings)
+            (repo / 'pnpm-lock.yaml').write_text(before + locked)
+            log = self.cli('build', cwd=repo, code=1 if expected is None else 0)
+            if expected is None:
+                self.assertIn('ERR_PNPM_IGNORED_BUILDS', log)
+            else:
+                self.assertEqual((repo / log.split('artifact //app:ran/log: ')[1].splitlines()[0]).read_text(), expected)
+
     def test_pnpm_local_paths(self):
         repo = self.work / 'local'
         manifests = {

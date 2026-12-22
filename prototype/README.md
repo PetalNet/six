@@ -117,8 +117,9 @@ Drop `pnpm-workspace.yaml` from `config` if the repository has none, and add
 work](#a-plan-can-install-and-build-a-pnpm-workspace) covers what each action
 sees.
 
-[examples/repositories](examples/repositories) holds complete plans for two public
-repositories, a 20-member workspace and a single package.
+[examples/repositories](examples/repositories) holds complete plans for three public
+repositories: a 20-member workspace, a single package, and an Elm site whose
+packages run install scripts.
 
 `Node.file` reads the release from `.nvmrc`, `.node-version`, or the
 `pnpm-lock.yaml` of a project that pins Node in `devEngines.runtime`. Without such
@@ -651,9 +652,8 @@ libraries `c` and `unwind`. `Zig.roc` knows nothing about Rust.
 
 [`Pnpm.workspace`](platform/Pnpm.roc) runs the pnpm that `packageManager` pins.
 Six downloads pnpm and each tarball in `pnpm-lock.yaml`, checks them against
-their hashes, and serves them to `pnpm install --frozen-lockfile
---ignore-scripts` inside the sandbox, which has no network. pnpm itself lays out
-`node_modules`:
+their hashes, and serves them to `pnpm install --frozen-lockfile` inside the
+sandbox, which has no network. pnpm itself lays out `node_modules`:
 
 ```roc
 report = Pnpm.workspace({
@@ -689,7 +689,16 @@ them all. Give a file that one command reads to that command instead.
 It needs a version 9 lockfile, and pnpm 9, 10, 11 or 12 pinned in
 `packageManager`. If the pin has no hash, pass pnpm's npm integrity as
 `integrity`. Packages come from npm's registry or from the workspace. Git
-dependencies and other registries are refused. Install scripts do not run.
+dependencies and other registries are refused.
+
+pnpm runs the install scripts of the packages that the workspace lists in
+`onlyBuiltDependencies` or `allowBuilds`, and of no others, even if it sets
+`dangerouslyAllowAllBuilds`. They have no network and no compiler. That is enough
+for packages such as `esbuild`, `elm` and `lamdera`, whose scripts only link an
+executable from a platform package that the lockfile pins. A script that downloads
+a file fails. pnpm 9 also runs unlisted scripts, so Six runs none for it. The
+workspace's own hooks, such as `prepare`, do not run during the install. Name
+them in `scripts`, or call them with `Pnpm.run`.
 
 pnpm 11 needs Node 22.13 or later. The x86-64 `node.lock` that Six carries is
 older, so name a release with `Node.release` or `Node.file`. pnpm 12 is a native
