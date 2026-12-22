@@ -980,6 +980,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     for (keyed_inputs) |*input| {
         input.exclude = &.{};
         input.executables = &.{};
+        // A kept tree lies in its producer's store entry, whose name says how
+        // it was built. Only its digest matters here.
+        if (input.digest) |digest| if (std.mem.startsWith(u8, digest, tree_pin)) {
+            input.source = null;
+        };
     }
     keyed_action.inputs = keyed_inputs;
     keyed.action = keyed_action;
