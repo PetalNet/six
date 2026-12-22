@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const download = @import("download.zig");
 const events = @import("events.zig");
+const times = @import("times.zig");
 
 const windows = builtin.os.tag == .windows;
 pub const native = "linux-" ++ @tagName(builtin.cpu.arch);
@@ -1047,7 +1048,7 @@ pub fn refuseLinks(io: std.Io, log: *std.Io.Writer) !void {
         ".out",               ".out/actions",   ".out/locks",     ".out/platform",
         ".out/sources",       ".out/store",     ".out/work",      ".out/configure.log",
         ".out/executor.lock", ".out/graph.bin", ".out/plan.json", ".out/provision.log",
-        ".out/six-configure", ".out/roc-cache",
+        ".out/six-configure", ".out/roc-cache", times.path,
     }) |path| {
         const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
@@ -2014,6 +2015,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
     var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, options.jobs);
     defer scheduler.deinit();
+    defer scheduler.times.save(io) catch |err| log.print("cannot write {s}: {s}\n", .{ times.path, @errorName(err) }) catch {};
     scheduler.fail_fast = options.fail_fast;
     scheduler.report = report;
     for (scheduler.jobs) |*job| {
@@ -2268,6 +2270,7 @@ pub const Scheduler = struct {
     allocator: std.mem.Allocator,
     log: *std.Io.Writer,
     report: ?Report = null,
+    times: times.Times,
     /// How the job that `next` returned went.
     latest: struct { cached: bool = false, duration_ms: u64 = 0, bytes: ?u64 = null } = .{},
     stats: *Stats,
@@ -2293,6 +2296,7 @@ pub const Scheduler = struct {
             .allocator = a,
             .log = log,
             .stats = stats,
+            .times = try .load(io, a),
             .results = results,
             .nodes = nodes,
             // A choosing task is ready twice: to choose, then to take its result.
@@ -2349,7 +2353,7 @@ pub const Scheduler = struct {
         try w.writeAll("\n");
         const id: u32 = @intCast(i);
         const kind: events.Kind = if (task.chooses) .choose else if (task.fetch != null) .fetch else if (task.action != null) .action else .group;
-        try self.emit(.{ .task = .{ .id = id, .name = task.name, .kind = kind, .deps = node.deps } });
+        try self.emit(.{ .task = .{ .id = id, .name = task.name, .kind = kind, .deps = node.deps, .expected_ms = if (task.action != null) self.times.expected(task.name) else null } });
         if (node.blocker) |failure| try self.emit(.{ .skipped = .{ .id = id, .needs = failure } });
     }
 
@@ -2517,6 +2521,8 @@ pub const Scheduler = struct {
             try self.fail(tasks, job.index, err, job.logs);
             return null;
         };
+        const task = tasks[job.index];
+        if (task.action != null and job.begun != null) try self.times.add(task.name, job.duration_ms);
         // The job's arena goes with the job.
         const outputs = try self.allocator.alloc(Stored, built.outputs.len);
         for (built.outputs, outputs) |output, *copy| copy.* = .{
@@ -2530,7 +2536,7 @@ pub const Scheduler = struct {
             .digest = if (built.digest) |digest| try self.allocator.dupe(u8, digest) else null,
         };
         // A choosing task stays incomplete until its chosen result is built.
-        if (!tasks[job.index].chooses) {
+        if (!task.chooses) {
             self.complete(job.index);
             try self.succeed(job.index);
         }

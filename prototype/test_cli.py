@@ -448,7 +448,13 @@ fi
             self.assertEqual((of('//top')[1]['result'], of('//top')[1]['tasks']), (ids['//picked'], [ids['//picked']]))
             self.assertEqual({key: events[-1][key] for key in ('ran', 'cached', 'results')},
                              {'ran': 4, 'cached': 0, 'results': [{'id': ids['//top'], 'parts': [ids['//picked']]}]})
-            self.assertEqual({e['event'] for e in build('top')}, {'begin', 'ready', 'task', 'cached', 'chosen', 'done'})
+            again = build('top')
+            self.assertEqual({e['event'] for e in again}, {'begin', 'ready', 'task', 'cached', 'chosen', 'done'})
+            # Cached or not, an action that has run has an estimate.
+            expected = {e['name']: e.get('expected_ms') for e in again if e['event'] == 'task'}
+            self.assertIsNone(expected.pop('//data'))
+            self.assertGreaterEqual(expected['//slow'], 1000)
+            self.assertNotIn(None, expected.values())
 
             events = build('broken', code=1)
             ids = {e['name']: e['id'] for e in events if e['event'] == 'task'}
@@ -460,6 +466,20 @@ fi
             self.assertEqual(skipped['needs'], ids['//broken'])
             self.assertEqual(events[-1]['error'], 'BuildFailed')
             self.assertIn('The plan has no group nope', build('nope', code=1)[-1]['detail'])
+
+            # The median of the last ten runs, for actions that still run. Six
+            # ignores a file that it cannot read.
+            times = self.out / 'times.json'
+            today = int(time.time() // 86400)
+            times.write_text(json.dumps([{'name': '//slow', 'day': today, 'ms': [9000, 1, 2, 3, 4, 700, 800, 900, 950, 960]},
+                                         {'name': '//old', 'day': today - 91, 'ms': [1]}, {'name': '//kept', 'day': today - 80, 'ms': [1]}]))
+            shutil.rmtree(self.out / 'actions')
+            self.assertEqual([e['expected_ms'] for e in build('top') if e.get('name') == '//slow'], [800])
+            kept = {entry['name']: entry['ms'] for entry in json.loads(times.read_text())}
+            self.assertEqual((kept['//slow'][:-1], len(kept['//slow'])), ([1, 2, 3, 4, 700, 800, 900, 950, 960], 10))
+            self.assertEqual(('//old' in kept, '//kept' in kept, '//broken' in kept), (False, True, False))
+            times.write_text('[{"name": 3')
+            self.assertFalse([e for e in build('top') if 'expected_ms' in e])
 
     def test_self_build(self):
         # Start with just the source and the user cache. run.sh

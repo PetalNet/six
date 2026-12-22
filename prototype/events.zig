@@ -41,6 +41,7 @@ pub const Event = union(enum) {
     notice: struct { text: []const u8 },
     ready: struct { jobs: usize },
     /// Names are not unique, since each choice names its own tasks. IDs are.
+    /// `expected_ms` is how long an action of that name usually takes to run.
     task: struct { id: u32, name: []const u8, kind: Kind, deps: []const u32, expected_ms: ?u64 = null },
     /// The task's tool or download starts.
     started: struct { id: u32 },

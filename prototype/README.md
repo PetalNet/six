@@ -1032,6 +1032,11 @@ $ six build --json
 tasks by `id`, because two choices can each name a task alike. Ignore any event or field
 that you do not know. `version` changes only when an existing one does.
 
+Six records how long each action takes in `.out/times.json`, by task name. A `task` event
+has the median of the last ten runs as `expected_ms`, if the action has run before in
+this workspace. Six leaves out failures and cache hits, and forgets an action that has
+not run for 90 days.
+
 A server sends each event in a frame tagged `V`, and the client shows it.
 
 ## Actions consume named artifacts
