@@ -1282,6 +1282,15 @@ fi
             f"    cpu: [{key.split('-')[0]}]\n    os: [linux]\n    libc: [{key.split('-')[1]}]\n" for key, sri in native.items()))
         lock = lock.replace('snapshots:\n', 'snapshots:\n' + ''.join(f"\n  '{name}{key}@2.6.0':\n    optional: true\n" for key in native))
         (repo / 'pnpm-lock.yaml').write_text(lock)
+        newer = {'11.29.1': '+sha512.c13adfdbf6ba9addb9714ca4dc9538819d49c16ed3f142ff1d509c259df825378f6884aa6c673b0c67ded5d08e7ca5e052393a4d638f72ef3981472989836c73', '12.30.1': ''}
+        # pnpm 12 pins its own executables in a document before the lockfile.
+        tools = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.30.1\n        version: 12.30.1\n\npackages:\n" + ''.join(
+            f"\n  '@pnpm/exe.linux-{key}@12.30.1':\n    resolution: {{integrity: {sri}}}\n" for key, sri in {
+                'arm64': 'sha512-3SiAKy6D4+Fs7jy3xNIdL1bt1Ag9DD8K5FGBhEV5ouMZXJ8XBcBEdqZrdypwoU3r58m/nd9qy9pRkaMwnapeRg==',
+                'arm64-musl': 'sha512-ekXoLYK9QA8SNjtjGbO88qP5o8foZOVIM/EvgaZZ2UwEKA83Ww9HWlJ4CP7fQgJnh77KoXD6T+z7xESlzmvbaQ==',
+                'x64': 'sha512-WMPwIwsKex7d1yHcJt+cbaDV3cgqG26kVf3+0D4lk0UbjdPwi2OpTh2lj7XaeC9yLvcY4ymwwDaK6P+TLrP5aQ==',
+                'x64-musl': 'sha512-LscuMHK2bXLBdDZFRmuNz6oNxFXtbdCxRZ4A5r0gEkhAhRa289H0addQWcWS55QrRA/scZ4sa/iFFfxqLmjwjw==',
+            }.items()) + '\n---\n'
         example = self.plan.read_text().split('pnpm_report = ')[1].split('\n\n')[0].replace('examples/pnpm', '')
         plan = ('app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Node\nimport pf.Pnpm\n\nreport = ' + example +
                 '\n\nplan = [Build.target({ name: "//app", group: "runtime", outputs: ["log"] }, report)]\n')
@@ -1311,6 +1320,21 @@ fi
                 (repo / 'plan.roc').write_text(plan)
                 shutil.copy(ROOT / 'node.lock', repo)
                 self.assertIn('node.lock pins x86-64 tools; add node-aarch64.lock', build(six, 1))
+            # pnpm 11 and 12, in a project that keeps packages in pnpm's store.
+            settings, locked = (repo / 'pnpm-workspace.yaml').read_text(), (repo / 'pnpm-lock.yaml').read_text()
+            (repo / 'pnpm-workspace.yaml').write_text(settings + 'enableGlobalVirtualStore: true\n')
+            for version, libc in [('11.29.1', 'Musl'), ('12.30.1', 'Musl'), ('12.30.1', 'Glibc')]:
+                (repo / 'package.json').write_text(json.dumps(manifest | {'packageManager': f'pnpm@{version}{newer[version]}'}))
+                (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', f'Node.release("24", {libc})'))
+                if version == '12.30.1' and libc == 'Musl':
+                    self.assertIn(f'pnpm-lock.yaml does not pin @pnpm/exe.linux-{cpu}-musl@12.30.1', build(six, 1))
+                    (repo / 'pnpm-lock.yaml').write_text(tools + locked)
+                path = build(six).split('artifact //pnpm:start/log: ')[1].splitlines()[0]
+                self.assertEqual((repo / path).read_text(), f'Hello, pnpm! 3 is odd.\n{cpu}\nwatcher-linux-{cpu}-{libc.lower()}\n')
+                self.assertNotIn('building //', build(six))
+            (repo / 'pnpm-workspace.yaml').write_text(settings)
+            (repo / 'package.json').write_text(json.dumps(manifest))
+            (repo / 'pnpm-lock.yaml').write_text(locked)
             (repo / '.nvmrc').write_text('lts/*\n')
             (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', 'Node.file(".nvmrc", Musl)'))
             self.assertIn('Six knows no Node release lts/*', build(six, 1))

@@ -85,9 +85,9 @@ changes the registry digest.
 
 ### Adopt a pnpm project
 
-In a repository whose `package.json` pins pnpm 9 or 10 in `packageManager`, add
-this `plan.roc`. It installs with that pnpm, builds each member's `build` script
-as a cached action, then runs the root's `test` script:
+In a repository whose `package.json` pins pnpm 9, 10, 11 or 12 in
+`packageManager`, add this `plan.roc`. It installs with that pnpm, builds each
+member's `build` script as a cached action, then runs the root's `test` script:
 
 ```roc
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
@@ -685,10 +685,18 @@ other command the same way, and a command in the root sees every member.
 The `sources` of a workspace are visible to all scripts, so changing one reruns
 them all. Give a file that one command reads to that command instead.
 
-It needs a version 9 lockfile, and pnpm 9 or 10 pinned in `packageManager`. If
-the pin has no hash, pass pnpm's npm integrity as `integrity`. Packages come from
-npm's registry or from the workspace. Git dependencies and other registries are
-refused. Install scripts do not run.
+It needs a version 9 lockfile, and pnpm 9, 10, 11 or 12 pinned in
+`packageManager`. If the pin has no hash, pass pnpm's npm integrity as
+`integrity`. Packages come from npm's registry or from the workspace. Git
+dependencies and other registries are refused. Install scripts do not run.
+
+pnpm 11 needs Node 22.13 or later. The x86-64 `node.lock` that Six carries is
+older, so name a release with `Node.release` or `Node.file`. pnpm 12 is a native
+executable, and Six takes its hash from the lockfile, where `pnpm install`
+records it. Packages always go in `node_modules`, even if the project sets
+`enableGlobalVirtualStore`. pnpm 11 and 12 also check each locked package's age and
+publisher against the registry. Six turns those checks off, because the sandbox
+has no network, so run `pnpm install` with them on when the lockfile changes.
 
 Six gives pnpm the directories and tarballs that `file:` and `link:` dependencies
 name, and pnpm packs or checks them itself. Editing one repeats the install, and

@@ -70,7 +70,7 @@ install_with = |spec, toolchain| Build.all([
 	),
 ]).and_then(
 	|texts| match texts {
-		[lock, manifest, platform_name] => match (read_lock(lock, platform_name), pinned_pnpm(manifest, spec.integrity)) {
+		[lock, manifest, platform_name] => match (read_lock(documents(lock).main, platform_name), pinned_pnpm(manifest, documents(lock).tools, platform_name, spec.integrity)) {
 			(Ok(locked), Ok(pnpm)) => Build.all(
 				members_of(locked).map(|path| Build.read_source(under(spec.root, "${path}/package.json"), |text| Ok({ path, runs: text.contains("\"bin\"") }))),
 			).map(|members| describe(spec, toolchain, locked, pnpm, members.keep_if(|{ runs, .. }| runs).map(|{ path, .. }| path)))
@@ -142,6 +142,14 @@ unique = |paths| paths.fold([], |kept, path| if (kept.contains(path)) kept else 
 outermost : List(Str) -> List(Str)
 outermost = |paths| unique(paths).drop_if(|path| paths.any(|other| path.starts_with("${other}/")))
 
+## From version 11, pnpm can put a document before the lockfile itself. It pins
+## pnpm, and is empty here if there is none.
+documents : Str -> { tools : Str, main : Str }
+documents = |text| match text.replace_each("\r\n", "\n").split_first("\n---\n") {
+	Ok({ before, after }) if before.starts_with("---\n") => { tools: before, main: after }
+	_ => { tools: "", main: text }
+}
+
 ## The entries of a top-level mapping in the YAML that pnpm writes: each key
 ## with the lines beneath it.
 entries : Str, Str -> List({ key : Str, lines : List(Str) })
@@ -169,7 +177,7 @@ unquote = |text| text.drop_prefix("'").drop_suffix("'")
 read_lock : Str, Str -> Try(Locked, Str)
 read_lock = |text, platform_name| {
 	if !text.starts_with("lockfileVersion: '9.0'") {
-		return Err("pnpm-lock.yaml does not have version 9.0, which pnpm 9 and 10 write")
+		return Err("pnpm-lock.yaml does not have version 9.0, which pnpm 9 to 12 write")
 	}
 	listed = entries(text, "importers")
 	paths = listed.map(|{ key, .. }| key)
@@ -284,37 +292,66 @@ tarball_path = |package_name, version| {
 	"${package_name}/-/${file}-${version}.tgz"
 }
 
-pinned_pnpm : Str, Str -> Try(Tarball, Str)
-pinned_pnpm = |manifest, integrity| {
+## The pnpm to run. `command` starts it, given the directory of its package.
+Tool : { tarball : Tarball, command : (Str -> List(Str)), flags : List(Str) }
+
+pinned_pnpm : Str, Str, Str, Str -> Try(Tool, Str)
+pinned_pnpm = |manifest, tools, platform_name, integrity| {
 	parsed : Try({ packageManager : Str }, _)
 	parsed = Json.parse(manifest)
 	pin = match parsed {
 		Ok({ packageManager }) => packageManager
-		Err(_) => ""
+		Err(_) => entries(tools, "packages").find_first(|{ key, .. }| key.starts_with("pnpm@")).map_ok(|{ key, .. }| key) ?? ""
 	}
 	(version, hash) = match pin.drop_prefix("pnpm@").split_first("+sha512.") {
 		Ok({ before, after }) => (before, after)
 		Err(_) => (pin.drop_prefix("pnpm@"), "")
 	}
-	if !(pin.starts_with("pnpm@9.") or pin.starts_with("pnpm@10.")) {
-		Err("package.json must pin pnpm 9 or 10 in packageManager")
-	} else if hash != "" {
-		Ok({ id: "pnpm@${version}", path: tarball_path("pnpm", version), digest: Sha512(hash) })
-	} else if integrity != "" {
-		Ok({ id: "pnpm@${version}", path: tarball_path("pnpm", version), digest: Integrity(integrity) })
+	major = version.split_on(".").first() ?? ""
+	locked = |name| match entries(tools, "packages").find_first(|{ key, .. }| key == "${name}@${version}") {
+		Ok({ key, lines }) => match locate(key, lines) {
+			Ok(Registry(tarball)) => Ok(tarball)
+			_ => Err("")
+		}
+		Err(_) => Err("")
+	}
+	if !pin.starts_with("pnpm@") or !["9", "10", "11", "12"].contains(major) {
+		Err("package.json must pin pnpm 9, 10, 11 or 12 in packageManager")
+	} else if major == "12" {
+		# The pnpm package only finds a native executable, which has its own.
+		executable = "@pnpm/exe.linux-${platform_name.replace_each(" glibc", "").replace_each(" ", "-")}"
+		match locked(executable) {
+			Ok(tarball) => Ok({ tarball, command: |directory| ["${directory}/pnpm"], flags: newer })
+			Err(_) => Err("pnpm-lock.yaml does not pin ${executable}@${version}; run `pnpm install` with pnpm ${version} and commit the lockfile")
+		}
 	} else {
-		Err("package.json pins ${pin} without a hash; run `corepack use ${pin}`, or give its integrity in the plan")
+		described = |digest| {
+			tarball: { id: "pnpm@${version}", path: tarball_path("pnpm", version), digest },
+			command: |directory| [node_path, "${directory}/bin/pnpm.cjs"],
+			flags: if (major == "11") newer else [],
+		}
+		match locked("pnpm") {
+			_ if hash != "" => Ok(described(Sha512(hash)))
+			_ if integrity != "" => Ok(described(Integrity(integrity)))
+			Ok({ digest, .. }) => Ok(described(digest))
+			Err(_) => Err("package.json pins ${pin} without a hash; run `corepack use ${pin}`, or give its integrity in the plan")
+		}
 	}
 }
+
+# From version 11, pnpm asks the registry how old each locked package is and who
+# published it. That is a check on changes to the lockfile, and needs a network.
+# It also lets a project keep packages in pnpm's store, which no output holds.
+newer = ["--config.minimum-release-age=0", "--config.trust-policy=off", "--config.enable-global-virtual-store=false"]
 
 download : Tarball, Build.Unpack -> Build(Build.Built)
 download = |{ id, path, digest }, unpack| Build.fetch({ name: "//npm:${id}", group: "pnpm", url: "${npm}/${path}", digest, unpack })
 
 ## `running` holds the members that may declare executables.
-describe : Pnpm.Spec, Str, Locked, Tarball, List(Str) -> Pnpm.Workspace
+describe : Pnpm.Spec, Str, Locked, Tool, List(Str) -> Pnpm.Workspace
 describe = |spec, toolchain, locked, pinned, running| {
 	{ importers, tarballs, local } = locked
-	pnpm_tool = download(pinned, TarGz({ strip: 1 }))
+	pnpm_tool = download(pinned.tarball, TarGz({ strip: 1 }))
 	members = members_of(locked)
 	modules = |path| under(path, "node_modules")
 	checkout = |paths| paths.map(|path| Build.source(under(spec.root, path), path))
@@ -349,7 +386,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 					"pnpm",
 					Run({
 						toolchain,
-						argv: [node_path, ".six/install.mjs"],
+						argv: [node_path, ".six/install.mjs"].concat((pinned.command)(".six/pnpm")).concat(pinned.flags),
 						env: base_env.append({ name: "CI", value: "true" }),
 						inputs: checkout(
 							manifests.append("pnpm-lock.yaml").concat(members.map(|path| "${path}/package.json")).drop_if(|path| covers(install_local, path)),
@@ -388,7 +425,7 @@ describe = |spec, toolchain, locked, pinned, running| {
 			ready.map(|path| Build.overlay({ producer: build_name(path) }, "files", path)),
 		).concat([
 			Build.artifact(pnpm, "source", "node_modules/.six/pnpm"),
-			Build.text("#!/bin/sh\nexec ${node_path} ${Build.input_path("node_modules/.six/pnpm/bin/pnpm.cjs")} \"\$@\"\n", "node_modules/.six/bin/pnpm"),
+			Build.text("#!/bin/sh\nexec ${Str.join_with((pinned.command)(Build.input_path("node_modules/.six/pnpm")), " ")} \"\$@\"\n", "node_modules/.six/bin/pnpm"),
 		])
 	}
 
@@ -405,6 +442,9 @@ describe = |spec, toolchain, locked, pinned, running| {
 					env: base_env.concat([
 						{ name: "npm_config_verify_deps_before_run", value: "false" },
 						{ name: "pnpm_config_verify_deps_before_run", value: "false" },
+
+						# Six supplies the pinned pnpm, so pnpm need not look for it.
+						{ name: "pnpm_config_pm_on_fail", value: "ignore" },
 					]).concat(spec.env),
 					inputs: scene(installed, pnpm, sources, visible, ready),
 					outputs: [Build.output("files", "files")],
@@ -490,9 +530,9 @@ install_script = Str.join_with(
 		"  missing.push(request.url);",
 		"  response.writeHead(404).end();",
 		"}).listen(4873, \"127.0.0.1\", () => {",
-		"  const pnpm = [\".six/pnpm/bin/pnpm.cjs\", \"install\", \"--frozen-lockfile\", \"--ignore-scripts\"];",
-		"  const flags = [\"--store-dir\", \"/tmp/store\", \"--registry\", \"http://127.0.0.1:4873/\", \"--reporter\", \"append-only\"];",
-		"  spawn(process.execPath, [...pnpm, ...flags], { stdio: \"inherit\" }).on(\"exit\", (code) => {",
+		"  const [pnpm, ...first] = process.argv.slice(2);",
+		"  const flags = [\"--frozen-lockfile\", \"--ignore-scripts\", \"--store-dir\", \"/tmp/store\", \"--registry\", \"http://127.0.0.1:4873/\", \"--reporter\", \"append-only\"];",
+		"  spawn(pnpm, [...first, \"install\", ...flags], { stdio: \"inherit\" }).on(\"exit\", (code) => {",
 		"    for (const path of missing) console.error(\"Six did not download \" + path);",
 		"    for (const name of [\".modules.yaml\", \".pnpm-workspace-state-v1.json\"]) rmSync(\"node_modules/\" + name, { force: true });",
 		"    process.exit(code ?? 1);",
