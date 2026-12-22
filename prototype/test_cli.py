@@ -133,521 +133,18 @@ class Six(unittest.TestCase):
         env = dict(os.environ, CURL_CA_BUNDLE=str(cert), NO_PROXY='127.0.0.1')
         return server, env, f'https://127.0.0.1:{server.server_port}', requests
 
-    def test_registry(self):
-        files = {}
-        server, env, base, requests = self.https(files)
-        releases = []
-        for name in ('hello', 'world'):
-            directory = self.work / 'packages' / name
-            manifest = json.loads((directory / 'six.json').read_text())
-            data = (directory / 'message.c').read_bytes()
-            files[f'/{name}.c'] = data
-            manifest['downloads'] = [{'path': 'message.c', 'url': f'{base}/{name}.c',
-                                      'sha256': hashlib.sha256(data).hexdigest()}]
-            releases.append(manifest)
-            shutil.rmtree(directory)
-        releases.append(dict(releases[1], version='0.3.0', downloads=[{
-            'path': 'message.c', 'url': base + '/unused.c', 'sha256': '1' * 64}]))
-        files['/index.json'] = json.dumps(releases).encode()
-        registry = {'url': base + '/index.json', 'sha256': hashlib.sha256(files['/index.json']).hexdigest()}
-        workspace = self.work / 'six.json'
-        spec = {'root': {'name': 'hello', 'version': '^1.0.0'}, 'registry': registry}
-        workspace.write_text(json.dumps(spec))
-        self.cli('lock', env=env)
-        lock = json.loads((self.work / 'six.lock').read_text())
-        self.assertEqual(lock['registry'], registry)
-        self.assertEqual([p['id'] for p in lock['packages']], ['world@0.2.3', 'hello@1.2.0'])
-        self.assertEqual(requests, ['/index.json', '/hello.c', '/world.c'])
-        shutil.rmtree(self.out / 'sources')
-        self.assertIn('OfflineCacheMiss', self.cli('package', '--frozen', env=env, code=1))
-        self.assertEqual(len(requests), 3)
-        self.assertIn('verified sources for 2 packages', self.cli('fetch', env=env))
-        self.assertEqual(requests[3:], requests[:3])
-        server.shutdown()
-        shutil.rmtree(self.out / 'store')
-        self.serve()
-        log = self.cli('package', '--frozen')
-        result = self.work / log.split('artifact hello@1.2.0/result: ')[1].splitlines()[0]
-        self.assertEqual(result.read_text().strip().splitlines(), ['"Hello, "', '"world!"'])
-        self.assertEqual(self.cli('package', '--frozen').count('cache hit '), 3)
-        registry['sha256'] = '0' * 64
-        workspace.write_text(json.dumps(spec))
-        self.assertIn('StaleLock', self.cli('fetch', code=1))
-
-    def test_registry_boundaries(self):
-        files = {}
-        _, env, base, requests = self.https(files)
-        manifest = json.loads((self.work / 'packages/world/six.json').read_text())
-        for fields, reason in [
-                ({}, 'UnpinnedRegistrySource'),
-                ({'name': 'config'}, 'PackageSourceConflict'),
-                ({'dependencies': [{'name': 'config', 'version': '1.0.0'}]}, 'RegistryRequiresLocalPackage'),
-                ({'build': dict(manifest['build'], toolchain='private.txt')}, 'UnknownRegistryToolchain'),
-                ({'downloads': [{'path': 'message.c', 'url': base + '1/data', 'sha256': 'a' * 64}]},
-                 'ForeignRegistrySource')]:
-            files['/index.json'] = json.dumps([dict(manifest, **fields)]).encode()
-            spec = {'members': ['packages/config'], 'root': {'name': 'world', 'version': '0.2.3'},
-                    'registry': {'url': base + '/index.json',
-                                 'sha256': hashlib.sha256(files['/index.json']).hexdigest()}}
-            (self.work / 'six.json').write_text(json.dumps(spec))
-            self.assertIn(reason, self.cli('lock', env=env, code=1))
-        self.assertEqual(requests, ['/index.json'] * 5)
-
-    def test_trees_and_archives(self):
-        def archive(entries):
-            data = io.BytesIO()
-            with tarfile.open(fileobj=data, mode='w:gz') as tar:
-                for name, body, mode in entries:
-                    info = tarfile.TarInfo(name)
-                    if body is None:
-                        info.type, info.linkname = tarfile.SYMTYPE, 'main.c'
-                    else:
-                        info.size, info.mode = len(body), mode
-                    tar.addfile(info, io.BytesIO(body or b''))
-            return data.getvalue()
-
-        tool = textwrap.dedent("""\
-            #include <stdio.h>
-            #include <sys/stat.h>
-            #include "shout.h"
-            int main(void) {
-              mkdir("/tmp/out/result", 0755);
-              mkdir("/tmp/out/result/upper", 0755);
-              FILE *in = fopen("data/nested/b.txt", "r"), *out = fopen("/tmp/out/result/upper/b.txt", "w");
-              if (!in || !out) return 1;
-              shout(in, out);
-              return 0;
-            }
-            """).encode()
-        shout = b'#include <ctype.h>\nstatic void shout(FILE *i, FILE *o) { for (int c; (c = fgetc(i)) != EOF;) fputc(toupper(c), o); }\n'
-        files = {'/kit.tgz': archive([('kit-1.0/src/main.c', tool, 0o644), ('kit-1.0/src/include/shout.h', shout, 0o644)])}
-        _, env, base, _ = self.https(files)
-        project = self.work / 'trees'
-        (project / 'tool').mkdir(parents=True)
-        (project / 'app/data/nested').mkdir(parents=True)
-        shutil.copy(ROOT / 'bootstrap.lock', project)
-        (project / 'six.json').write_text(json.dumps({'root': {'name': 'app', 'version': '1.0.0'}, 'members': ['tool', 'app']}))
-        zig_env = [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}]
-        download = {'path': 'kit', 'url': base + '/kit.tgz', 'sha256': hashlib.sha256(files['/kit.tgz']).hexdigest(),
-                    'unpack': 'tar.gz', 'strip': 1}
-        manifest = {'name': 'tool', 'version': '1.0.0', 'downloads': [download], 'build': {
-            'toolchain': 'bootstrap.lock', 'env': zig_env, 'sources': ['kit'],
-            'argv': ['/zig', 'cc', '-target', 'x86_64-linux-musl', '-Ikit/src/include', 'kit/src/main.c', '-o', '/tmp/out/result']}}
-        (project / 'tool/six.json').write_text(json.dumps(manifest))
-        app = {'name': 'app', 'version': '1.0.0', 'dependencies': [{'name': 'tool', 'version': '1.0.0'}],
-               'build': {'toolchain': 'bootstrap.lock', 'argv': ['/tmp/work/deps/tool'], 'sources': ['data']}}
-        (project / 'app/six.json').write_text(json.dumps(app))
-        (project / 'app/data/a.txt').write_text('alpha\n')
-        (project / 'app/data/nested/b.txt').write_text('bravo\n')
-
-        self.assertIn('unpacked kit: ', self.cli('lock', cwd=project, env=env))
-        self.assertEqual(json.loads((project / 'six.lock').read_text())['packages'][0]['downloads'], [download])
-        log = self.cli('package', '--frozen', cwd=project)
-        built = lambda name: project / log.split(f'artifact {name}@1.0.0/result: ')[1].splitlines()[0]
-        self.assertTrue(os.access(built('tool'), os.X_OK))
-        result = built('app')
-        self.assertEqual(sorted(str(p.relative_to(result)) for p in result.rglob('*')), ['upper', 'upper/b.txt'])
-        self.assertEqual((result / 'upper/b.txt').read_text(), 'BRAVO\n')
-
-        # Nested edits and modes rebuild the consumer alone.
-        (project / 'app/data/nested/b.txt').write_text('charlie\n')
-        log = self.cli('package', '--frozen', cwd=project)
-        self.assertIn('cache hit tool@1.0.0', log)
-        self.assertEqual((built('app') / 'upper/b.txt').read_text(), 'CHARLIE\n')
-        (project / 'app/data/a.txt').chmod(0o755)
-        self.assertIn('building app@1.0.0', self.cli('package', '--frozen', cwd=project))
-        self.assertEqual(self.cli('package', '--frozen', cwd=project).count('cache hit '), 2)
-
-        app['build']['sources'] = ['data', 'data/a.txt']
-        (project / 'app/six.json').write_text(json.dumps(app))
-        self.assertIn('OverlappingInputPath', self.cli('package', '--frozen', cwd=project, code=1))
-
-        download['strip'] = 0
-        (project / 'tool/six.json').write_text(json.dumps(manifest))
-        self.assertIn('StaleLock', self.cli('package', '--locked', cwd=project, code=1))
-        for entries, error in [([('kit-1.0/../evil.c', tool, 0o644)], 'InvalidPath'),
-                               ([('kit-1.0/src/main.c', tool, 0o644), ('kit-1.0/link.c', None, 0)], 'UnsupportedArchiveEntry')]:
-            files['/bad.tgz'] = archive(entries)
-            download.update(url=base + '/bad.tgz', sha256=hashlib.sha256(files['/bad.tgz']).hexdigest(), strip=1)
-            (project / 'tool/six.json').write_text(json.dumps(manifest))
-            self.assertIn(error, self.cli('package', cwd=project, env=env, code=1))
-            self.assertFalse((project / f'.out/sources/{download["sha256"]}-1').exists())
-
-    def test_root_package_with_integrity(self):
-        data = b'const char *message = "pinned by integrity";\n'
-        files = {'/message.h': data}
-        _, env, base, requests = self.https(files)
-        project = self.work / 'single'
-        (project / 'src/deep').mkdir(parents=True)
-        subprocess.run(['git', 'init', '-q', project], check=True)
-        shutil.copy(ROOT / 'bootstrap.lock', project)
-        (project / 'src/main.c').write_text('#include <stdio.h>\n#include "message.h"\nint main(void) { puts(message); }\n')
-        sri = 'sha512-' + base64.b64encode(hashlib.sha512(data).digest()).decode()
-        manifest = {'name': 'single', 'version': '1.0.0',
-                    'downloads': [{'path': 'include/message.h', 'url': base + '/message.h', 'integrity': sri}],
-                    'build': {'toolchain': 'bootstrap.lock', 'sources': ['src', 'include'],
-                              'env': [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}],
-                              'argv': ['/zig', 'cc', '-target', 'x86_64-linux-musl', '-Iinclude', 'src/main.c', '-o', '/tmp/out/result']}}
-        (project / 'six.json').write_text(json.dumps(manifest))
-        self.cli('lock', cwd=project / 'src/deep', env=env)
-        lock = json.loads((project / 'six.lock').read_text())
-        self.assertEqual([(p['id'], p['path'], p['downloads'][0]['integrity']) for p in lock['packages']], [('single@1.0.0', '.', sri)])
-        log = self.cli('package', '--frozen', cwd=project / 'src')
-        binary = project / log.split('artifact single@1.0.0/result: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([binary]), b'pinned by integrity\n')
-        self.assertEqual(requests, ['/message.h'])
-
-        files['/message.h'] = data.replace(b'pinned', b'swapped')
-        shutil.rmtree(project / '.out/sources')
-        self.assertIn('SourceChecksumMismatch', self.cli('package', cwd=project, env=env, code=1))
-        for bad in [sri[:-4] + '====', 'sha384-' + sri[7:], sri.replace('sha512-', 'sha512-!')]:
-            manifest['downloads'][0]['integrity'] = bad
-            (project / 'six.json').write_text(json.dumps(manifest))
-            self.assertIn('InvalidChecksum', self.cli('package', cwd=project, env=env, code=1))
-
-    def test_tasks_and_captured_output(self):
-        project = self.work / 'tasks'
-        for name in ('app', 'dep'):
-            (project / name).mkdir(parents=True)
-        shutil.copy(ROOT / 'bootstrap.lock', project)
-        (project / 'six.json').write_text(json.dumps({'root': {'name': 'app', 'version': '1.0.0'}, 'members': ['app', 'dep']}))
-        zig = {'toolchain': 'bootstrap.lock', 'env': [{'name': 'HOME', 'value': '/tmp'}, {'name': 'ZIG_LIB_DIR', 'value': '/lib'}]}
-        run = lambda source: dict(zig, argv=['/zig', 'run', '-target', 'x86_64-linux-musl', '-lc', source], sources=[source], stdout=True)
-        (project / 'dep/data.c').write_text('dep-data\n')
-        (project / 'dep/six.json').write_text(json.dumps({'name': 'dep', 'version': '1.0.0', 'build': dict(
-            zig, argv=['/zig', 'cc', '-E', '-P', 'data.c', '-o', '/tmp/out/result'], sources=['data.c'])}))
-        (project / 'app/scan.c').write_text('#include <stdio.h>\nint main(void) { puts("[{\\"name\\": \\"dep\\", \\"version\\": \\"1.0.0\\"}]"); }\n')
-        (project / 'app/check.c').write_text(textwrap.dedent("""\
-            #include <stdio.h>
-            int main(void) {
-              char line[64] = "";
-              FILE *f = fopen("deps/dep", "r");
-              if (!f || !fgets(line, sizeof line, f)) return 1;
-              printf("checked %s", line);
-            }
-            """))
-        (project / 'app/fail.c').write_text('#include <stdio.h>\nint main(void) { puts("bad thing"); return 1; }\n')
-        (project / 'app/six.json').write_text(json.dumps({
-            'name': 'app', 'version': '1.0.0', 'discover': run('scan.c'),
-            'build': dict(zig, argv=['/zig', 'cc', '-E', '-P', 'check.c', '-o', '/tmp/out/result'], sources=['check.c']),
-            'links': [{'path': 'web/node_modules/lib', 'target': '../lib'}], 'ignore': ['web/node_modules'],
-            'tasks': {'check': run('check.c'), 'fail': run('fail.c'), 'site': {
-                'toolchain': 'node.lock', 'sources': ['web'], 'output': 'web/dist',
-                'argv': ['/bin/sh', '-ec', 'ls web/node_modules > web/dist/modules; cat web/node_modules/lib/a.txt > web/dist/a.txt']}}}))
-        # Stale local copies of what a link or an output directory replaces.
-        for path in ('lib/a.txt', 'node_modules/lib/a.txt', 'node_modules/other/a.txt', 'dist/old.txt'):
-            (project / 'app/web' / path).parent.mkdir(parents=True, exist_ok=True)
-            (project / 'app/web' / path).write_text(path)
-
-        log = self.cli('run', 'site', cwd=project)
-        site = project / log.split('artifact app@1.0.0:site/result: ')[1].splitlines()[0]
-        self.assertEqual({path.name: path.read_text() for path in site.iterdir()}, {'modules': 'lib\n', 'a.txt': 'lib/a.txt'})
-        self.assertEqual((project / 'app/web/dist/old.txt').read_text(), 'dist/old.txt')
-
-        log = self.cli('run', 'check', cwd=project / 'app')
-        result = project / log.split('artifact app@1.0.0:check/result: ')[1].splitlines()[0]
-        self.assertEqual(result.read_text(), 'checked dep-data\n')
-        self.assertNotIn('checked dep-data', log)
-        self.assertIn('bad thing', self.cli('run', 'fail', cwd=project, code=1))
-        self.assertIn('app@1.0.0 has no task lint', self.cli('run', 'lint', cwd=project, code=1))
-        self.assertIn('UnknownTask', self.cli('run', 'lint', cwd=project, code=1))
-        self.cli('lock', cwd=project)
-        self.sock = project / '.out/executor.sock'
-        self.serve(cwd=project)
-        warm = self.cli('run', 'check', '--frozen', cwd=project)
-        self.assertEqual(warm.count('cache hit '), 3)  # scanner, dep and task; not the root build
-        self.assertIn('cache hit app@1.0.0:check', warm)
-        self.assertIn('artifact app@1.0.0/result', self.cli('package', '--frozen', cwd=project))
-
-    def test_https_sources(self):
-        payload = b'"from HTTPS"\n'
-        server, env, base, requests = self.https({'/message.c': payload})
-        url = base + '/message.c'
-        digest = hashlib.sha256(payload).hexdigest()
-        source = {'path': 'message.c', 'url': url, 'sha256': digest}
-        manifest = self.work / 'packages/world/six.json'
-        spec = json.loads(manifest.read_text())
-        spec['downloads'] = [source]
-        manifest.write_text(json.dumps(spec))
-        (self.work / 'six.json').write_text(json.dumps({
-            'members': ['packages/world'], 'root': {'name': 'world', 'version': '0.2.3'}}))
-        self.cli('lock', env=env)
-        lock = self.work / 'six.lock'
-        self.assertEqual(json.loads(lock.read_text())['packages'][0]['downloads'], [source])
-        cached = self.out / 'sources' / digest
-        self.assertEqual(cached.read_bytes(), payload)
-        cached.write_bytes(b'corrupt')
-        log = self.cli('package', '--locked', env=env)
-        result = self.work / log.split('artifact world@0.2.3/result: ')[1].splitlines()[0]
-        self.assertEqual(result.read_bytes().strip(), payload.strip())
-        self.assertEqual(requests, ['/message.c', '/message.c'])
-        source['sha256'] = '0' * 64
-        manifest.write_text(json.dumps(spec))
-        self.assertIn('StaleLock', self.cli('package', '--locked', code=1, env=env))
-        self.assertEqual(len(requests), 2)
-        self.assertIn('SourceChecksumMismatch', self.cli('lock', code=1, env=env))
-        self.assertEqual(list(cached.parent.iterdir()), [cached])
-        server.shutdown()
-        server.server_close()
-        source['sha256'] = digest
-        source['url'] = 'http://127.0.0.1/message.c'
-        manifest.write_text(json.dumps(spec))
-        self.assertIn('InvalidSourceUrl', self.cli('package', code=1))
-        source['url'] = url
-        manifest.write_text(json.dumps(spec))
-        self.assertIn('cache hit world@', self.cli('package', '--locked'))
-
-    def test_parallel_discovery(self):
-        # Hold one scanner until the other scanner's discovered package builds.
-        # A scheduler that waits for a whole round of scans will time out here.
-        wrapper = self.work / 'bwrap'
-        wrapper.write_text(f'''#!/bin/bash
-set -eu
-case "$*" in
-  *-DSCAN*)
-    touch .out/arrived-$$
-    for i in {{1..200}}; do
-      arrivals=(.out/arrived-*)
-      if (( ${{#arrivals[@]}} == 2 )); then break; fi
-      sleep .025
-    done
-    (( ${{#arrivals[@]}} == 2 )) || exit 1
-    if [[ "$*" == *-DHOLD* ]]; then
-      for i in {{1..200}}; do
-        [[ -f .out/world-built ]] && break
-        sleep .025
-      done
-      [[ -f .out/world-built ]] || exit 1
-    fi;;
-  *-DWORLD*)
-    {shutil.which('bwrap')} "$@"
-    touch .out/world-built
-    exit 0;;
-esac
-exec {shutil.which('bwrap')} "$@"
-''')
-        wrapper.chmod(0o755)
-        env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='2')
-        root = self.work / 'packages/welcome/six.json'
-        spec = json.loads(root.read_text())
-        del spec['discover']
-        spec['dependencies'] = [{'name': name, 'version': '^1.0.0'} for name in ('hello', 'goodbye')]
-        spec['build'] = json.loads((self.work / 'packages/world/six.json').read_text())['build']
-        (root.parent / 'message.c').write_text('#include "deps/hello"\n#include "deps/goodbye"\n')
-        root.write_text(json.dumps(spec))
-        other = self.work / 'packages/goodbye/six.json'
-        spec = json.loads(other.read_text())
-        spec['discover'] = json.loads((self.work / 'packages/hello/six.json').read_text())['discover']
-        spec['discover']['argv'].insert(2, '-DHOLD')
-        other.write_text(json.dumps(spec))
-        (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n"Goodbye!"\n#endif\n')
-        world = self.work / 'packages/world/six.json'
-        spec = json.loads(world.read_text())
-        spec['build']['argv'].insert(2, '-DWORLD')
-        world.write_text(json.dumps(spec))
-        cold = self.cli('package', env=env)
-        self.assertEqual(len(list(self.out.glob('arrived-*'))), 2)
-        self.assertEqual(cold.count('building world@'), 1)
-        result = self.work / cold.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
-        self.assertEqual(result.read_text().strip().splitlines(), ['"Hello, "', '"world!"', '"Goodbye!"'])
-        self.assertEqual(self.cli('package').count('cache hit '), 6)
-        # Locking must skip package builds and produce identical bytes under
-        # both scanner completion orders, even from an empty store.
-        locks = []
-        for held, first in [('goodbye', 'hello'), ('hello', 'goodbye')]:
-            shutil.rmtree(self.out / 'store')
-            wrapper.write_text(f'''#!/bin/bash
-set -eu
-[[ "$*" == *-DSCAN* ]] || exit 1
-if [[ "$*" == *-DHOLD* ]]; then name=goodbye; else name=hello; fi
-if [[ $name == {held} ]]; then
-  for i in {{1..200}}; do
-    grep -q 'building discover:{first}@' .out/lock.log && break
-    sleep .025
-  done
-  grep -q 'building discover:{first}@' .out/lock.log || exit 1
-fi
-exec {shutil.which('bwrap')} "$@"
-''')
-            with (self.out / 'lock.log').open('w+') as output:
-                subprocess.run([SIX, 'lock'], cwd=self.work, env=env, stdout=output, check=True, timeout=30)
-                output.seek(0)
-                log = output.read()
-            self.assertLess(log.index(f'building discover:{first}@'), log.index(f'building discover:{held}@'))
-            locks.append((self.work / 'six.lock').read_bytes())
-        self.assertEqual(*locks)
-        self.assertEqual(self.cli('package', '--locked').count('cache hit '), 2)
-        self.serve()
-        (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n#error broken\n#endif\n')
-        failed = self.cli('package', code=1)
-        self.assertIn('BuildFailed', failed)
-        self.assertNotIn('building welcome@', failed)
-        self.assertFalse(list((self.out / 'work').glob('*.inputs')))
-        (other.parent / 'message.c').write_text('#ifdef SCAN\n[]\n#else\n"Fixed!"\n#endif\n')
-        self.assertIn('building welcome@', self.cli('package'))
-
-    def test_init(self):
-        project = self.work / 'starter'
-        project.mkdir()
-        git = ['git', '-c', 'user.name=six', '-c', 'user.email=six@example.invalid', '-c', 'commit.gpgsign=false']
-        subprocess.run([*git, 'init', '-q', project], check=True)
-        (project / '.gitignore').write_text('node_modules')
-        self.assertIn('InvalidPackageName', self.cli('init', '../bad', cwd=project, code=1))
-        (project / 'six.json').write_text('keep me')
-        self.cli('init', 'sample', cwd=project, code=1)
-        self.assertEqual((project / 'six.json').read_text(), 'keep me')
-        self.assertEqual(sorted(p.name for p in project.iterdir()), ['.git', '.gitignore', 'six.json'])
-        (project / 'six.json').unlink()
-        self.cli('init', 'sample', cwd=project)
-        self.assertEqual((project / '.gitignore').read_text(), 'node_modules\n.out/\n')
-        self.cli('init', 'other', cwd=project, code=1)
-        subprocess.run([*git, 'add', '-A'], cwd=project, check=True)
-        subprocess.run([*git, 'commit', '-qm', 'Adopt six'], cwd=project, check=True)
-
-        # A clone has no .out; an empty cache needs the network, then links.
-        clone = self.work / 'clone'
-        subprocess.run(['git', 'clone', '-q', project, clone], check=True)
-        empty = dict(os.environ, XDG_CACHE_HOME=str(self.work / 'empty'))
-        self.assertIn('run six fetch while online', self.cli('package', '--frozen', cwd=clone / 'app', env=empty, code=1))
-        log = self.cli('package', '--frozen', cwd=clone / 'app')
-        binary = clone / log.split('artifact sample@0.1.0/result: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([binary], stderr=subprocess.STDOUT), b'Hello, Six!\n')
-        [tools] = (clone / '.out/toolchains').iterdir()
-        self.assertEqual(tools.resolve(), (ROOT / '.out/toolchains' / tools.name).resolve())
-        self.assertIn('cache hit sample@', self.cli('package', '--locked', cwd=clone))
-        self.assertEqual(subprocess.run(['git', 'status', '--porcelain'], cwd=clone, capture_output=True,
-                                        text=True, check=True).stdout, '')
-
-    def test_windows_packages(self):
-        project = self.work / 'windows'
-        project.mkdir()
-        self.cli('init', 'sample', cwd=project)
-        lock = (project / 'six.lock').read_bytes()
-        for target, machine in [('windows-x86_64', 0x8664), ('windows-aarch64', 0xaa64)]:
-            log = self.cli('package', '--locked', '--target', target, cwd=project)
-            binary = project / log.split('artifact sample@0.1.0/result.exe: ')[1].splitlines()[0]
-            data = binary.read_bytes()
-            self.assertEqual(data[:2], b'MZ')
-            pe = int.from_bytes(data[60:64], 'little')
-            self.assertEqual(data[pe:pe+4], b'PE\0\0')
-            self.assertEqual(int.from_bytes(data[pe+4:pe+6], 'little'), machine)
-            warm = self.cli('package', '--frozen', '--target', target, cwd=project)
-            self.assertIn(f'cache hit sample@0.1.0: {binary.parent.relative_to(project)}', warm)
-        self.assertEqual((project / 'six.lock').read_bytes(), lock)
-        # Windows host locks ride along for native Windows builds, and Linux
-        # refuses one before downloading anything.
-        self.assertTrue((project / 'windows-x86_64.lock').read_text().startswith('# host windows-x86_64\n'))
-        self.assertTrue((project / 'windows-aarch64.lock').read_text().startswith('# host windows-aarch64\n'))
-        manifest = json.loads((project / 'app/six.json').read_text())
-        manifest['build']['toolchain'] = 'windows-x86_64.lock'
-        (project / 'app/six.json').write_text(json.dumps(manifest))
-        self.assertIn('ToolchainNeedsWindowsHost', self.cli('package', '--locked', cwd=project, code=1))
-        self.assertFalse(any((project / '.out/toolchains').glob('*/root/zig.exe')))
-
-    def test_add_and_update(self):
-        self.serve()
-        root = self.work / 'packages/welcome/six.json'
-        lock = self.work / 'six.lock'
-        before = root.read_bytes(), lock.read_bytes()
-        for spec, reason in [('unknown@1.0.0', 'UnresolvedPackage'), ('config@1.0.0', 'DuplicateDependency'),
-                             ('welcome@1.0.0', 'DependencyCycle'), ('world', 'ExpectedNameAtVersion')]:
-            self.assertIn(reason, self.cli('add', spec, code=1))
-            self.assertEqual((root.read_bytes(), lock.read_bytes()), before)
-        lock.unlink()
-        lock.mkdir()
-        self.cli('add', 'world@^0.2.0', code=1)
-        self.assertEqual(root.read_bytes(), before[0])
-        lock.rmdir()
-        self.cli('add', 'world@^0.2.0', cwd=self.work / 'packages/hello')
-        self.assertEqual(json.loads(root.read_text())['dependencies'][-1], {'name': 'world', 'version': '^0.2.0'})
-        self.assertIn('world@0.2.3', json.loads(lock.read_text())['packages'][-1]['dependencies'])
-        self.cli('fetch')
-        workspace = self.work / 'six.json'
-        spec = json.loads(workspace.read_text())
-        spec['members'].append('upgrade')
-        workspace.write_text(json.dumps(spec))
-        shutil.copytree(self.work / 'packages/world', self.work / 'upgrade')
-        path = self.work / 'upgrade/six.json'
-        path.write_text(path.read_text().replace('0.2.3', '0.2.9'))
-        self.cli('update')
-        self.assertIn('world@0.2.9', lock.read_text())
-        self.assertNotIn('world@0.2.3', lock.read_text())
-        self.cli('fetch')
-
     def test_workspace_discovery(self):
         nested = self.work / 'packages/hello/src/subdir'
         nested.mkdir(parents=True)
         self.assertIn('building //app:generate', self.cli('build', 'internal', cwd=nested))
-        self.plan.unlink()
-        (self.work / 'six.lock').unlink()
-        self.assertIn('locked 4 packages', self.cli('lock', cwd=nested))
-        self.assertTrue((self.work / 'six.lock').exists())
         server = self.serve(cwd=nested)
         self.assertIn(f'pid {server.pid}:', self.cli('status', cwd=self.work / 'demo'))
-        self.assertIn('verified sources for 4 packages', self.cli('fetch', cwd=nested))
         self.cli('stop', cwd=nested)
         self.assertEqual(server.wait(timeout=5), 0)
         self.assertFalse(list((self.work / 'packages').rglob('.out')))
-
         (nested / '.git').touch()
-        self.assertIn('WorkspaceNotFound', self.cli('lock', cwd=nested, code=1))
+        self.assertIn('WorkspaceNotFound', self.cli('build', cwd=nested, code=1))
         self.assertFalse((nested / '.out').exists())
-        (nested / 'six.json').write_text('{"root":{"name":"other","version":"1.0.0"}}')
-        self.assertIn('UnresolvedPackage', self.cli('lock', cwd=nested, code=1))
-        (nested / 'six.json').unlink()
-        (nested / 'six.json').symlink_to(self.work / 'six.json')
-        self.assertIn('NonRegularFile', self.cli('lock', cwd=nested, code=1))
-
-    def test_target_dependent_discovery(self):
-        # A target-aware dependency supplies data to the native scanner.
-        config = self.work / 'packages/config/six.json'
-        spec = json.loads(config.read_text())
-        spec['build']['argv'][2:2] = ['-target', '{target}']
-        config.write_text(json.dumps(spec))
-        source = config.parent / 'config.c'
-        source.write_text(source.read_text().replace('#if ARRIVING', '#ifndef __aarch64__'))
-        lock = self.work / 'six.lock'
-        pinned = lock.read_bytes()
-        self.cli('fetch')
-        target = ['--target', 'linux-aarch64']
-        self.assertIn('StaleLock', self.cli('package', '--locked', *target, code=1))
-        self.assertEqual(lock.read_bytes(), pinned)
-        log = self.cli('update', *target)
-        self.assertIn('host=linux-x86_64 target=linux-aarch64', log)
-        self.assertIn('host=linux-x86_64 target=linux-x86_64 after config@', log)
-        self.assertIn('goodbye@1.0.0', lock.read_text())
-        self.assertNotIn('hello@', lock.read_text())
-        self.cli('fetch', *target)
-        self.assertIn('StaleLock', self.cli('fetch', code=1))
-
-    def test_cross_packages(self):
-        lock = self.work / 'six.lock'
-        pinned = lock.read_bytes()
-        self.assertIn('UnsupportedTarget', self.cli('package', '--target', 'bogus', code=1))
-        self.cli('lock', '--target', 'linux-aarch64')
-        self.assertEqual(lock.read_bytes(), pinned)
-        self.serve()
-        self.cli('fetch', '--target', 'linux-riscv64')
-        outputs = set()
-        for arch, machine in [('aarch64', 183), ('riscv64', 243), ('x86_64', 62)]:
-            target = f'linux-{arch}'
-            log = self.cli('package', '--target', target, '--locked')
-            self.assertIn(f'host=linux-x86_64 target={target}', log)
-            self.assertIn('cache hit discover:welcome@', log)
-            binary = self.work / log.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
-            outputs.add(binary)
-            # ELF64 little-endian, with e_machine at byte 18.
-            header = binary.read_bytes()[:20]
-            self.assertEqual(header[:6], b'\x7fELF\x02\x01')
-            self.assertEqual(int.from_bytes(header[18:20], 'little'), machine)
-            warm = self.cli('package', '--frozen', '--target', target)
-            self.assertEqual(warm.count('cache hit '), 6)
-            self.assertIn(str(binary.parent.relative_to(self.work)), warm)
-        self.assertEqual(len(outputs), 3)
-        self.assertEqual(lock.read_bytes(), pinned)
-        path = self.work / 'packages/welcome/six.json'
-        path.write_text(path.read_text().replace('{target}', 'x86_64-linux-musl'))
-        self.assertIn('RootRecipeMissingTarget', self.cli('package', '--target', 'linux-aarch64', code=1))
 
     def test_package_library(self):
         # The packages of this checkout, chosen and built by the Roc library.
@@ -657,13 +154,13 @@ exec {shutil.which('bwrap')} "$@"
             import pf.Build
             import pf.Package
 
-            resolved = Package.resolve({ name: "//p", sources: [SOURCES], needs: [Package.require("NAME", "RANGE")], pins: "PINS", target: "x86_64-linux-musl" })
+            resolved = Package.resolve({ name: "//p", sources: [SOURCES], needs: [Package.require("NAME", "RANGE")], pins: "PINS", target: "TARGET" })
 
             plan = [Build.target({ name: "//built", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "NAME")))]
             """)
 
-        def write(sources, name, versions, pins=''):
-            self.plan.write_text(plan.replace('SOURCES', sources).replace('NAME', name).replace('RANGE', versions).replace('PINS', pins))
+        def write(sources, name, versions, pins='', target='x86_64-linux-musl'):
+            self.plan.write_text(plan.replace('TARGET', target).replace('SOURCES', sources).replace('NAME', name).replace('RANGE', versions).replace('PINS', pins))
 
         def build(code=0, env=None):
             log = self.cli('build', code=code, env=env)
@@ -677,6 +174,16 @@ exec {shutil.which('bwrap')} "$@"
         self.assertEqual(ran, ['config@1.0.0', 'welcome@1.0.0:discover', 'hello@1.2.0:discover', 'world@0.2.3', 'hello@1.2.0', 'welcome@1.0.0'])
         self.assertEqual(subprocess.check_output([result(log, 'welcome@1.0.0')], text=True), 'Hello, world!\n')
         self.assertEqual(build()[1], [])
+        # Another target builds the same graph, and reuses what does not depend on it.
+        for target, magic, at, machine in [('x86_64-windows-gnu', b'MZ', None, 0x8664), ('aarch64-linux-musl', b'\x7fELF', 18, 183)]:
+            write('Local("")', 'welcome', '^1.0.0', target=target)
+            log, ran = build()
+            self.assertEqual(ran, ['welcome@1.0.0'])
+            data = result(log, 'welcome@1.0.0').read_bytes()
+            self.assertEqual(data[:len(magic)], magic)
+            at = at or int.from_bytes(data[60:64], 'little') + 4
+            self.assertEqual(int.from_bytes(data[at:at + 2], 'little'), machine)
+        write('Local("")', 'welcome', '^1.0.0')
         # Another build's result makes `welcome` need `goodbye` instead.
         config = self.work / 'packages/config/config.c'
         config.write_text(config.read_text().replace('ARRIVING 1', 'ARRIVING 0'))
@@ -757,136 +264,32 @@ exec {shutil.which('bwrap')} "$@"
         local(package('a', '1.0.0', [('b', '^1.0.0')]), package('b', '1.0.0', found=[('a', '1.0.0')]))
         self.assertIn('packages need each other: a -> b -> a', build(1)[0])
 
-    def test_dynamic_packages(self):
+    def test_job_limit(self):
+        for value in ['0', '257', 'auto']:
+            self.assertIn('InvalidJobLimit', self.cli('build', env=dict(os.environ, SIX_JOBS=value), code=1))
         self.serve()
-        self.plan.unlink()  # No host configuration or evaluation-time command.
-        cold = self.cli('package')
-        self.assertEqual(cold.count('building '), 6, cold)
-        self.assertNotIn('goodbye@', cold)
-        binary = self.work / cold.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([binary]), b'Hello, world!\n')
-        warm = self.cli('package', '--locked')
-        self.assertEqual(warm.count('cache hit '), 6, warm)
-        self.assertIn('cache hit discover:hello@1.2.0', warm)
-        self.assertIn('6 cache hits, 6 actions run', self.cli('status'))
+        expected = os.environ.get('SIX_JOBS', min(8, len(os.sched_getaffinity(0))))
+        self.assertIn(f'job limit {expected}', self.cli('status', env=dict(os.environ, SIX_JOBS='99')))
+        self.cli('stop')
 
-        config = self.work / 'packages/config/config.c'
-        original = config.read_text()
-        config.write_text(original + '// same generated selection\n')
-        log = self.cli('package', '--locked')
-        self.assertEqual(log.count('cache hit '), 5, log)
-        self.assertIn('building config@', log)
+        # The first three of eight tasks must overlap, but a fourth cannot join them.
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
-        config.write_text(original.replace('ARRIVING 1', 'ARRIVING 0'))
-        lock = self.work / 'six.lock'
-        before = lock.read_bytes()
-        stale = self.cli('package', '--locked', code=1)
-        self.assertIn('StaleLock', stale)
-        self.assertNotIn('building welcome@', stale)
-        self.assertEqual(lock.read_bytes(), before)
-        self.assertIn('locked 3 packages', self.cli('lock'))
-        changed = self.cli('package', '--locked')
-        self.assertNotIn('hello@', changed)
-        self.assertNotIn('world@', changed)
-        binary = self.work / changed.split('artifact welcome@1.0.0/result: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([binary]), b'Goodbye!\n')
-        config.write_text(original)
-        self.cli('lock')
-        self.assertEqual(lock.read_bytes(), before)
+            import pf.Build
 
-    def test_version_selection_and_pins(self):
-        workspace = self.work / 'six.json'
-        spec = json.loads(workspace.read_text())
-        lock = self.work / 'six.lock'
-        pinned = lock.read_bytes()
-        for version in ['0.2.10', '0.3.0', '0.2.9']:
-            directory = f'packages/world-{version}'
-            spec['members'].append(directory)
-            shutil.copytree(self.work / 'packages/world', self.work / directory)
-            path = self.work / directory / 'six.json'
-            path.write_text(path.read_text().replace('0.2.3', version))
-        spec['members'].reverse()
-        workspace.write_text(json.dumps(spec))
-        # Resolve the same diamond through two independent constraints.
-        path = self.work / 'packages/welcome/six.json'
-        manifest = json.loads(path.read_text())
-        manifest['dependencies'].append({'name': 'world', 'version': '0.2.3'})
-        path.write_text(json.dumps(manifest))
-        self.assertIn('StaleLock', self.cli('package', '--locked', code=1))
-        self.assertEqual(lock.read_bytes(), pinned)
-        self.cli('lock')
-        ids = [p['id'] for p in json.loads(lock.read_text())['packages']]
-        self.assertEqual(ids, ['config@1.0.0', 'world@0.2.3', 'world@0.2.10', 'hello@1.2.0', 'welcome@1.0.0'])
-        manifest['dependencies'].pop()
-        path.write_text(json.dumps(manifest))
-        lock.write_bytes(pinned)
-        log = self.cli('package', '--locked')
-        self.assertIn('after world@0.2.3', log)
-        self.assertIn('cache hit world@0.2.3', log)
-        self.assertNotIn('world@0.2.10', log)
-
-    def test_release_boundaries(self):
-        workspace = self.work / 'six.json'
-        spec = json.loads(workspace.read_text())
-        manifest = json.loads((self.work / 'packages/world/six.json').read_text())
-        for version in ['0.0.2', '0.0.3', '1.2.3', '1.10.1', '2.0.0']:
-            path = self.work / version
-            path.mkdir()
-            (path / 'six.json').write_text(json.dumps(dict(manifest, version=version)))
-            spec['members'].append(version)
-        for requirement, expected in [('^0.0.2', '0.0.2'), ('^1.2.3', '1.10.1'), ('1.2.3', '1.2.3')]:
-            spec['root'] = dict(name='world', version=requirement)
-            workspace.write_text(json.dumps(spec))
-            self.cli('lock')
-            self.assertEqual(json.loads((self.work / 'six.lock').read_text())['root'], f'world@{expected}')
-        spec['root']['version'] = '^0.0.2'
-        workspace.write_text(json.dumps(spec))
-        self.assertIn('StaleLock', self.cli('fetch', code=1))
-
-    def test_bad_discovery(self):
-        self.serve()
-        source = self.work / 'packages/hello/message.c'
-        lock = self.work / 'six.lock'
-        pinned = lock.read_bytes()
-        (source.parent / 'private.h').write_text('[]')
-        for output, reason in [
-                ('[{"name":"welcome","version":"1.0.0"}]', 'DependencyCycle'),
-                ('[{"name":"world","version":"^0.3.0"}]', 'UnresolvedPackage'),
-                ('[{"name":"world","version":"0.2.3"},{"name":"world","version":"^0.2.0"}]', 'DuplicateDependency'),
-                ('[{"name":"world","version":"0.2.3","argv":[]}]', 'UnknownField'),
-                ('[{"name":"../world","version":"0.2.3"}]', 'InvalidPackageName'),
-                ('#include "private.h"', 'BuildFailed')]:
-            source.write_text(output)
-            self.assertIn(reason, self.cli('lock', code=1))
-            self.assertEqual(lock.read_bytes(), pinned)
-        source.write_text('[]')
-        self.assertIn('locked 3 packages', self.cli('lock'))
-
-    def test_incremental_discovery(self):
-        # More scanners than slots, all sharing the same prerequisite and
-        # discovering the same leaf. Only the prerequisite runs during lock.
-        spec = json.loads((self.work / 'packages/hello/six.json').read_text())
-        root = self.work / 'packages/welcome/six.json'
-        workspace = json.loads((self.work / 'six.json').read_text())
-        names = [f'branch{i}' for i in range(8)]
-        for name in names:
-            path = self.work / name
-            path.mkdir()
-            workspace['members'].append(name)
-            (path / 'six.json').write_text(json.dumps(dict(spec, name=name, dependencies=[
-                {'name': 'config', 'version': '1.0.0'}])))
-            (path / 'message.c').write_text('[{"name":"world","version":"0.2.3"}]')
-        (self.work / 'six.json').write_text(json.dumps(workspace))
-        root.write_text(json.dumps(dict(spec, name='welcome', version='1.0.0', discover=None,
-                                       dependencies=[{'name': n, 'version': '1.2.0'} for n in names])))
-        (root.parent / 'message.c').write_text('[]')
-        snapshot = self.out / 'graph.bin'
-        snapshot.write_bytes(b'Roc plan snapshot')
-        # The first three scanners must overlap, but a fourth cannot join them.
+            plan = List.repeat("x", 8).map_with_index(|_, i| Build.task("//t${i.to_str()}", "all", Capture({
+                toolchain: "node.lock",
+                argv: ["/bin/echo", "SLOT", i.to_str()],
+                env: [],
+                inputs: [],
+                output: "text",
+            })))
+            """))
         wrapper = self.work / 'bwrap'
         wrapper.write_text(f'''#!/bin/bash
 set -eu
-if [[ "$*" == *-DSCAN* ]]; then
+if [[ "$*" == *SLOT* ]]; then
   touch .out/active-$$ .out/arrived-$$
   trap 'rm .out/active-$$' EXIT
   for i in {{1..200}}; do
@@ -901,50 +304,7 @@ fi
 ''')
         wrapper.chmod(0o755)
         env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='3')
-        log = self.cli('lock', env=env)
-        self.assertEqual(log.count('building '), len(names) + 1, log)
-        self.assertEqual(log.count('building config@'), 1)
-        built = self.cli('package', '--locked', env=dict(os.environ, SIX_JOBS='1'))
-        self.assertEqual(built.count('building world@'), 1)
-        self.assertEqual(built.count('building '), len(names) + 2)
-        self.assertEqual(built.count('cache hit '), len(names) + 1)
-        self.assertEqual(built.count('[discovery:action]'), len(names))
-        self.assertEqual(snapshot.read_bytes(), b'Roc plan snapshot')
-
-    def test_job_limit(self):
-        for value in ['0', '257', 'auto']:
-            log = self.cli('lock', env=dict(os.environ, SIX_JOBS=value), code=1)
-            self.assertIn('InvalidJobLimit', log)
-        self.serve()
-        expected = os.environ.get('SIX_JOBS', min(8, len(os.sched_getaffinity(0))))
-        self.assertIn(f'job limit {expected}', self.cli('status', env=dict(os.environ, SIX_JOBS='99')))
-
-    def test_discovery_order_and_shared_dependency(self):
-        source = self.work / 'packages/hello/message.c'
-        deps = [{'name': 'world', 'version': '^0.2.0'}, {'name': 'config', 'version': '1.0.0'}]
-        source.write_text(json.dumps(deps))
-        self.cli('lock')
-        lock = self.work / 'six.lock'
-        first = lock.read_bytes()
-        entries = json.loads(first)['packages']
-        self.assertEqual(len(entries), 4)
-        self.assertEqual(entries[2]['dependencies'], ['config@1.0.0', 'world@0.2.3'])
-        source.write_text(json.dumps(deps[::-1]))
-        self.cli('lock')
-        self.assertEqual(lock.read_bytes(), first)
-
-    def test_invalid_manifests(self):
-        path = self.work / 'packages/goodbye/six.json'
-        manifest = json.loads(path.read_text())
-        for fields, reason in [({'version': '01.0.0'}, 'InvalidVersion'),
-                               ({'name': 'welcome'}, 'DuplicatePackage'),
-                               ({'name': 'bad/name'}, 'InvalidPackageName'),
-                               ({'typo': True}, 'UnknownField')]:
-            path.write_text(json.dumps({**manifest, **fields}))
-            self.assertIn(reason, self.cli('lock', code=1))
-        path.unlink()
-        path.symlink_to('../hello/six.json')
-        self.assertIn('NonRegularFile', self.cli('package', code=1))
+        self.assertEqual(self.cli('build', 'all', env=env).count('building //t'), 8)
 
     def test_self_build(self):
         # Start with just the source and the pinned toolchain trees. run.sh
@@ -2096,6 +1456,26 @@ fi
         for group, reason in [('wrong', 'SourceChecksumMismatch'), ('redirect', 'SourceFetchFailed')]:
             self.assertIn(reason, self.cli('build', group, env=env, code=1))
         self.assertEqual(list((self.out / 'sources').iterdir()), [])
+
+        # An archive can neither write outside its tree nor add links to it.
+        good = pin('/kit.tgz')
+        for name, link, reason in [('kit-1/../evil', '', 'InvalidPath'), ('kit-1/link', 'data', 'UnsupportedArchiveEntry')]:
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+                info = tarfile.TarInfo(name)
+                info.type, info.linkname = tarfile.SYMTYPE if link else tarfile.REGTYPE, link
+                tar.addfile(info)
+            files['/kit.tgz'] = archive.getvalue()
+            self.plan.write_text(self.plan.read_text().replace(good, pin('/kit.tgz')))
+            good = pin('/kit.tgz')
+            self.assertIn(reason, self.cli('build', 'use', env=env, code=1))
+            self.assertFalse((self.out / f'sources/{good}-1').exists())
+
+    def test_windows_lock(self):
+        # Linux refuses a Windows host's lock before downloading anything.
+        self.plan.write_text(self.plan.read_text().replace('toolchain: "bootstrap.lock"', 'toolchain: "windows-x86_64.lock"'))
+        self.assertIn('ToolchainNeedsWindowsHost', self.cli('build', 'self', code=1))
+        self.assertFalse(list((self.out / 'toolchains').glob('*/root/zig.exe')))
 
     def test_chosen_graphs(self):
         # Hold the chooser's data until unrelated work finishes.

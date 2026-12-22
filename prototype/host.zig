@@ -111,9 +111,7 @@ fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]const engine.Ta
     for (values.items(), tasks) |value, *task| task.* = .{
         .name = try copyString(value.name),
         .group = try copyString(value.group),
-        .build = @tagName(engine.default_target),
         .host = @tagName(engine.default_target),
-        .target = @tagName(engine.default_target),
         .deps = try copyStrings(value.deps),
         .action = try copyAction(value.action),
         .chooses = value.chooses,

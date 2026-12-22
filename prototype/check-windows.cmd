@@ -8,21 +8,7 @@ if not "%~1"=="" set "SIX_WINDOWS_ACTIONS=%~1"
 mkdir "%work%" || exit /b 1
 pushd "%work%" || exit /b 1
 
-echo == six package
-"%six%" init sample || goto fail
-cd app || goto fail
-"%six%" lock || goto fail
-"%six%" fetch || goto fail
-"%six%" package --locked || goto fail
-cd ..
-"%six%" package --frozen >warm.log || goto fail
-find "cache hit sample@0.1.0" warm.log || goto fail
-for /d %%D in (.out\store\*) do if exist "%%D\result.exe" "%%D\result.exe" >hello.log 2>&1
-find "Hello, Six!" hello.log || goto fail
-
 echo == six build
-mkdir plan || goto fail
-cd plan || goto fail
 copy "%~dp0examples\windows\plan.roc" . >nul || goto fail
 copy "%~dp0six.json" . >nul || goto fail
 xcopy /e /i /q "%~dp0packages" packages >nul || goto fail
@@ -36,7 +22,6 @@ find "Hello, world!" hello.log || goto fail
 rem pnpm needs Linux tools, and a node_modules whose links the store keeps.
 if /i not "%SIX_WINDOWS_ACTIONS%"=="wsl" goto passed
 echo == six build with pnpm
-cd ..
 mkdir node || goto fail
 cd node || goto fail
 copy "%~dp0examples\windows\pnpm.roc" plan.roc >nul || goto fail

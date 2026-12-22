@@ -3,29 +3,25 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bash provision.sh
 
-# The package executor is one static binary that provisions its own
+# The executor is one static binary that provisions its own
 # toolchains, so it can be copied onto PATH.
 install_six() {
   install -D -m 755 .out/six "${1:-$HOME/.local/bin}/six"
   echo "Installed ${1:-$HOME/.local/bin}/six"
 }
 
-# This checkout's own plan builds on x86-64 only. Elsewhere the native tools
-# build the executor, which on ARM64 embeds the host library for Roc plans.
-arch=$(uname -m)
-if [[ $arch != x86_64 ]]; then
-  if [[ $# == 0 ]]; then set -- package; fi
-  [[ $1 == package || $1 == install ]] || { echo 'This checkout builds only its executor on this host. Run bash run.sh install, then six build in your workspace.' >&2; exit 1; }
-  tools=".out/toolchains/$(sha256sum "bootstrap-$arch.lock" | cut -d ' ' -f 1)/root"
-  flags=(-target "$arch-linux-musl" -O ReleaseSafe -fstrip)
-  if [[ $arch == aarch64 ]]; then
-    "$tools/roc" glue "$tools/ZigGlue.roc" .out platform/main.roc
-    mkdir -p platform/targets/arm64musl
-    "$tools/zig" build-lib host.zig "${flags[@]}" -fPIC -fcompiler-rt -femit-bin=platform/targets/arm64musl/libhost.a
-  fi
+# This checkout's own plan builds on x86-64 only. On ARM64 the native tools
+# build the executor, which embeds the host library for Roc plans.
+if [[ $(uname -m) == aarch64 ]]; then
+  [[ ${1:-} == install ]] || { echo 'This checkout builds only its executor on ARM64. Run bash run.sh install, then six build in your repository.' >&2; exit 1; }
+  tools=".out/toolchains/$(sha256sum bootstrap-aarch64.lock | cut -d ' ' -f 1)/root"
+  flags=(-target aarch64-linux-musl -O ReleaseSafe -fstrip)
+  "$tools/roc" glue "$tools/ZigGlue.roc" .out platform/main.roc
+  mkdir -p platform/targets/arm64musl
+  "$tools/zig" build-lib host.zig "${flags[@]}" -fPIC -fcompiler-rt -femit-bin=platform/targets/arm64musl/libhost.a
   "$tools/zig" build-exe executor.zig "${flags[@]}" -femit-bin=.out/six
-  if [[ $1 == install ]]; then install_six "${@:2}"; exit; fi
-  exec .out/six "$@"
+  install_six "${@:2}"
+  exit
 fi
 
 fingerprint() {
@@ -99,5 +95,4 @@ if [[ ! -x .out/six || ! -x .out/roc || ! -x .out/zig || ! -f .out/link.sha256 |
   bootstrap
 fi
 if [[ ${1:-} == install ]]; then install_six "${@:2}"; exit; fi
-if [[ ${1:-} == package ]]; then exec .out/six "$@"; fi
 exec .out/six build "$@"

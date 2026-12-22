@@ -4,25 +4,13 @@ const builtin = @import("builtin");
 const download = @import("download.zig");
 
 const windows = builtin.os.tag == .windows;
-// Windows orchestrates Linux actions through WSL2, targeting Windows by default.
 pub const native = "linux-" ++ @tagName(builtin.cpu.arch);
 pub const default_target = std.meta.stringToEnum(Platform, @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.cpu.arch)).?;
 pub const Platform = enum {
     @"linux-x86_64",
     @"linux-aarch64",
-    @"linux-riscv64",
     @"windows-x86_64",
     @"windows-aarch64",
-
-    pub fn triple(self: Platform) []const u8 {
-        return switch (self) {
-            .@"linux-x86_64" => "x86_64-linux-musl",
-            .@"linux-aarch64" => "aarch64-linux-musl",
-            .@"linux-riscv64" => "riscv64-linux-musl",
-            .@"windows-x86_64" => "x86_64-windows-gnu",
-            .@"windows-aarch64" => "aarch64-windows-gnu",
-        };
-    }
 };
 
 pub const Input = struct {
@@ -32,9 +20,6 @@ pub const Input = struct {
     /// before publishing. Keys use it instead of the bytes, and the action
     /// mounts the source in place instead of a snapshot.
     digest: ?[]const u8 = null,
-    /// A relative symlink created inside the sandbox, such as a package
-    /// manager's layout. Only sandboxed tools resolve it; the host never does.
-    link: ?[]const u8 = null,
     /// An executable file with these bytes, such as a script in a plan. Six
     /// writes it, so it runs even where mounts drop the execute bit.
     script: ?[]const u8 = null,
@@ -43,7 +28,7 @@ pub const Input = struct {
     /// inside the sandbox; the digest already covers them.
     executables: []const []const u8 = &.{},
     /// Subpaths of a directory input left out of its listing and key, such as
-    /// a local `node_modules` that downloads and links replace.
+    /// a local `node_modules` that an install replaces.
     exclude: []const []const u8 = &.{},
     producer: ?[]const u8 = null,
     output: ?[]const u8 = null,
@@ -101,9 +86,7 @@ pub const Action = struct {
 pub const Task = struct {
     name: []const u8,
     group: []const u8,
-    build: []const u8,
     host: []const u8,
-    target: []const u8,
     deps: []const []const u8,
     action: ?Action,
     /// Whether the action writes `Fragment` JSON to its output `graph.json`.
@@ -302,11 +285,10 @@ fn writeFile(io: std.Io, options: std.Io.Dir.WriteFileOptions) !void {
 }
 
 /// Stats a path whose parent components are real directories, not links.
-/// Creates a link, script or copy of a pinned file at host path `place`.
+/// Creates a script or copy of a pinned file at host path `place`.
 fn materialize(io: std.Io, place: []const u8, input: Input) !void {
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(place)) |parent| try cwd.createDirPath(io, parent);
-    if (input.link) |target| return cwd.symLink(io, target, place, .{});
     if (input.source) |source| return copyFile(io, source, place, .{});
     try writeFile(io, .{ .sub_path = place, .data = input.script.?, .flags = .{ .permissions = .executable_file } });
 }
@@ -926,13 +908,9 @@ pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) 
 
 /// Downloads and unpacks a Windows host lock's archive into the workspace's
 /// `.out/toolchains/DIGEST/root`, without its top-level directory.
-fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, text: []const u8, base: []const u8, offline: bool) !void {
+fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, text: []const u8, base: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     if (cwd.statFile(io, try std.fmt.allocPrint(allocator, "{s}/.complete", .{base}), .{})) |_| return else |_| {}
-    if (offline) {
-        try log.print("Missing toolchain for {s} in {s}; run six fetch while online.\n", .{ lock, base });
-        return error.ToolchainUnavailable;
-    }
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     _ = lines.next(); // the host line
     const pin = lines.next() orelse return error.InvalidToolchainLock;
@@ -991,7 +969,7 @@ fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer
 /// user cache on first use. Like run.sh, provisioning runs trusted host tools
 /// (curl, tar and the lock's installers) for a trusted checkout. On Windows
 /// the tree lives in the WSL2 user's cache, where actions run.
-pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, offline: bool) !void {
+pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8) !void {
     try checkPath(lock);
     // Actions share the provisioner's log and its links in the workspace.
     provisioning.lockUncancelable(io);
@@ -1003,7 +981,7 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
     const complete = try std.fmt.allocPrint(allocator, ".out/toolchains/{s}/.complete", .{std.fmt.bytesToHex(digest, .lower)});
     if (try lockHost(bytes)) |host| {
         if (host != default_target) return error.ToolchainNeedsWindowsHost;
-        return provisionNative(io, allocator, log, lock, bytes, complete[0 .. complete.len - "/.complete".len], offline);
+        return provisionNative(io, allocator, log, lock, bytes, complete[0 .. complete.len - "/.complete".len]);
     }
     if (windows) {
         for (provisioned.items) |done| if (std.mem.eql(u8, &done, &digest)) return;
@@ -1013,7 +991,6 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
         try systemTool(allocator, "wsl"), "--cd", try std.process.currentPathAlloc(io, allocator), "--exec",
     });
     try argv.appendSlice(allocator, &.{ "bash", "-c", provisioner, "six-provision", if (windows) "--cache" else "--link" });
-    if (offline) try argv.append(allocator, "--offline");
     try argv.append(allocator, lock);
     try cwd.createDirPath(io, ".out");
     const log_path = ".out/provision.log";
@@ -1084,7 +1061,7 @@ pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, name
         return found;
     }
     const own = if (builtin.cpu.arch == .aarch64)
-        .{ "bootstrap-aarch64.lock", "node-aarch64.lock", "node-glibc-aarch64.lock", "windows-aarch64.lock" }
+        .{ "bootstrap-aarch64.lock", "node-aarch64.lock", "node-glibc-aarch64.lock" }
     else
         .{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock", "windows-x86_64.lock" };
     inline for (own) |name| if (std.mem.eql(u8, sibling, name)) return keepLock(io, a, name[0 .. name.len - ".lock".len], @embedFile(name));
@@ -1143,10 +1120,9 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         return error.ToolchainNeedsLinuxHost;
     }
     const expected = if (lock_host) |platform| @tagName(platform) else native;
-    if (!std.mem.eql(u8, task.build, expected) or !std.mem.eql(u8, task.host, expected) or
-        std.meta.stringToEnum(Platform, task.target) == null or (lock_host != null and lock_host != default_target))
-        return error.UnsupportedPlatform;
-    if (!windows or lock_host != null) try provision(io, allocator, log, lock, false);
+    if (lock_host != null and lock_host != default_target) return error.ToolchainNeedsWindowsHost;
+    if (!std.mem.eql(u8, task.host, expected)) return error.UnsupportedPlatform;
+    if (!windows or lock_host != null) try provision(io, allocator, log, lock);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hashBytes(&hash, "six-action-v5"); // file or tree inputs: writable private copies keeping the execute bit
     // Exclusions only shape the trees hashed below, so leave them out: a
@@ -1186,15 +1162,6 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             if (!input.overlay and !previous.overlay and std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
         }
         for (input.exclude) |skip| try checkPath(skip);
-        if (input.link) |target| {
-            if (input.source != null or input.producer != null or input.digest != null) return error.InvalidInput;
-            if (target.len == 0 or target[0] == '/' or std.mem.indexOfScalar(u8, target, 0) != null) return error.InvalidLink;
-            hashBytes(&hash, "link");
-            hashBytes(&hash, target);
-            trees[i] = null;
-            contents[i] = &.{};
-            continue;
-        }
         if (input.script) |bytes| {
             if (input.source != null or input.producer != null or input.digest != null) return error.InvalidInput;
             const tree = Tree{ .directory = false, .files = try allocator.dupe(Tree.File, &.{.{ .path = "", .executable = true }}) };
@@ -1333,7 +1300,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     try std.Io.Dir.cwd().createDirPath(io, work);
     if (lock_host != null) return runNative(io, allocator, log, stats, task, action, trees, contents, work, store, rootfs);
     // Starting WSL is slow, so only an action that runs there looks.
-    if (windows) try provision(io, allocator, log, lock, false);
+    if (windows) try provision(io, allocator, log, lock);
     const root = try std.process.currentPathAlloc(io, allocator);
     const output_dir = if (windows) work else try std.fs.path.join(allocator, &.{ root, work });
     const toolchain_root = if (windows) rootfs else try std.fs.path.join(allocator, &.{ root, rootfs });
@@ -1399,7 +1366,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     const placed = try allocator.alloc(bool, action.inputs.len);
     for (action.inputs, containers, placed) |input, *slot, *place_it| {
         slot.* = null;
-        place_it.* = input.link != null or input.script != null or
+        place_it.* = input.script != null or
             (input.digest != null and !std.mem.startsWith(u8, input.digest.?, tree_pin) and (try statEntry(io, input.source.?)).kind == .file);
         if (input.overlay or !place_it.*) continue;
         for (action.inputs, trees, 0..) |outer, tree, j| {
@@ -1410,7 +1377,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         if (slot.* != null) continue;
         if (windows) {
             const place = try std.fmt.allocPrint(allocator, "work/{s}", .{input.path});
-            if (input.link) |target| try tarEntry(skeleton_tar, '2', place, target, 0o777, "") else if (input.script) |bytes| try tarEntry(skeleton_tar, '0', place, "", 0o755, bytes) else try tarFile(io, inputs.allocator(), skeleton_tar, place, input.source.?);
+            if (input.script) |bytes| try tarEntry(skeleton_tar, '0', place, "", 0o755, bytes) else try tarFile(io, inputs.allocator(), skeleton_tar, place, input.source.?);
         } else {
             const place = try std.fmt.allocPrint(allocator, "{s}/skeleton/{s}", .{ snapshots, input.path });
             try materialize(io, place, input);
@@ -1445,10 +1412,6 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             }
         } else continue;
         const tree = entry orelse {
-            if (input.link) |target| {
-                try command.appendSlice(allocator, &.{ "--symlink", target, destination });
-                continue;
-            }
             const pinned = input.source.?;
             if (windows and input.executables.len > 0) {
                 try command.appendSlice(allocator, &.{ "--bind", pinned, destination });
@@ -1736,7 +1699,6 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     // Overlays copy last, so their files replace copied ones.
     for ([_]bool{ false, true }) |pass| for (action.inputs, trees, contents) |input, entry, blobs| {
         if (input.overlay != pass) continue;
-        if (input.link != null) return error.LinkNeedsLinuxSandbox;
         const destination = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inputs, input.path });
         if (entry) |tree| {
             for (tree.files, blobs) |file, bytes| {
@@ -2089,8 +2051,8 @@ pub const Scheduler = struct {
         if (node.remaining == 0) self.ready.appendAssumeCapacity(i);
         const w = self.log;
         const task = tasks[i];
-        try w.print("  {s} [{s}:{s}] build={s} host={s} target={s}", .{
-            task.name, task.group, if (task.fetch != null) "fetch" else if (task.action != null) "action" else "aggregate", task.build, task.host, task.target,
+        try w.print("  {s} [{s}:{s}] host={s}", .{
+            task.name, task.group, if (task.fetch != null) "fetch" else if (task.action != null) "action" else "aggregate", task.host,
         });
         if (task.deps.len > 0) {
             try w.writeAll(" after ");
@@ -2196,7 +2158,7 @@ const Job = struct {
             try log.print("{s} has no hash for it; run `six pin {s}`\n", .{ file, file });
             return error.MissingPin;
         } else wanted;
-        const fetched = try source.fetch(io, a, log, false, true);
+        const fetched = try source.fetch(io, a, log);
         const path = try source.sourcePath(a);
         try log.print("{s} {s}: {s}\n", .{ if (fetched) "fetched" else "cache hit", name, path });
         if (fetched) stats.misses += 1 else stats.hits += 1;

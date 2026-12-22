@@ -6,16 +6,14 @@
 #   bash provision.sh --link LOCK...       what six runs for workspace locks
 #
 # The user cache is ${XDG_CACHE_HOME:-$HOME/.cache}/six. --link uses it and
-# points ./.out/toolchains/DIGEST at the cached tree; --offline fails instead of
-# downloading. Six embeds this script, so it must not read files beside it.
+# points ./.out/toolchains/DIGEST at the cached tree. Six embeds this script, so it must not read files beside it.
 set -euo pipefail
 workspace=$PWD
-cache=0 link=0 offline=0
+cache=0 link=0
 while [[ ${1:-} == --* ]]; do
   case $1 in
     --cache) cache=1 ;;
     --link) cache=1 link=1 ;;
-    --offline) offline=1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -26,7 +24,7 @@ if [[ $# == 0 || $1 != *.lock ]]; then
   arch=${1:-$(uname -m)}
   case $arch in
     x86_64) locks=("$checkout/bootstrap.lock" "$checkout/toolchain.lock") ;;
-    aarch64|riscv64) locks=("$checkout/bootstrap-$arch.lock") ;;
+    aarch64) locks=("$checkout/bootstrap-aarch64.lock") ;;
     *) echo 'Unsupported Linux host architecture' >&2; exit 1 ;;
   esac
 else
@@ -52,10 +50,6 @@ assemble() (
     ln -sfn "$PWD/$base" "$workspace/$base"
   fi
   [[ ! -f "$base/.complete" ]] || exit 0
-  if (( offline )); then
-    echo "Missing toolchain for $1 in $PWD/.out/toolchains; run six fetch while online." >&2
-    exit 1
-  fi
   echo "Provisioning ${1##*/} in $PWD/$base" >&2
   root=$(realpath "$staging/root")
   mkdir -p "$root"/{proc,dev,tmp}

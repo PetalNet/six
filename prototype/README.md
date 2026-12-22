@@ -1,7 +1,7 @@
 # Six: a build executor and package manager
 
 Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
-It also builds [local packages](six.json) that discover dependencies at build time.
+The same plan builds [local packages](six.json) that discover dependencies at build time.
 Use a trusted checkout on a local filesystem with Linux user namespaces,
 `flock`, and atomic directory rename. The executor and server share a store.
 
@@ -48,41 +48,25 @@ cd prototype
 
 ## Adopt Six in a repository
 
-Install the package executor, a single static binary, onto `PATH`:
+Install the executor, a single static binary, onto `PATH`:
 
 ```sh
 bash prototype/run.sh install          # copies .out/six to ~/.local/bin/six
 bash prototype/run.sh install /usr/local/bin
 ```
 
-Then, at the root of an existing repository:
-
-```sh
-six init sample
-six package --locked
-git add -A && git commit -m 'Build with six'
-```
-
-`init` creates a Zig executable in `app/`, the workspace and package manifests,
-a lockfile and the compiler locks for every supported Linux host. It adds `.out/`
-to `.gitignore`, creating that file if needed, and refuses to overwrite other
-files. Run the printed result to see `Hello, Six!`.
+Then write a `plan.roc` at the root of the repository, add `.out/` to
+`.gitignore`, and run `six build`. [Any repository can have a
+plan](#any-repository-can-have-a-plan) covers what a plan names.
 
 A fresh clone needs only the installed `six`. The first build that needs a
 toolchain lock assembles it from its pinned, checksummed archives in
 `${XDG_CACHE_HOME:-~/.cache}/six`, then links it into the clone's private
-`.out/toolchains`. Later clones and workspaces reuse the cached tree, and
-identical sources produce the same action keys in every clone. `six fetch`
-fills the toolchain and source caches; `six package --frozen` never downloads
-and asks for `six fetch` when a toolchain is missing.
+`.out/toolchains`. Later clones reuse the cached tree, and identical sources
+produce the same action keys in every clone.
 
-`six add NAME@VERSION` adds a direct dependency to the local workspace root
-package. The release must be available in the workspace or its pinned registry.
-For example, in `prototype/`, `six add world@^0.2.0` makes `world` available
-to `welcome` directly. Six resolves and runs discovery before writing the
-manifest and refreshing the entire lockfile. `six update` refreshes the same
-graph without editing the manifest, just like `six lock`. Neither command
-changes the registry digest.
+Run Six from the directory that holds `plan.roc` or any directory below it. Six
+walks up to the nearest one, stopping at a Git or `.out` boundary.
 
 ### Adopt a pnpm project
 
@@ -137,8 +121,8 @@ Node has musl builds for ARM64 from 22.21.1, 24.9.0 and 25.2.0 on.
 
 ## Run Windows tools natively
 
-A toolchain lock whose first line is `# host windows-x86_64` or
-`# host windows-aarch64` pins one zip archive of Windows tools:
+A toolchain lock whose first line is `# host windows-x86_64` pins one zip archive
+of Windows tools:
 
 ```text
 # host windows-x86_64
@@ -159,15 +143,13 @@ inputs, with a clean environment whose profile and temporary directories are
 private, inside a job object that kills everything it starts when the action
 ends. Nothing stops it from reading other files or using the network. Its
 action key records that weaker isolation, so its results never stand in for
-a bubblewrap action's. Links in package layouts need the Linux sandbox and
-fail with `LinkNeedsLinuxSandbox`. Linux refuses these locks with
+a bubblewrap action's. Linux refuses these locks with
 `ToolchainNeedsWindowsHost`.
 
-`six init` writes `windows-x86_64.lock` and `windows-aarch64.lock`. On
-Windows, a recipe naming `bootstrap.lock` uses the host's native Zig lock when
-the workspace has one, and WSL2 otherwise. Set `SIX_WINDOWS_ACTIONS=wsl` to
-run those recipes in bubblewrap under WSL2 anyway, for full isolation and the
-same action keys as Linux; `native` is the default.
+On Windows, a task naming `bootstrap.lock` uses Six's
+[native Zig lock](windows-x86_64.lock). Set `SIX_WINDOWS_ACTIONS=wsl` to run
+plans in bubblewrap under WSL2 instead, for full isolation and the same action
+keys as Linux; `native` is the default.
 
 ### Roc plans run on Windows too
 
@@ -196,15 +178,12 @@ the WSL user's cache, where later actions mount it. Six unpacks it again if you 
 that directory. A native action that keeps a directory's links fails with
 `TreeOutputUnsupported`.
 
-## Run the package CLI on Windows with WSL2
+## Build on Windows with WSL2
 
-`six.exe` manages the workspace, lockfile and cache on Windows. It uses
-Windows system curl for downloads. On a cache miss it runs the scanner or
-compiler inside bubblewrap in the default WSL2 distribution. There is no
-unsandboxed fallback. A root recipe with a `{target}` argument builds for
-Windows by default. A recipe without one, such as a Node build, produces the
-same Linux output as on Linux and shares its cache entries. The server requires
-Linux.
+With `SIX_WINDOWS_ACTIONS=wsl`, `six.exe` keeps the store and cache on Windows
+and downloads with Windows' own curl. On a cache miss it runs the action inside
+bubblewrap in the default WSL2 distribution, with no unsandboxed fallback. The
+server requires Linux.
 
 A Windows drive records no execute bits, and WSL may report its files as
 0644, so Six marks files executable inside the sandbox itself: entries a
@@ -232,234 +211,13 @@ From PowerShell in `prototype/`, run:
 ```powershell
 .\check-windows.cmd      # x86-64 only
 .\check-windows.cmd wsl
-.\.out\six.exe package --locked
-.\.out\six.exe package --frozen
 ```
 
-The check creates a temporary workspace, builds from its member directory,
-checks the cache hit and runs the executable. It then does the same with a
-[Roc plan](examples/windows/plan.roc). With `wsl`, both run their actions in WSL2,
-followed by a [pnpm plan](examples/windows/pnpm.roc), and without it, natively. The
-package commands build
-the dynamic example. Keep the WSL toolchains in place and use one host
-per workspace: the Windows and Linux store locks are independent.
-
-## Cross-compile packages for Windows and Linux
-
-From the repository root, `bash prototype/run.sh package --locked` installs
-the executor and builds the example for the host. The package executor has
-Linux x86-64, ARM64 and RISC-V 64 bootstrap paths. Roc plans build on Linux
-x86-64 and ARM64. The Cargo and Zig libraries, the self-build and the full check
-suite require Linux x86-64.
-
-From `prototype/`, select a target for the package graph:
-
-```sh
-.out/six package --locked --target windows-x86_64
-.out/six package --locked --target windows-aarch64
-.out/six package --locked --target linux-aarch64
-.out/six package --frozen --target linux-riscv64
-.out/six package --target linux-x86_64
-```
-
-The Windows targets use Zig's bundled MinGW toolchain. Copy `result.exe`
-from the printed store directory to a matching Windows machine.
-
-Put `{target}` in a build recipe argument, as in
-[welcome](packages/welcome/six.json) or `-Dtarget={target}` in the
-[Lua example](examples/lua/lua/six.json). Six substitutes the Zig target triple,
-such as `x86_64-windows-gnu` or `aarch64-linux-musl`. The root
-recipe must opt in for an explicit foreign `--target`. Dependencies without the placeholder
-stay native so data and build tools can be reused. Scanners always run on the
-host. Six does not run foreign executables or infer compiler flags.
-
-`lock`, `update` and `fetch` accept the same `--target` option. A lock pins
-packages, not binaries. Targets can share it when discovery selects the same
-dependencies. If a scanner reads target-specific data and selects a different
-graph, `--locked` rejects the mismatch. Use `six lock --target PLATFORM` to
-replace the workspace lock for that graph.
-
-The recipe name `bootstrap.lock` selects the host's pinned compiler. ARM64 and
-RISC-V hosts use `bootstrap-aarch64.lock` and `bootstrap-riscv64.lock`; the
-RISC-V one has no Roc. `six init` writes all three, so each host provisions its own
-compiler. The executor hashes the actual compiler lock and task platforms
-into each action key.
-
-## A build can decide what to build next
-
-After `bash prototype/run.sh`, try this from `prototype/`:
-
-```sh
-.out/six package --locked  # build the checked-in graph; run the printed welcome result
-.out/six package --locked  # six cache hits, including both discovery actions
-```
-
-`config` produces the string `"hello"`. The C preprocessor reads that artifact
-in [welcome](packages/welcome/main.c) and requests `hello` at `^1.0.0`.
-The selected `hello` package runs its own scanner, which requests `world`.
-Six builds the selected packages and links a program that prints `Hello, world!`.
-Change `ARRIVING` to `0` in [config.c](packages/config/config.c) and run
-`.out/six package` to get `Goodbye!` without building `hello` or `world`.
-Restore `ARRIVING` to `1` to reuse the original graph.
-
-- `six package` resolves from the workspace without reading or writing `six.lock`.
-- `six lock` runs discovery and its prerequisites, then atomically replaces
-  [six.lock](six.lock) with the reachable package IDs, directories and edges.
-- `six package --locked` checks discovery against those pins. An added compatible
-  release cannot displace a pin. A missing member, moved package or changed edge
-  fails the build. Local source edits remain possible: the lock pins resolution,
-  while action keys track file contents.
-- `six fetch` fills the source cache from the locked graph, running discovery
-  and its prerequisites to check the pins. It skips the final package build.
-- `six package --frozen` enforces the same pins without network access. It
-  fails on missing or corrupt sources, even if the built result is cached.
-
-These commands work with `six serve` and share the action store and counters.
-Package requests read manifests directly and leave the server's Roc generation alone.
-
-### Workspace and package contracts
-
-Run Six from the workspace root or any subdirectory. Six walks up to the
-nearest `plan.roc` or `six.json` with a `root` requirement, stopping at a Git
-or `.out` boundary. A member's `six.json` alone does not start a workspace, except at the
-repository root: a package `six.json` beside `.git` is a workspace whose only
-member is that package, recorded at path `.` in `six.lock`.
-The server, store, lockfile and printed artifact paths all use the workspace
-root, even when the command starts inside a member.
-
-The workspace [six.json](six.json) lists member directories and a root requirement.
-Each member has a [six.json](packages/welcome/six.json) with a unique `name@version`,
-a `build` recipe and optional `dependencies`, `discover` and `downloads`. Names match
-`[a-z][a-z0-9_-]{0,127}`. Versions are numeric `major.minor.patch` releases.
-Each edge selects the highest matching release independently. An exact version pins
-all three numbers. A caret allows compatible upgrades: `^1.2.3` stops before
-`2.0.0`, `^0.2.3` before `0.3.0`, and `^0.0.3` matches only `0.0.3`.
-Two consumers may use different releases. Direct dependencies need distinct names.
-
-A manifest may also list `links`, symlinks such as
-`{"path": "node_modules/zod", "target": ".pnpm/zod@3.24.1/node_modules/zod"}`.
-A recipe source that names or contains a link's `path` creates it inside the
-sandbox with its relative `target`; keys cover both strings, and the host never
-follows them. `ignore` lists local directories that downloads and links stand
-in for, such as a `node_modules` from a local install; Six leaves them out of
-every source tree.
-
-Recipes give a workspace-relative `toolchain` lock, `argv`, optional `env`
-entries and package-relative `sources`, each a file or a directory. Six mounts
-sources at their relative paths and direct dependencies at `deps/<name>`. `discover` sees declared
-dependencies and writes `/tmp/out/deps.json`, an array such as
-`[{"name":"world","version":"^0.2.0"}]`. Six sorts the requests by name,
-resolves them recursively and rejects cycles. `build` sees both declared and
-discovered dependencies and writes `/tmp/out/result`, a file or a directory
-such as an install prefix, or the directory a recipe's `"output"` names. A
-recipe with `"stdout": true` saves the tool's
-standard output as that result, or as a scanner's `deps.json`, which suits
-checks such as `tsc --noEmit` that write nothing else; a failing check prints
-it. The root package can name more recipes under `tasks`, and
-`six run NAME [--locked|--frozen]` runs one in place of `build`, after the
-same dependencies. A passing check with unchanged inputs is a cache hit. JSON documents
-are limited to 16 MiB and package paths through the graph to 256 levels.
-
-Unlike the [evaluation-time Nix example](https://fzakaria.com/2026/12/12/poor-mans-dynamic-derivations),
-discovery runs as a cached, network-isolated action. Its inputs can come from
-the same build, even with an empty store. A scanner can select workspace packages;
-it cannot supply commands, URLs or host paths. As each scanner finishes, Six
-resolves its requests and schedules ready work without waiting for unrelated
-scanners. Six appends tasks to the package graph in memory, leaving the Roc
-plan snapshot alone. Each completed action wakes only the tasks waiting on it.
-When the last input arrives, the task joins the ready queue. `lock` and `fetch`
-run only scanners and the builds they need. The lockfile lists dependencies in
-a stable order regardless of completion order.
-Six does not emulate a deterministic VM.
-
-### Pin remote source files in the package manifest
-
-List each file under `downloads` and include its `path` in the `sources` of
-each recipe that needs it, or a directory such as `node_modules` to include
-every download beneath it. Downloads take precedence over local files at
-those paths. Actions mount them in place, read-only, and their keys use the
-verified hash and unpack settings instead of rehashing the bytes, so they
-do not count toward the 64 MiB input limit. For example, this pins the Roc glue generator from `bootstrap.lock`:
-
-```json
-{
-  "downloads": [{
-    "path": "ZigGlue.roc",
-    "url": "https://raw.githubusercontent.com/roc-lang/roc/0.1.0/src/glue/src/ZigGlue.roc",
-    "sha256": "1863ef8ed10f4222f8ca4147fe8548c69cdb6618e380f7029df235704c1ca33b"
-  }]
-}
-```
-
-Pin each download with `sha256`, its lowercase hex digest, or with `integrity`,
-npm's `sha512-<base64>` form as found in `package-lock.json` and
-`pnpm-lock.yaml`. For reachable packages, the host fetches missing files with curl over HTTPS
-and verifies their SHA-256 before publishing to `.out/sources/<sha256>`.
-Six checks cached bytes on reuse and can build offline with a warm source
-cache. `six lock` records the paths, URLs and hashes; `--locked` rejects
-changes to those declarations before fetching them. Keep secrets out of URLs.
-Six never executes downloads on the host.
-
-### Build upstream source archives
-
-Add `"unpack": "tar.gz"` to mount a verified archive's files as a directory at
-`path`, and `"strip": N` to drop leading path components, like `tar
---strip-components`. After checking the archive's SHA-256, Six unpacks it
-in-process into `.out/sources/<sha256>-<N>`. It creates only regular files and
-directories with checked relative paths; links, special entries and paths
-outside the stripped prefix fail the build. Unpacked files keep the owner's
-execute bit.
-
-[examples/lua](examples/lua) builds upstream Lua 5.4.7 from lua.org with a
-`zig build` script, installs its library, headers and interpreter as one
-directory result, and links an app against them:
-
-```sh
-cd prototype/examples/lua
-six package --locked                          # prints Hello from Lua 5.4!
-six package --locked --target windows-x86_64  # Lua and the app as Windows binaries
-```
-
-[examples/typescript](examples/typescript) type-checks and compiles a
-TypeScript program with `tsc` from the `typescript` npm tarball, resolving `zod`
-from a second tarball unpacked at `node_modules/zod`. Its
-[`node.lock`](examples/typescript/node.lock) pins Node 22's musl build and the
-Alpine musl, libgcc and libstdc++ packages it loads, plus busybox for
-`/bin/sh`, for Linux x86-64 hosts.
-A type error fails the action with `tsc`'s diagnostics:
-
-```sh
-cd prototype/examples/typescript
-six package --locked   # compiles app/src to main.js in the printed result
-```
-
-### Resolve packages from a pinned registry
-
-The workspace can point to one HTTPS index containing a JSON array of package
-manifests. Set `registry.url` and `registry.sha256` in `six.json` alongside
-`root` and the optional `members`. The hash covers the exact index bytes,
-including recipes. A workspace can use a registry package as its root:
-
-```json
-{
-  "root": {"name": "hello", "version": "^1.0.0"},
-  "registry": {
-    "url": "https://packages.example.org/index.json",
-    "sha256": "<64 lowercase hex digits from a trusted copy of the index>"
-  }
-}
-```
-
-Run `six lock` to record the index and selected releases. On another machine
-with the pinned toolchains installed, run `six fetch` before going offline,
-then `six package --frozen`. Only reachable releases need source downloads.
-To update the registry, review the index, update its hash and run `six lock`.
-
-Registry packages must use `bootstrap.lock` or `toolchain.lock` and provide a
-pinned download for every recipe source. Their downloads must use the index's
-HTTPS origin. Six disallows redirects for the index and those files. Local
-packages can depend on registry packages, but registry packages cannot request
-local packages. A name shared by both sources is an error, even across versions.
+The check builds a [Roc plan](examples/windows/plan.roc) in a temporary
+workspace, checks the cache hits and runs the program. With `wsl` it does so in
+WSL2, followed by a [pnpm plan](examples/windows/pnpm.roc), and without it,
+natively. Keep the WSL toolchains in place and use one host per workspace: the
+Windows and Linux store locks are independent.
 
 ## The seed builds a sandboxed copy of six
 
@@ -842,7 +600,7 @@ workspace of packages for Flutter.
 ### A plan can use Six packages, from here or another project
 
 [`Package.resolve`](platform/Package.roc) reads the [package
-descriptions](#workspace-and-package-contracts) in `six.json` files, chooses a
+descriptions](#what-sixjson-describes) in `six.json` files, chooses a
 release of each package, and builds them as cached actions. This plan takes one
 package from its own repository, whose dependencies come from another Six project:
 
@@ -884,8 +642,7 @@ The library keeps four things apart:
 The choice depends only on the plan and on pinned or local files, so there is no
 lockfile. Changing a commit in the plan is how to update.
 
-[`PubGrub.solve`](platform/PubGrub.roc) makes the choice. Unlike `six package`, it
-picks one release of each package for the whole plan, the newest that fit together.
+[`PubGrub.solve`](platform/PubGrub.roc) makes the choice. It picks one release of each package for the whole plan, the newest that fit together.
 If none do, it says why:
 
 ```text
@@ -901,10 +658,50 @@ of packages in which each is discovered by the last can be about 60 long.
 
 A package from another project must use a toolchain that Six carries, because Six
 installs toolchains outside the sandbox. Its `downloads` need `with_origins`. An
-`Index` source is a JSON list of descriptions, like a [pinned
-registry](#resolve-packages-from-a-pinned-registry). `links` and `tasks` work only
-with the `six package` and `six run` commands, which also remain the way to build
-packages natively on ARM64 Windows and on RISC-V, where Roc does not run.
+`Index` source is a JSON list of descriptions, whose packages state a pinned
+download for every recipe source.
+
+`target` replaces `{target}` in recipe arguments, as in
+[welcome](packages/welcome/six.json). It is a Zig target such as
+`x86_64-windows-gnu` or `aarch64-linux-musl`, so a Linux host can build a Windows
+program. A recipe without the placeholder gives the same result for every target.
+
+#### What six.json describes
+
+A workspace [six.json](six.json) lists member directories. Each member has a
+[six.json](packages/welcome/six.json) with a unique `name@version`, a `build`
+recipe and optional `dependencies`, `discover`, `downloads` and `ignore`. Names
+match `[a-z][a-z0-9_-]{0,127}`. Versions are numeric `major.minor.patch`
+releases. An exact version pins all three numbers. A caret allows compatible
+upgrades: `^1.2.3` stops before `2.0.0`, `^0.2.3` before `0.3.0`, and `^0.0.3`
+matches only `0.0.3`.
+
+A recipe gives a `toolchain` lock, `argv`, optional `env` entries and
+package-relative `sources`, each a file or a directory. Six mounts sources at
+their relative paths and dependencies at `deps/<name>`. `build` writes
+`/tmp/out/result`, a file or a directory, or the directory that the recipe's
+`"output"` names. With `"stdout": true`, the tool's standard output is the result.
+`discover` sees the declared dependencies and writes `/tmp/out/deps.json`, an array
+such as `[{"name":"world","version":"^0.2.0"}]`. It can request packages, but it
+cannot supply commands, URLs or host paths.
+
+List remote files under `downloads`, each with a `path`, an HTTPS `url`, and a
+`sha256` or npm's `sha512-<base64>` `integrity`. `"unpack": "tar.gz"` mounts an
+archive's files as a directory, and `"strip": N` drops leading path components.
+Six creates only regular files and directories from an archive; links and paths
+outside the stripped prefix fail the build. `ignore` lists local directories that
+downloads replace.
+
+In this checkout, `config` produces the string `"hello"`. The C preprocessor reads
+that artifact in [welcome](packages/welcome/main.c) and requests `hello`, whose
+own scanner requests `world`. Change `ARRIVING` to `0` in
+[config.c](packages/config/config.c) and run `bash run.sh packages` to get
+`Goodbye!` without building `hello` or `world`.
+
+Unlike the [evaluation-time Nix
+example](https://fzakaria.com/2026/12/12/poor-mans-dynamic-derivations), discovery
+runs as a cached, network-isolated action, whose inputs can come from the same
+build.
 
 ### A plan can pin what no lockfile hashes
 
@@ -942,7 +739,8 @@ A task's `toolchain` can also be the text of a lock, which is what
 The same plan runs on ARM64 Linux, where `NAME.lock` means its ARM64 sibling
 `NAME-aarch64.lock`. Six carries siblings for `bootstrap.lock`, `node.lock` and
 `node-glibc.lock`. A repository with its own lock needs its own sibling, or the
-build fails there. Install `six` on ARM64 with `bash prototype/run.sh install`.
+build fails there. Install `six` on ARM64 with `bash prototype/run.sh install`. The Cargo and Zig
+libraries, this checkout's own plan and its checks need x86-64.
 `Pnpm` plans work on both CPUs from one `pnpm-lock.yaml`.
 
 The custom [`platform/main.roc`](platform/main.roc) requires
@@ -1077,7 +875,7 @@ non-deterministic tools still matter. Six trusts the checkout, local action stor
 and unpacked toolchains; checked archive digests do not mean the assembled tree is re-audited
 on every run. Host tools run the trusted installer scripts during provisioning,
 including when a build assembles a toolchain lock from a cloned workspace;
-build and discovery actions are filesystem- and network-isolated. There is no
+actions are filesystem- and network-isolated. There is no
 registry publishing, scoped lockfile, remote execution, OS activation, or CI
 emitter. Sandboxing requires Linux and bubblewrap.
 

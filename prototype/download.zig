@@ -70,13 +70,6 @@ pub const Download = struct {
         return pin;
     }
 
-    pub fn same(self: Download, other: Download) bool {
-        return std.mem.eql(u8, self.path, other.path) and std.mem.eql(u8, self.url, other.url) and
-            std.mem.eql(u8, self.sha256 orelse "", other.sha256 orelse "") and
-            std.mem.eql(u8, self.integrity orelse "", other.integrity orelse "") and (self.strip orelse 0) == (other.strip orelse 0) and
-            std.mem.eql(u8, self.unpack orelse "", other.unpack orelse "");
-    }
-
     /// Unpacks the verified archive into a fresh tree, then renames it into
     /// place. Only directories and regular files with checked relative paths
     /// are created; links and special entries fail.
@@ -191,9 +184,8 @@ pub const Download = struct {
     }
 
     /// Makes the verified source available at `sourcePath`. Returns whether it
-    /// had to be downloaded. `strict` allows no redirects, so only the URL's own
-    /// origin can answer.
-    pub fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, offline: bool, strict: bool) !bool {
+    /// had to be downloaded.
+    pub fn fetch(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !bool {
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(self.path);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
@@ -206,12 +198,8 @@ pub const Download = struct {
             return false;
         } else |err| switch (err) {
             error.FileNotFound => {},
-            error.SourceChecksumMismatch, error.StreamTooLong => if (offline) return err, // else replaced below
+            error.SourceChecksumMismatch, error.StreamTooLong => {}, // replaced below
             else => return err,
-        }
-        if (offline) {
-            try log.print("missing cached source {s}: {s}\n", .{ self.path, dest });
-            return error.OfflineCacheMiss;
         }
         // Different downloads may run at once, even of the same bytes.
         const id = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, self.url), try self.sourcePath(a));
@@ -219,7 +207,7 @@ pub const Download = struct {
         defer cwd.deleteFile(io, tmp) catch {};
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
-        try self.transfer(io, a, tmp, strict);
+        try self.transfer(io, a, tmp);
         try self.verify(io, tmp);
         try cwd.rename(tmp, cwd, dest, io);
         if (self.unpack != null) try self.extract(io, a, log);
@@ -235,7 +223,7 @@ pub const Download = struct {
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.findAny(u8, self.url, "\x00\n ") != null) return error.InvalidSourceUrl;
         const tmp = try std.fmt.allocPrint(a, ".out/sources/.pinning-{x}", .{std.hash.Wyhash.hash(0, self.url)});
         defer cwd.deleteFile(io, tmp) catch {};
-        try self.transfer(io, a, tmp, true);
+        try self.transfer(io, a, tmp);
         const bytes = try cwd.readFileAlloc(io, tmp, a, .limited(64 * 1024 * 1024));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -265,12 +253,13 @@ pub const Download = struct {
         return pinned;
     }
 
-    fn transfer(self: Download, io: std.Io, a: Allocator, tmp: Str, strict: bool) !void {
+    /// Follows no redirects, so only the URL's own origin can answer.
+    fn transfer(self: Download, io: std.Io, a: Allocator, tmp: Str) !void {
         const cwd = std.Io.Dir.cwd();
         try cwd.createDirPath(io, ".out/sources");
         try cwd.deleteTree(io, tmp);
         var child = try engine.spawn(io, .{
-            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", if (strict) "0" else "50", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
+            .argv = &.{ try engine.systemTool(a, "curl"), "-q", "-fsSL", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--max-time", "120", "--max-filesize", "67108864", "-o", tmp, "--", self.url },
             .stdin = .ignore,
         });
         const term = try child.wait(io);

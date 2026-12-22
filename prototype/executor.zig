@@ -8,9 +8,10 @@ const std = @import("std");
 const windows = @import("builtin").os.tag == .windows;
 const linux = std.os.linux;
 const engine = @import("engine.zig");
-const packages = @import("packages.zig");
 
 const arm = @import("builtin").cpu.arch == .aarch64;
+/// Whether a Windows host builds plans in WSL2, which `SIX_WINDOWS_ACTIONS` sets.
+var use_wsl = false;
 
 const socket_path = ".out/executor.sock";
 const lock_path = ".out/executor.lock";
@@ -28,24 +29,8 @@ const Kind = enum(u8) {
     build = 'B',
     status = 'S',
     stop = 'Q',
-    package = 'P',
-    lock = 'L',
-    locked = 'K',
-    frozen = 'F',
-    fetch = 'D',
-    add = 'A',
     // Its group is the file of pins, a newline and the group to build.
     pin = 'H',
-    // Distinct request kinds prevent an older server from silently ignoring the target.
-    cross = 'p',
-    cross_locked = 'k',
-    cross_frozen = 'f',
-    cross_lock = 'l',
-    cross_fetch = 'd',
-    // The group names the root package's task.
-    task = 'R',
-    task_locked = 'U',
-    task_frozen = 'Z',
 };
 
 /// Sends one request to a server and streams its log to `out`. Returns null
@@ -224,7 +209,7 @@ fn installedCompiler(io: std.Io, allocator: std.mem.Allocator) ![]const u8 {
 fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]const u8 {
     const files = .{ "main.roc", "Build.roc", "Cargo.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc" };
     const cwd = std.Io.Dir.cwd();
-    const lock = if (windows and !packages.use_wsl) blk: {
+    const lock = if (windows and !use_wsl) blk: {
         if (arm) {
             try log.writeAll("Roc has no compiler for ARM64 Windows; set SIX_WINDOWS_ACTIONS=wsl to run this plan in WSL2\n");
             return error.UnsupportedRocHost;
@@ -233,7 +218,7 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
         try cwd.writeFile(io, .{ .sub_path = ".out/locks/roc.lock", .data = @embedFile("windows-roc-x86_64.lock") });
         break :blk ".out/locks/roc.lock";
     } else try engine.toolchainLock(io, a, log, "bootstrap.lock", engine.native);
-    try engine.provision(io, a, log, lock, false);
+    try engine.provision(io, a, log, lock);
     const pins = try cwd.readFileAlloc(io, lock, a, .limited(2048));
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(pins);
@@ -292,7 +277,7 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
     };
     // The default, --opt=speed, spends seconds optimizing milliseconds of work.
     const compile = [_][]const u8{ try std.fmt.allocPrint(allocator, if (windows) "{s}/roc.exe" else "{s}/roc", .{tools}), "build", "plan.roc", "--opt=dev", "--output=" ++ configurer_path };
-    const commands: []const []const []const u8 = if (windows and packages.use_wsl) &.{&.{
+    const commands: []const []const []const u8 = if (windows and use_wsl) &.{&.{
         try engine.systemTool(allocator, "wsl"), "--cd",          try std.process.currentPathAlloc(io, allocator), "--exec",
         "/bin/sh",                               "-c",            wsl_configure,                                   "six",
         tools,                                   configurer_path, plan_path,
@@ -307,7 +292,7 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
                 .stdout = .{ .file = log_file },
                 .stderr = .{ .file = log_file },
             }) catch |err| {
-                if (windows and packages.use_wsl and err == error.FileNotFound) return error.WslUnavailable;
+                if (windows and use_wsl and err == error.FileNotFound) return error.WslUnavailable;
                 return err;
             };
             if (succeeded(try child.wait(io))) continue;
@@ -380,7 +365,6 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
         .build, .pin => {
-            if (comptime !(std.mem.eql(u8, engine.native, "linux-x86_64") or arm)) return error.UnsupportedRocHost;
             if (windows) {
                 // This checkout's own plan needs what run.sh installs on Linux.
                 if (try exists(io, "platform/main.roc")) return error.UnsupportedRocHost;
@@ -395,7 +379,6 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             try replace(io, gpa, scratch, state, log);
             try log.print("executor pid {d}: building generation {d}\n", .{ pid, state.generation });
         },
-        .package, .lock, .locked, .frozen, .fetch, .add, .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch, .task, .task_locked, .task_frozen => {},
     }
     var stats: engine.Stats = .{};
     defer {
@@ -404,23 +387,8 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
     }
     errdefer state.failed += 1;
     if (kind == .build) return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, group, null);
-    if (kind == .pin) {
-        const file, const selected = std.mem.cutScalar(u8, group, '\n') orelse return error.BadRequest;
-        return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, selected, file);
-    }
-    const target: ?engine.Platform = switch (kind) {
-        .cross, .cross_locked, .cross_frozen, .cross_lock, .cross_fetch => std.meta.stringToEnum(engine.Platform, group) orelse return error.UnsupportedTarget,
-        else => null,
-    };
-    const task = kind == .task or kind == .task_locked or kind == .task_frozen;
-    return packages.run(io, scratch, log, &stats, state.jobs, switch (kind) {
-        .package, .cross, .task => .build,
-        .lock, .cross_lock, .add => .lock,
-        .locked, .cross_locked, .task_locked => .locked,
-        .frozen, .cross_frozen, .task_frozen => .frozen,
-        .fetch, .cross_fetch => .fetch,
-        else => unreachable,
-    }, if (kind == .add) group else null, target, if (task) group else null);
+    const file, const selected = std.mem.cutScalar(u8, group, '\n') orelse return error.BadRequest;
+    return engine.build(io, scratch, log, &stats, state.jobs, &state.plan.?, selected, file);
 }
 
 /// Runs one request against `state`, logging errors; returns the exit status.
@@ -537,9 +505,8 @@ fn jobLimit(env: std.process.Environ) !usize {
     return jobs;
 }
 
-/// `SIX_WINDOWS_ACTIONS` picks where a Windows host runs `bootstrap.lock`
-/// recipes: `native` (the default, when the workspace has the Windows lock)
-/// or `wsl`, in bubblewrap under WSL2.
+/// `SIX_WINDOWS_ACTIONS` picks where a Windows host builds plans: `native`, the
+/// default, or `wsl`, in bubblewrap under WSL2.
 fn windowsActions(env: std.process.Environ) !bool {
     const value = env.getAlloc(std.heap.page_allocator, "SIX_WINDOWS_ACTIONS") catch |err| switch (err) {
         error.EnvironmentVariableMissing => return false,
@@ -562,8 +529,6 @@ fn exists(io: std.Io, path: []const u8) !bool {
 extern "kernel32" fn SetCurrentDirectoryW(path: [*:0]const u16) callconv(.winapi) i32;
 
 // Resolve once before connecting or taking the store lock, while single-threaded.
-// A member's six.json describes a package, not an independent workspace,
-// unless it sits at the repository root: then it is a one-package workspace.
 fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
     const start = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(start);
@@ -571,21 +536,7 @@ fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
     while (true) {
         if (control and try exists(io, socket_path)) return;
         if (try exists(io, "plan.roc")) return;
-        const package = try exists(io, "six.json");
-        if (package) {
-            try engine.requireRegular(io, "six.json");
-            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "six.json", gpa, .limited(1024 * 1024));
-            defer gpa.free(bytes);
-            const json = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
-            defer json.deinit();
-            if (json.value != .object) return error.InvalidManifest;
-            if (json.value.object.contains("root")) return;
-            if (!json.value.object.contains("name")) return error.InvalidManifest;
-        }
-        if (try exists(io, ".git")) {
-            if (package) return;
-            break;
-        }
+        if (try exists(io, ".git")) break;
         if (std.mem.eql(u8, std.fs.path.basename(path), ".out")) break;
         path = std.fs.path.dirname(path) orelse break;
         if (windows) {
@@ -599,67 +550,32 @@ fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
 
 fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: std.process.Environ) !u8 {
     const name = if (args.len >= 2) args[1] else "";
-    if (std.mem.eql(u8, name, "init") and args.len == 3) {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        try packages.init(io, arena.allocator(), args[2]);
-        std.debug.print("initialized {s} in app/; run six package --locked\n", .{args[2]});
-        return 0;
-    }
     if (std.mem.eql(u8, name, "serve") and args.len == 2) {
         if (windows) return error.ServerUnavailableOnWindows;
         try enterWorkspace(io, gpa, false);
         try serve(io, gpa, try jobLimit(env));
         return 0;
     }
-    var target: ?[]const u8 = null;
-    var flag: ?[]const u8 = null;
-    const task = std.mem.eql(u8, name, "run") and args.len >= 3;
-    const pinning = std.mem.eql(u8, name, "pin") and args.len >= 3 and args.len <= 4;
-    var i: usize = if (task or pinning) 3 else 2;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--target") and i + 1 < args.len and target == null) {
-            i += 1;
-            target = args[i];
-        } else if (flag == null) {
-            flag = args[i];
-        } else return error.InvalidArguments;
-    }
-    const option = flag orelse "";
-    const kind: Kind = if (task and target == null and flag == null)
-        .task
-    else if (task and target == null and std.mem.eql(u8, option, "--locked"))
-        .task_locked
-    else if (task and target == null and std.mem.eql(u8, option, "--frozen"))
-        .task_frozen
-    else if (std.mem.eql(u8, name, "status") and args.len == 2)
+    const kind: Kind = if (std.mem.eql(u8, name, "status") and args.len == 2)
         .status
     else if (std.mem.eql(u8, name, "stop") and args.len == 2)
         .stop
     else if (std.mem.eql(u8, name, "build") and args.len <= 3)
         .build
-    else if (pinning)
+    else if (std.mem.eql(u8, name, "pin") and (args.len == 3 or args.len == 4))
         .pin
-    else if (std.mem.eql(u8, name, "package") and flag == null)
-        (if (target != null) .cross else .package)
-    else if (std.mem.eql(u8, name, "add") and args.len == 3)
-        .add
-    else if ((std.mem.eql(u8, name, "lock") or std.mem.eql(u8, name, "update")) and flag == null)
-        (if (target != null) .cross_lock else .lock)
-    else if (std.mem.eql(u8, name, "fetch") and flag == null)
-        (if (target != null) .cross_fetch else .fetch)
-    else if (std.mem.eql(u8, name, "package") and std.mem.eql(u8, option, "--locked"))
-        (if (target != null) .cross_locked else .locked)
-    else if (std.mem.eql(u8, name, "package") and std.mem.eql(u8, option, "--frozen"))
-        (if (target != null) .cross_frozen else .frozen)
     else {
-        std.debug.print("usage: six init NAME | add NAME@VERSION | build [GROUP] | pin FILE [GROUP] | package [--locked|--frozen] [--target PLATFORM] | run TASK [--locked|--frozen] | (lock|update|fetch) [--target PLATFORM] | serve | status | stop\n", .{});
+        std.debug.print("usage: six build [GROUP] | pin FILE [GROUP] | serve | status | stop\n", .{});
         return 2;
     };
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
     var request_buffer: [max_group_bytes]u8 = undefined;
-    const group = if (task) args[2] else if (pinning) try std.fmt.bufPrint(&request_buffer, "{s}\n{s}", .{ args[2], flag orelse "runtime" }) else target orelse flag orelse if (kind == .build) "runtime" else "";
+    const group = switch (kind) {
+        .build => if (args.len == 3) args[2] else "runtime",
+        .pin => try std.fmt.bufPrint(&request_buffer, "{s}\n{s}", .{ args[2], if (args.len == 4) args[3] else "runtime" }),
+        .status, .stop => "",
+    };
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     // A starting server holds the lock before it listens, and won't release
@@ -679,7 +595,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         try std.Io.sleep(io, .fromMilliseconds(50), .awake);
     };
     defer lock.close(io);
-    packages.use_wsl = try windowsActions(env);
+    use_wsl = try windowsActions(env);
     var state: State = .{ .jobs = try jobLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     return @intCast(runLogged(io, gpa, &state, kind, group, &stdout.interface));

@@ -89,7 +89,6 @@ Manifest : {
 	name : Str,
 	version : Str,
 	downloads : Try(List(Download), [Missing]),
-	links : Try(List({ path : Str }), [Missing]),
 	ignore : Try(List(Str), [Missing]),
 	dependencies : Try(List(Package.Requirement), [Missing]),
 	discover : Try(Recipe, [Missing]),
@@ -228,9 +227,6 @@ release = |namespace, manifest, files| {
 	}
 	version = PubGrub.version(manifest.version).map_err(|message| "${name}: ${message}")?
 	id = "${name}@${manifest.version}"
-	if manifest.links.is_ok() {
-		return Err("${id} has `links`, which only `six package` supports")
-	}
 	needs = needed(namespace, id, manifest.dependencies ?? [])?
 	Ok({ name, namespace, version, id, manifest, files, needs })
 }
