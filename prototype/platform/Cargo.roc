@@ -109,7 +109,7 @@ Cargo := [].{
 			"cargo",
 			Run({
 				toolchain,
-				argv: logged(inside(placed.directory, [cargo, "fmt", "--check", "--package", member.member])),
+				argv: logged(inside(placed.directory, [cargo, "fmt", "--check", "--package", member.member, "--", "--color", "always"])),
 				env: cargo_env,
 				inputs: manifests(placed),
 				outputs: [Build.output("log", "log")],
@@ -296,8 +296,8 @@ plan_units : Placed, Str, List(Str), List(Str) -> Build(Planning)
 plan_units = |workspace, name, verb, selection| Build.read_source(lockfile(workspace), locked).and_then(
 	|pins| Build.all(pins.map(download).concat(supplies(workspace.target))).and_then(
 		|_| Build.all([
-			Build.task("${name}:plan", "cargo", plan_action(workspace, verb, selection, pins)),
-			Build.task("${workspace.name}:metadata", "cargo", metadata_action(workspace, pins)),
+			Build.task("${name}:plan", "cargo", plan_action(workspace, verb, selection, pins)).quiet(),
+			Build.task("${workspace.name}:metadata", "cargo", metadata_action(workspace, pins)).quiet(),
 			conditions(Host),
 			conditions(workspace.target),
 		]),
@@ -337,7 +337,7 @@ target_flags = |target| if (target == Host) [] else ["--target", triple_of(targe
 conditions : Target -> Build(Build.Built)
 conditions = |target| {
 	name = if (target == Host) "//cargo:cfg" else "//cargo:cfg:${triple_of(target)}"
-	Build.task(name, "cargo", Capture({ toolchain, argv: [rustc_path, "--print", "cfg"].concat(target_flags(target)), env: tool_env, inputs: [], output: "cfg" }))
+	Build.task(name, "cargo", Capture({ toolchain, argv: [rustc_path, "--print", "cfg"].concat(target_flags(target)), env: tool_env, inputs: [], output: "cfg" })).quiet()
 }
 
 contents : Build.Built, Str -> Build(Str)
@@ -477,7 +477,11 @@ android_link = |target| match target {
 	_ => []
 }
 
-tool_env = [{ name: "HOME", value: "/tmp" }, { name: "PATH", value: "/usr/local/bin" }]
+tool_env = [{ name: "HOME", value: "/tmp" }, { name: "PATH", value: "/usr/local/bin" }].concat(colors)
+
+## Rust's test runner and rustfmt look up the terminal's colors in a database that
+## the sandbox lacks. With this MSYSCON they use the usual ones instead.
+colors = [{ name: "TERM", value: "xterm-256color" }, { name: "MSYSCON", value: "mintty.exe" }]
 
 script_env = [{ name: "HOME", value: "/tmp" }, { name: "PATH", value: "${Build.input_path("build/tools")}:/usr/local/bin:/usr/bin:/bin" }, { name: "ZIG_LIB_DIR", value: "/lib" }]
 
@@ -489,7 +493,8 @@ cargo_env = [
 	{ name: "CARGO_HOME", value: "/tmp/cargo" },
 	{ name: "CARGO_TARGET_DIR", value: "/tmp/out/target" },
 	{ name: "RUSTFLAGS", value: "-C ${linker}" },
-]
+	{ name: "CARGO_TERM_COLOR", value: "always" },
+].concat(colors)
 
 ## With `--target`, Cargo gives RUSTFLAGS only to what is for the target.
 cross_env : Target -> List(Build.Env)
@@ -618,7 +623,7 @@ lint_levels = |workspace| Build.read_source(lockfile(workspace), locked).and_the
 			inputs: manifests(workspace).concat(vendored(pins)).append(Build.text(recorder, ".six/rustc")),
 			outputs: [Build.output("levels", "levels")],
 		}),
-	),
+	).quiet(),
 ).and_then(
 	|built| Build.read(
 		built,
@@ -931,13 +936,17 @@ assemble = |context, start, i| if start.contains(i) {
 	# Only a unit that links needs the search paths of what it links.
 	inherited = if (crate.kind == Lib or crate.kind == BuildScriptRun) [] else linked.map(|library| scripts_of(context.crates, library)).join().keep_if(|run| !runs.contains(run))
 	scripts = runs.concat(inherited)
+	cargo_task = |name, action| {
+		task = Build.task(name, "cargo", action)
+		if (crate.from == Registry) task.quiet() else task
+	}
 	work = if crate.kind == BuildScriptRun {
 		program = at(needs.map_try(|need| at(context.crates, need))?.keep_if(|need| need.kind == BuildScript), 0)?
-		|name, _, told, _| Build.task(name, "cargo", run_script(context.cfg, crate, program, runs, told))
+		|name, _, told, _| cargo_task(name, run_script(context.cfg, crate, program, runs, told))
 	} else {
 		|name, tool, told, libraries| {
 			action = with_libraries(rustc(tool, crate, externs, linked, runs, inherited, told), libraries)
-			if (told.any(|asked| asked.libraries.contains(cxx_library))) standard_cxx(crate.target).and_then(|library| Build.task(name, "cargo", with_cxx(action, library))) else Build.task(name, "cargo", action)
+			if (told.any(|asked| asked.libraries.contains(cxx_library))) standard_cxx(crate.target).and_then(|library| cargo_task(name, with_cxx(action, library))) else cargo_task(name, action)
 		}
 	}
 	ready = Build.all(built.map(|need| need.build))
@@ -1304,7 +1313,7 @@ run_tests = |crate, runs, told| RunIn({
 	directory: crate.directory,
 	stdout: "log",
 	toolchain,
-	argv: ["/bin/sh", "-c", "exec \"\$0\" 2>&1", Build.input_path("build/test")],
+	argv: ["/bin/sh", "-c", "exec \"\$0\" --color always 2>&1", Build.input_path("build/test")],
 	env: tool_env.concat(package_env(crate)).concat(out_directory(runs)).concat(told.take_first(runs.len()).map(|asked| asked.env).join()),
 	inputs: crate.sources.concat(script_outputs(runs)).append(Artifact({ producer: crate.task, output: crate.output, path: "build/test", overlay: Bool.False })),
 	outputs: [],
@@ -1361,7 +1370,7 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 			Program(name) => crate.kind != SharedLib and name == unit.target.name
 		},
 	).map(|{ value, .. }| "-Clink-arg=${value}")
-	common = ["--crate-name", crate.name, "--edition", unit.target.edition].concat(linked.map(|library| "-Ldependency=${library_place(library)}")).concat(unit.features.map(|feature| ["--cfg", "feature=\"${feature}\""]).join()).concat(externs.map(|{ name, crate: library }| ["--extern", "${name}=${library_file(library)}"]).join()).concat(own.map(|{ flags, .. }| flags).join()).concat(told.map(|{ searches, .. }| searches).join())
+	common = ["--color=always", "--crate-name", crate.name, "--edition", unit.target.edition].concat(linked.map(|library| "-Ldependency=${library_place(library)}")).concat(unit.features.map(|feature| ["--cfg", "feature=\"${feature}\""]).join()).concat(externs.map(|{ name, crate: library }| ["--extern", "${name}=${library_file(library)}"]).join()).concat(own.map(|{ flags, .. }| flags).join()).concat(told.map(|{ searches, .. }| searches).join())
 	foreign = target_flags(crate.target).concat(std_flags(crate.target))
 	# Like Cargo, name a downloaded crate's file in full. A script may use its
 	# `file!()` to find others, and does not run where rustc does.
@@ -1371,7 +1380,7 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 		Rustc if crate.kind == Lib or crate.kind == SharedLib or crate.kind == ProcMacro => ([rustc_path].concat(compiled("link", lints)).concat(["-o", library_file(crate), source]), [Build.tree("library", library_place(crate))])
 		Rustc => ([rustc_path].concat(compiled("link", lints)).concat(["-o", Build.output_path(crate.output), source]), [Build.output(crate.output, crate.output)])
 		Clippy(levels) => (logged(["/usr/local/bin/clippy-driver"].concat(compiled("metadata", levels.concat(own.map(|{ checks, .. }| checks).join()).concat(["-D", "warnings"]))).concat(["--out-dir", "/tmp", source])), [Build.output("log", "log")])
-		Rustdoc => (logged(["/usr/local/bin/rustdoc", "--test", "--crate-type", "lib"].concat(common).concat([linker].concat(crate.lto).map(|option| "-C${option}")).append(source)), [Build.output("log", "log")])
+		Rustdoc => (logged(["/usr/local/bin/rustdoc", "--test", "--test-args", "--color=always", "--crate-type", "lib"].concat(common).concat([linker].concat(crate.lto).map(|option| "-C${option}")).append(source)), [Build.output("log", "log")])
 	}
 	Run({
 		toolchain,

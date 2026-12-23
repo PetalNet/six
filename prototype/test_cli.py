@@ -26,6 +26,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parent
@@ -69,6 +70,9 @@ class Six(unittest.TestCase):
         patch = mock.patch.dict(os.environ, XDG_CACHE_HOME=str(self.cache), ROC_CACHE_DIR=str(roc))
         patch.start()
         self.addCleanup(patch.stop)
+        # Six reports to these, and the tests can run in GitHub Actions themselves.
+        for name in ('GITHUB_ACTIONS', 'GITHUB_STEP_SUMMARY'):
+            os.environ.pop(name, None)
 
     def user_cache(self, place):
         (place / 'six/.out').mkdir(parents=True)
@@ -109,12 +113,14 @@ class Six(unittest.TestCase):
                 shutil.copy(receipt, self.shared / 'actions')
 
     def cli(self, *args, code=0, env=None, cwd=None, brief=False):
-        if args[:1] == ('build',) and not brief:
+        verbose = args[:1] == ('build',) and not brief
+        if verbose:
             args = (*args, '-v')
         result = subprocess.run([SIX, *args], cwd=cwd or self.work, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=600)
         self.assertEqual(result.returncode, code, result.stdout)
-        return result.stdout
+        # A verbose log has the colors that tools print.
+        return re.sub(r'\x1b\[[\d;]*m', '', result.stdout) if verbose else result.stdout
 
     def machine(self, path):
         """What CPU an ELF program is for: 62 is x86-64, and 183 is ARM64."""
@@ -1117,12 +1123,12 @@ fi
             self.assertLess(output[0]['time_ms'] + 500, output[-1]['time_ms'])
             self.assertGreaterEqual(last['duration_ms'], 1000)
             self.assertTrue((self.work / last['outputs'][0]['path']).read_text() == 'one\n')
-            self.assertEqual([e['event'] for e in of('//top')], ['started', 'chosen', 'finished'])
-            self.assertEqual((of('//top')[1]['result'], of('//top')[1]['tasks']), (ids['//picked'], [ids['//picked']]))
+            self.assertEqual([e['event'] for e in of('//top')], ['check', 'started', 'chosen', 'finished'])
+            self.assertEqual((of('//top')[2]['result'], of('//top')[2]['tasks']), (ids['//picked'], [ids['//picked']]))
             self.assertEqual({key: events[-1][key] for key in ('ran', 'cached', 'results')},
                              {'ran': 4, 'cached': 0, 'results': [{'id': ids['//top'], 'parts': [ids['//picked']]}]})
             again = build('top')
-            self.assertEqual({e['event'] for e in again}, {'begin', 'ready', 'task', 'cached', 'chosen', 'done'})
+            self.assertEqual({e['event'] for e in again}, {'begin', 'ready', 'task', 'check', 'cached', 'chosen', 'done'})
             # Cached or not, an action that has run has an estimate.
             expected = {e['name']: e.get('expected_ms') for e in again if e['event'] == 'task'}
             self.assertIsNone(expected.pop('//data'))
@@ -1659,6 +1665,16 @@ fi
         self.assertIn('linked result/list\n', build("it's", '--fail-fast', '--compile', 'a b', '-v'))
         self.assertEqual(listing.read_text(), 'new\n')
 
+        # CI gets the same as from a build here, and Six writes the files here.
+        summary, junit = self.work / 'summary.md', self.work / 'six.xml'
+        ci = lambda *args, code=0: self.cli('build', *args, '--remote', 'localhost', code=code, cwd=repo, brief=True,
+                                            env=env | {'NO_COLOR': '1', 'GITHUB_ACTIONS': 'true', 'GITHUB_STEP_SUMMARY': str(summary)})
+        self.assertIn('✗ fail failed after ', ci('fail', '--junit', str(junit), code=1))
+        (case,), = ElementTree.parse(junit).getroot()
+        self.assertEqual((case.get('name'), case[0].get('message')), ('fail', 'fail failed'))
+        self.assertIn('\nwent wrong\n', case[0].text)
+        self.assertIn('went wrong', summary.read_text())
+
         # What arrives must match its digest.
         shutil.rmtree(listing.resolve().parent)
         stored = far / 'six/store' / listing.resolve().parent.name / 'list'
@@ -1781,6 +1797,131 @@ fi
         self.assertRegex(build('crates'), r'(?m)^✓ cargo:app\n    result/app$')
         self.plan.write_text(self.plan.read_text() + '\nbroken = 1 + "x"\n')
         self.assertIn('type mismatch', build(code=1).lower())
+
+    def test_ci_output(self):
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Ci
+            import pf.Plan
+
+            sh = |name, script, inputs| Build.task("//${name}", "x", Run({
+                toolchain: "node.lock",
+                argv: ["/bin/sh", "-c", script],
+                env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                inputs,
+                outputs: [Build.output("text", "text")],
+            }))
+
+            lint = sh("lint", "echo '::error::from a tool'; printf 'no end' | tee /tmp/out/text", [])
+
+            silent = sh("silent", "echo >/tmp/out/text", [])
+
+            # Its log holds what would end the log in Markdown and XML.
+            broken = sh("broken", "i=0; while [ $i -lt 250 ]; do echo line $i; i=$((i+1)); done; echo '```'; echo '</pre></failure>]]>&'; printf '\\\\033[31mred\\\\033[0m\\\\001 \\\\357\\\\277\\\\277\\\\n'; sleep 1; exit 1", [])
+
+            # A dependency's log shows only if it fails.
+            quiet = sh("quiet", "echo hidden | tee /tmp/out/text", []).quiet()
+
+            fails = sh("fails", "echo shown; exit 1", []).quiet()
+
+            user = broken.and_then(|built| sh("user", "echo >/tmp/out/text", [Build.artifact(built, "text", "in")]))
+
+            # A job can wait for data that another task builds.
+            chosen = lint.and_then(|built| Build.read(built, "text", |_| Ok({}))).and_then(|_| sh("chosen", "echo why; exit 1", []))
+
+            plan : Plan
+            plan = {
+                outputs: [
+                    user.and_then(|built| Build.group("//all", "all", [built])),
+                    lint.and_then(|built| Build.group("//more", "all", [built])),
+                ],
+                workflows: [
+                    Ci.workflow("ci", {
+                        on: [Push("main")],
+                        jobs: [Ci.job("lint", [lint, silent, quiet]), Ci.job("build", [broken]), Ci.job("test", [user, lint]), Ci.job("pick", [chosen]), Ci.job("dep", [fails])],
+                    }),
+                    Ci.workflow("nightly", { on: [Push("main"), PullRequest], jobs: [Ci.job("lint", [lint])] }),
+                ],
+            }
+            """).replace('$i', '\\$i').replace('$((', '\\$(('))
+        summary, junit = self.work / 'summary.md', self.work / 'reports/junit.xml'
+
+        def ci(*args, code=0, **env):
+            summary.write_text('Before.\n')
+            log = self.cli(*args, '--junit', 'reports/junit.xml', code=code, brief=True,
+                           env=dict(os.environ, NO_COLOR='', GITHUB_ACTIONS='true', GITHUB_STEP_SUMMARY=str(summary)) | env)
+            suite, = ElementTree.parse(junit).getroot()
+            text = summary.read_text()
+            self.assertTrue(text.startswith('Before.\n## '), text)
+            rows = [[cell.replace('`', '').strip() for cell in line.split('|')[2:4]]
+                    for line in text.splitlines() if re.match(r'\| [✅❌⚪] ', line)]
+            return log, text, dict(rows), suite
+
+        log, text, rows, suite = ci('ci', 'push', 'main', code=1)
+        # The marks have the colors that a terminal gets.
+        for mark in ('::group::\x1b[32m✓\x1b[0m ', '\n\x1b[32m✓\x1b[0m ', '\n\x1b[31m✗\x1b[0m '):
+            self.assertIn(mark, '\n' + log)
+        log = re.sub(r'\x1b\[\d*m', '', log)
+        self.assertEqual([re.sub(r'  \d.*', '', line) for line in log.splitlines() if line.startswith('::')],
+                         ['::group::✓ lint', '::error::from a tool', '::endgroup::', '::group::54 earlier lines', '::endgroup::'])
+        # A fold holds the log, and the end of a failed one is in sight.
+        fold = log[log.index('::group::✓ lint'):log.index('::endgroup::')]
+        self.assertIn('\n::error::from a tool\nno end\n', fold)
+        self.assertIn('\n✓ silent  ', '\n' + log)
+        self.assertIn('\n✓ quiet  ', '\n' + log)
+        self.assertNotIn('hidden', log)
+        self.assertIn('\nshown\n', log)
+        shown = log[log.rindex('::endgroup::'):]
+        self.assertIn('line 249\n', shown)
+        self.assertNotIn('line 51\n', shown)
+
+        self.assertEqual(rows, {'ci/lint': 'passed', 'ci/build': 'failed: broken', 'ci/test': 'failed: broken', 'ci/pick': 'failed: chosen', 'ci/dep': 'failed: fails', 'nightly/lint': 'passed'})
+        self.assertEqual(text.count('### '), 3)
+        # The log holds a fence, so the one around it is longer.
+        self.assertRegex(text, r'(?s)\n````text\n.*\n```\n</pre></failure>\]\]>&\n.*\n````\n')
+        self.assertNotIn('line 51\n', text)
+        self.assertIn('run `six build ci/build`.', text)
+        self.assertEqual([suite.get(name) for name in ('name', 'tests', 'failures', 'errors', 'skipped')], ['push main', '6', '4', '0', '0'])
+        cases = {case.get('name'): case.find('failure') for case in suite}
+        self.assertEqual({name for name, failure in cases.items() if failure is None}, {'ci/lint', 'nightly/lint'})
+        self.assertIn('</pre></failure>]]>&\nred ', cases['ci/test'].text)
+        self.assertEqual(cases['ci/pick'].get('message'), 'chosen failed')
+
+        # A target that only needs a failed task is blocked. --json has the same checks.
+        log, text, rows, suite = ci('build', 'all', '--json', code=1)
+        events = [json.loads(line) for line in log.splitlines()]
+        names = {e['id']: e['name'] for e in events if e['event'] == 'task'}
+        self.assertEqual([(names[e['id']], e['group']) for e in events if e['event'] == 'check'], [('//user', 'all'), ('//lint', 'all')])
+        self.assertEqual(rows, {'user': 'blocked: broken', 'lint': 'cached'})
+        self.assertEqual(suite[0].find('failure').get('message'), 'needs broken, which failed')
+
+        # The client of a server writes the files, from its own directory.
+        server = self.serve()
+        log, text, rows, _ = ci('ci', 'pull_request', NO_COLOR='1')
+        self.assertIn('✓ lint\n', log)
+        self.assertNotIn('\x1b', log)
+        self.assertEqual(rows, {'nightly/lint': 'cached'})
+        _, text, rows, suite = ci('ci', 'push', 'next')
+        self.assertIn('has nothing to run', text)
+        self.assertEqual((rows, suite.get('tests')), ({}, '0'))
+        self.cli('stop')
+        server.wait(timeout=5)
+
+        # A plan that does not compile has no checks, but still fails.
+        self.plan.write_text(self.plan.read_text() + '\nwrong = 1 + "x"\n')
+        _, text, rows, suite = ci('build', 'ci', code=1)
+        self.assertEqual((rows, suite.get('failures')), ({}, '1'))
+        self.assertIn('type mismatch', suite[0][0].text.lower())
+        self.assertIn('type mismatch', text.lower())
+        self.assertIn('--junit', self.cli('build', '-v', '--junit', 'x', code=2, brief=True))
+
+        # Elsewhere, no log folds and the whole of a failed one shows.
+        self.plan.write_text(self.plan.read_text().replace('\nwrong = 1 + "x"\n', ''))
+        log = self.cli('build', 'ci/build', code=1, brief=True)
+        self.assertIn('line 0\n', log)
+        self.assertNotIn('\n::', log)
 
     def test_terminal(self):
         # A terminal shows a step while it runs. Its output cannot move the cursor.
@@ -2843,6 +2984,8 @@ fi
         built = self.work / log.split(f'artifact {binary}/app: ')[1].splitlines()[0]
         self.assertEqual(subprocess.check_output([built], text=True), '3 macro 0 424 shared musl true\n')
         self.assertNotIn('building //', self.cli('build', 'app'))
+        shutil.rmtree(self.shared / 'actions')
+        self.assertRegex(self.cli('build', 'app', brief=True), r'(?m)^  cargo:app@0\.1\.0/app  \d')
 
         # For another target, what runs during the build is still for this machine.
         log = self.cli('build', 'app', '--target', 'arm64-linux')
@@ -2941,7 +3084,7 @@ fi
         self.assertEqual(ran(log), ['doctest', 'example/hello', 'test/lib/sum', 'test/lib/sum/run', 'test/test/file', 'test/test/file/run'])
         for test in ['test/lib/sum/run', 'test/test/file/run', 'doctest']:
             store = self.work / log.split(f'artifact //cargo:sum@0.1.0/{test}/log: ')[1].splitlines()[0]
-            self.assertIn('test result: ok. 1 passed', store.read_text())
+            self.assertIn('test result: \x1b[32mok\x1b[', store.read_text())
         # Lints use the libraries that the tests built, and no others.
         self.assertEqual(ran(self.cli('build', 'clippy')), ['clippy', 'example/hello/clippy', 'test/lib/sum/clippy', 'test/test/file/clippy'])
         self.cli('build', 'format')
@@ -2961,6 +3104,14 @@ fi
         text = source.read_text()
         source.write_text(text.replace('"5"', '"6"'))
         self.assertIn('src/lib.rs - show (line 1) ... FAILED', self.cli('build', 'test', code=1))
+        # Tools print colors, which CI shows and other plain text leaves out.
+        log = self.cli('build', 'test', code=1, brief=True, env=dict(os.environ, NO_COLOR='', GITHUB_ACTIONS='true'))
+        self.assertIn('src/lib.rs - show (line 1) ... \x1b[31mFAILED\x1b[', log)
+        # A component has one color, whatever the step does.
+        self.assertEqual(len(set(re.findall(r'\x1b\[90mcargo\x1b\[0m\x1b\[90m:\x1b\[0m\x1b\[1m(\x1b\[\d+m)sum\x1b\[0m\x1b\[90m@\x1b\[0m\x1b\[33m0\.1\.0\x1b\[0m\x1b\[90m/', log))), 1, log)
+        log = self.cli('build', 'test', code=1, brief=True)
+        self.assertIn('src/lib.rs - show (line 1) ... FAILED\n', log)
+        self.assertNotIn('\x1b', log)
         # Clippy denies this one by default, and rustc does not know it.
         source.write_text(text + '\npub fn same(x: i32) -> bool {\n    x == x\n}\n')
         self.cli('build', 'format')

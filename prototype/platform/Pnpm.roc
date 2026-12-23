@@ -676,7 +676,7 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 					Run({
 						toolchain,
 						argv: [node_path, ".six/install.mjs", Str.join_with(importers.map(|{ path, .. }| path), "\n"), if (registry == "") "http://127.0.0.1:4873/" else "${registry}/"].concat((pinned.command)(".six/pnpm")).concat(pinned.flags),
-						env: base_env.append({ name: "CI", value: "true" }).concat(given.env),
+						env: base_env.concat([{ name: "CI", value: "true" }, { name: "FORCE_COLOR", value: "1" }]).concat(given.env),
 						inputs: checkout(
 							manifests.append("pnpm-lock.yaml").concat(members.map(|path| "${path}/package.json")).drop_if(|path| covers(install_local, path)),
 						).concat(install_local.map(|path| clean(path, []))).concat(bins).concat(
@@ -739,6 +739,7 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 
 						# Six supplies the pinned pnpm, so pnpm need not look for it.
 						{ name: "pnpm_config_pm_on_fail", value: "ignore" },
+						{ name: "FORCE_COLOR", value: "1" },
 					]).concat(spec.env),
 					inputs: scene(installed, pnpm, if (copied) aside else modules, sources, visible, ready).concat(others),
 					outputs: [Build.output("files", "files")],

@@ -119,6 +119,8 @@ pub const Task = struct {
     fetch: ?download.Download = null,
     /// URLs that serve the code which the action compiles, if it is not the user's own.
     from: []const []const u8 = &.{},
+    /// Whether what the action prints matters only if it fails.
+    quiet: bool = false,
     /// Where the graph that this task chooses belongs, if it is another project's.
     workspace: ?Workspace = null,
     /// The package of another project that this task is a part of. The first of
@@ -138,6 +140,8 @@ pub const Task = struct {
                 self.origins.len == 0
             else if (std.mem.eql(u8, field, "from"))
                 self.from.len == 0
+            else if (std.mem.eql(u8, field, "quiet"))
+                !self.quiet
             else if (std.mem.eql(u8, field, "workspace"))
                 self.workspace == null
             else if (std.mem.eql(u8, field, "package"))
@@ -2484,6 +2488,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try list(allocator, log, plan);
         return error.UnknownGroup;
     }
+    try scheduler.sendChecks(plan.tasks, group);
     if (options.snapshot != null) {
         // A tool could record it, and the key would not show that.
         if (!windows and !mayNameHost(io)) {
@@ -2552,6 +2557,17 @@ fn isPart(tasks: []const Task, task: Task) bool {
     for (task.name[slash + 1 ..]) |c| if (!std.ascii.isDigit(c)) return false;
     return for (tasks) |other| {
         if (std.mem.eql(u8, other.name, task.name[0..slash])) break true;
+    } else false;
+}
+
+/// Whether a task is a job, which Plan.roc names `//WORKFLOW/JOB` in the group
+/// `WORKFLOW/JOB`, beside a workflow `//WORKFLOW`.
+fn isJob(tasks: []const Task, task: Task) bool {
+    if (!std.mem.eql(u8, std.mem.cutPrefix(u8, task.name, "//") orelse return false, task.group)) return false;
+    return for (tasks) |other| {
+        if (other.action != null or other.fetch != null) continue;
+        if (!std.mem.eql(u8, std.mem.cutPrefix(u8, other.name, "//") orelse continue, other.group)) continue;
+        if (std.mem.startsWith(u8, task.group, other.group) and std.mem.startsWith(u8, task.group[other.group.len..], "/")) break true;
     } else false;
 }
 
@@ -2976,7 +2992,14 @@ pub const Scheduler = struct {
         try w.writeAll("\n");
         const id: u32 = @intCast(i);
         const kind: events.Kind = if (task.chooses) .choose else if (task.fetch != null) .fetch else if (task.action != null) .action else .group;
-        try self.emit(.{ .task = .{ .id = id, .name = task.name, .kind = kind, .deps = node.deps, .expected_ms = if (task.action != null) self.times.expected(task.name) else null } });
+        try self.emit(.{ .task = .{
+            .id = id,
+            .name = task.name,
+            .kind = kind,
+            .deps = node.deps,
+            .expected_ms = if (task.action != null) self.times.expected(task.name) else null,
+            .quiet = if (task.quiet or task.package != null) true else null,
+        } });
         if (node.blocker) |failure| try self.emit(.{ .skipped = .{ .id = id, .needs = failure } });
     }
 
@@ -3012,6 +3035,24 @@ pub const Scheduler = struct {
             return;
         }
         try found.put(self.allocator, i, {});
+    }
+
+    /// Says which tasks CI reports for a group.
+    fn sendChecks(self: *Scheduler, tasks: []const Task, group: []const u8) !void {
+        if (self.report == null) return;
+        var sent: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        for (tasks, 0..) |task, i| {
+            if (std.mem.eql(u8, task.group, group) and !isPart(tasks, task)) try self.sendCheck(tasks, @intCast(i), group, &sent);
+        }
+    }
+
+    fn sendCheck(self: *Scheduler, tasks: []const Task, i: u32, group: []const u8, sent: *std.AutoArrayHashMapUnmanaged(u32, void)) !void {
+        if ((try sent.getOrPut(self.allocator, i)).found_existing) return;
+        const task = tasks[i];
+        const job = isJob(tasks, task);
+        if (!job and task.action == null and task.fetch == null) {
+            for (self.nodes[i].deps) |dep| try self.sendCheck(tasks, dep, group, sent);
+        } else try self.emit(.{ .check = .{ .id = i, .group = if (job) task.group else group } });
     }
 
     fn outcome(self: *Scheduler, tasks: []const Task, planned: usize, group: []const u8) !Outcome {

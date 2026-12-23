@@ -74,7 +74,8 @@ only waits for what is already running. `six build GROUP -v` prints everything
 instead: Roc's messages, the build order, cache hits and the log of each action.
 `six` on its own lists the groups that you can build.
 
-`six build GROUP --json` prints [events](#builds-send-events) for other programs.
+`six build GROUP --json` prints [events](#builds-send-events) for other programs, and
+[CI gets](#ci-shows-what-each-check-came-to) folded logs, a job summary and JUnit XML.
 
 `.out/six build [GROUP]` reconfigures from the current `plan.roc` and builds,
 so the same command follows source and `plan.roc` edits. Without a server it
@@ -1311,6 +1312,7 @@ $ six build --json
 {"time_ms":43,"event":"ready","jobs":8,"downloads":16}
 {"time_ms":43,"event":"task","id":0,"name":"//app:generate","kind":"action","deps":[]}
 {"time_ms":43,"event":"task","id":1,"name":"//app:server","kind":"action","deps":[0]}
+{"time_ms":43,"event":"check","id":1,"group":"runtime"}
 {"time_ms":61,"event":"started","id":0}
 {"time_ms":412,"event":"output","id":0,"text":"   Compiling generator v0.1.0\n"}
 …
@@ -1327,6 +1329,46 @@ this workspace. Six leaves out failures and cache hits, and forgets an action th
 not run for 90 days.
 
 A server sends each event in a frame tagged `V`, and the client shows it.
+
+## CI shows what each check came to
+
+Without a terminal, a build prints a line when an action finishes, and nothing about
+those that still run. In GitHub Actions, Gitea and Forgejo, which set `GITHUB_ACTIONS`,
+Six folds the log of each action that succeeds, and leaves out that of a dependency,
+such as a crate from crates.io. `Build.quiet` does the same for your own actions. Six
+shows the last 200 lines of a failed action's log and folds what comes before. Elsewhere
+it prints the whole log of a failure and none of a success.
+On those three, the log has the colors of a terminal, unless `NO_COLOR` is set. Commands
+that a tool prints, such as `::error::`, reach the CI server unchanged.
+
+Each component has a color of its own, the same in every build: a package such as
+`loom-core` in `cargo:loom-core@0.1.0/clippy`, or else what comes before the first colon.
+There are six, so two components can share one. Versions are yellow, times cyan and
+punctuation gray.
+
+Tools run without a terminal, so Six's libraries for Cargo, pnpm and Zig ask them for
+colors. The outputs named `log` and `six build -v` keep these, and other plain text leaves
+them out. For your own actions, ask with a tool's option or a variable such as `FORCE_COLOR`.
+
+Six reports one check per job of a workflow, such as `ci/lint`, or one per target if
+`six build` names another group. A check passes, is cached, fails, is blocked by a
+failure in something that it needs, or does not finish because of `--fail-fast`. A job
+fails if anything in it does, so two jobs that need the same broken build both fail.
+
+- If `GITHUB_STEP_SUMMARY` names a file, Six adds a table of checks to it, then the end
+  of each failure's log and a command that reproduces it. GitHub allows 1 MiB per step,
+  so Six leaves out what does not fit.
+- `--junit FILE` writes the same checks as JUnit XML, for `six build` and `six ci`. A
+  blocked check counts as a failure there, and one that did not finish as skipped.
+
+```sh
+six ci push main --junit reports/six.xml
+```
+
+`-v` prints the plain log instead of events, so it writes no summary and refuses
+`--junit`. With `six serve` or `--remote`, the `six` that you start folds the logs and
+writes both files. A remote build that never starts, such as when SSH cannot connect,
+leaves no files. [`report.zig`](report.zig) makes them from the build's events.
 
 ## Actions consume named artifacts
 

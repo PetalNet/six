@@ -6,15 +6,17 @@ const Writer = std.Io.Writer;
 const events = @import("events.zig");
 
 /// The terminal's own palette, so the colors fit its theme.
-const reset = "\x1b[0m";
+pub const reset = "\x1b[0m";
 const bold = "\x1b[1m";
 const dim = "\x1b[2m";
-const red = "\x1b[31m";
-const green = "\x1b[32m";
+/// For punctuation. GitHub ignores `dim`.
+pub const gray = "\x1b[90m";
+pub const red = "\x1b[31m";
+pub const green = "\x1b[32m";
 const yellow = "\x1b[33m";
-const blue = "\x1b[34m";
+pub const blue = "\x1b[34m";
 const magenta = "\x1b[35m";
-const cyan = "\x1b[36m";
+pub const cyan = "\x1b[36m";
 
 const spinner = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
@@ -105,7 +107,7 @@ pub const Live = struct {
     fn update(self: *Live, timed: events.Timed) !void {
         const w = &self.above.writer;
         switch (timed.event) {
-            .ready, .chosen => {},
+            .ready, .check, .chosen => {},
             .begin => |e| {
                 // `six ci` builds the group `on:push main`.
                 const name = if (std.mem.startsWith(u8, e.group, "on:")) e.group[3..] else e.group;
@@ -120,7 +122,7 @@ pub const Live = struct {
             },
             .task => |e| {
                 self.line.clearRetainingCapacity();
-                try clean(&self.line.writer, std.mem.trimStart(u8, e.name, "/"), false);
+                try clean(&self.line.writer, events.label(e.name), false);
                 try self.steps.put(self.a, e.id, .{
                     .name = try self.a.dupe(u8, self.line.written()),
                     .kind = e.kind,
@@ -163,17 +165,17 @@ pub const Live = struct {
                     step.state = .built;
                     if (step.kind != .action) return;
                     try w.writeAll(green ++ "✓ " ++ reset);
-                    try writeName(w, step.name);
-                    try w.writeAll(dim ++ "  ");
+                    try w.print("{f}", .{Name{ .text = step.name }});
+                    try w.writeAll(cyan ++ "  ");
                     try writeTime(w, e.duration_ms);
                     return w.writeAll(reset ++ "\n");
                 };
                 step.state = .failed;
                 try w.writeAll(red ++ "✗ " ++ reset);
-                try writeName(w, step.name);
-                try w.writeAll(red ++ " failed after ");
+                try w.print("{f}", .{Name{ .text = step.name }});
+                try w.writeAll(red ++ " failed after " ++ cyan);
                 try writeTime(w, e.duration_ms);
-                if (!std.mem.eql(u8, reason, "BuildFailed")) try w.print(": {s}", .{reason});
+                if (!std.mem.eql(u8, reason, "BuildFailed")) try w.print("{s}: {s}", .{ red, reason });
                 try w.writeAll(reset ++ "\n");
                 try self.failure(e.detail orelse "");
             },
@@ -249,7 +251,7 @@ pub const Live = struct {
         try w.writeAll("\n");
         for (done.results) |result| {
             try w.writeAll(green ++ "✓ " ++ reset);
-            try writeName(w, self.steps.get(result.id).?.name);
+            try w.print("{f}", .{Name{ .text = self.steps.get(result.id).?.name }});
             try w.writeAll("\n");
             // Where the outputs are, if the group built one thing.
             if (done.results.len == 1) for (result.parts) |id| {
@@ -260,7 +262,7 @@ pub const Live = struct {
         }
         for (self.steps.keys(), self.steps.values()) |id, step| if (step.state == .failed) {
             try w.writeAll(red ++ "✗ " ++ reset);
-            try writeName(w, step.name);
+            try w.print("{f}", .{Name{ .text = step.name }});
             try w.writeAll("\n" ++ dim);
             var skipped: usize = 0;
             for (self.steps.values()) |other| {
@@ -277,6 +279,7 @@ pub const Live = struct {
         };
         const failed = done.@"error" != null;
         try w.print("{s}{s} {s}{s}{s} in ", .{ bold, self.group, if (failed) red ++ "failed" else green ++ "finished", reset, bold });
+        try w.writeAll(cyan);
         try writeTime(w, now);
         try w.writeAll(reset);
         if (failed and c.failed == 0) try w.print("  {s}{s}{s}", .{ red, done.@"error".?, reset });
@@ -359,7 +362,7 @@ pub const Live = struct {
             var name = step.name;
             while (cut and width(name) >= names) name = name[std.unicode.utf8ByteSequenceLength(name[0]) catch 1 ..];
             if (cut) try out.writeAll(dim ++ "…" ++ reset);
-            try writeName(out, name);
+            try out.print("{f}", .{Name{ .text = step.name, .from = step.name.len - name.len }});
             try out.splatByteAll(' ', names - width(name) - @intFromBool(cut));
             var time_buffer: [48]u8 = undefined;
             var time: Writer = .fixed(&time_buffer);
@@ -432,7 +435,7 @@ pub const Live = struct {
             } else if (c.choosing) try out.writeAll("  " ++ dim ++ "more to come" ++ reset);
             try out.writeAll("  ");
         }
-        try out.writeAll(bold);
+        try out.writeAll(bold ++ cyan);
         try writeTime(out, now);
         try out.writeAll(reset ++ "\n");
         self.height += 1;
@@ -474,13 +477,58 @@ pub const Live = struct {
     }
 };
 
-/// A name such as `workspace/app:run:build`, with what it does set apart.
-fn writeName(w: *Writer, name: []const u8) !void {
-    const colon = std.mem.findScalar(u8, name, ':') orelse name.len;
-    try w.print("{s}{s}{s}{s}{s}{s}", .{ bold, name[0..colon], reset, magenta, name[colon..], reset });
-}
+/// Red and green say how a step ended, and yellow is for versions.
+const component_colors = [_][]const u8{ cyan, magenta, blue, "\x1b[96m", "\x1b[95m", "\x1b[94m" };
 
-fn writeTime(w: *Writer, ms: u64) !void {
+/// A task's name, whose component is bold in a color of its own, the same in each
+/// build. That is the package in `cargo:loom-core@0.1.0/clippy`, whatever its
+/// version, and else what comes before the first colon, as in `workspace/app:run:build`.
+pub const Name = struct {
+    text: []const u8,
+    /// Where to start, if a row has no room for all of it.
+    from: usize = 0,
+    colors: bool = true,
+    /// Whether it is in a command of the CI host, where `%` starts an escape and a
+    /// line break ends it.
+    command: bool = false,
+
+    pub fn format(self: Name, w: *Writer) Writer.Error!void {
+        const name = self.text;
+        const at = std.mem.findScalarLast(u8, name, '@') orelse 0;
+        const package = at > 0 and name[at - 1] != ':' and name[at - 1] != '/';
+        const start = if (!package) 0 else if (std.mem.findScalarLast(u8, name[0..at], ':')) |colon| colon + 1 else 0;
+        const end = if (package) std.mem.findScalarPos(u8, name, at, '/') orelse name.len else std.mem.findScalar(u8, name, ':') orelse name.len;
+        const component = name[start..if (package) at else end];
+        const color = component_colors[std.hash.Wyhash.hash(0, component) % component_colors.len];
+        var i = self.from;
+        while (i < name.len) {
+            const from = i;
+            const mark = isMark(name[i]);
+            while (i < name.len and isMark(name[i]) == mark) i += 1;
+            const styles: [2][]const u8 = if (mark or from < start) .{ gray, "" } else if (from >= end) .{ "", "" } else if (package and from > at) .{ yellow, "" } else .{ bold, color };
+            const colored = self.colors and styles[0].len > 0;
+            if (colored) for (styles) |style| try w.writeAll(style);
+            try self.write(w, name[from..i]);
+            if (colored) try w.writeAll(reset);
+        }
+    }
+
+    fn isMark(c: u8) bool {
+        return c == ':' or c == '/' or c == '@';
+    }
+
+    fn write(self: Name, w: *Writer, text: []const u8) !void {
+        if (!self.command) return w.writeAll(text);
+        for (text) |c| switch (c) {
+            '%' => try w.writeAll("%25"),
+            '\r' => try w.writeAll("%0D"),
+            '\n' => try w.writeAll("%0A"),
+            else => try w.writeByte(c),
+        };
+    }
+};
+
+pub fn writeTime(w: *Writer, ms: u64) !void {
     const seconds = ms / 1000;
     if (seconds < 10) return w.print("{d}.{d}s", .{ seconds, ms % 1000 / 100 });
     if (seconds < 60) return w.print("{d}s", .{seconds});
@@ -490,7 +538,7 @@ fn writeTime(w: *Writer, ms: u64) !void {
 
 /// Copies a tool's text without anything that moves the cursor or changes the
 /// terminal. `colors` keeps its colors.
-fn clean(w: *Writer, text: []const u8, colors: bool) !void {
+pub fn clean(w: *Writer, text: []const u8, colors: bool) !void {
     var i: usize = 0;
     while (i < text.len) {
         const c = text[i];

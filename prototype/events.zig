@@ -23,6 +23,10 @@
 //! - nothing, if it is a group, which does no work, or if `--fail-fast` ended the
 //!   build first.
 //!
+//! After the first `task` events comes one `check` for each result that CI reports. A
+//! check covers its task, the `deps` of that task and what they choose, and so on. It
+//! fails if any of them does.
+//!
 //! The task count grows during a build. A task of the kind `choose` picks more:
 //! their `task` events come first, then its `chosen`, then its `cached` or
 //! `finished`.
@@ -46,7 +50,11 @@ pub const Event = union(enum) {
     ready: struct { jobs: usize, downloads: usize },
     /// Names are not unique, since each choice names its own tasks. IDs are.
     /// `expected_ms` is how long an action of that name usually takes to run.
-    task: struct { id: u32, name: []const u8, kind: Kind, deps: []const u32, expected_ms: ?u64 = null },
+    /// `quiet` is true if what it prints matters only when it fails, as for a dependency.
+    task: struct { id: u32, name: []const u8, kind: Kind, deps: []const u32, expected_ms: ?u64 = null, quiet: ?bool = null },
+    /// A job if the group is a workflow or an event, or else a target that the group
+    /// requests. `six build GROUP` runs it again, with `group` for GROUP.
+    check: struct { id: u32, group: []const u8 },
     /// The task's tool or download starts.
     started: struct { id: u32 },
     /// Whole lines that the tool printed, unless a line exceeds 64 KiB or the last
@@ -146,4 +154,11 @@ pub const Sink = struct {
 /// Replaces what is not UTF-8, as JSON has no place for it.
 pub fn clean(a: std.mem.Allocator, text: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "{f}", .{std.unicode.fmtUtf8(text)});
+}
+
+/// A task's name for people. Cargo.roc adds `:chosen` to tell a step from the task
+/// that picks it, which no line shows.
+pub fn label(name: []const u8) []const u8 {
+    const plain = std.mem.trimStart(u8, name, "/");
+    return std.mem.cutSuffix(u8, plain, ":chosen") orelse plain;
 }

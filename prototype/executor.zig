@@ -13,6 +13,7 @@ const engine = @import("engine.zig");
 const events = @import("events.zig");
 const View = @import("view.zig").View;
 const Live = @import("live.zig").Live;
+const Report = @import("report.zig").Report;
 const prebuilt = @import("prebuilt.zig");
 const remote = @import("remote.zig");
 
@@ -59,9 +60,11 @@ const Screen = struct {
     json: bool,
     out: *std.Io.Writer,
     view: View,
+    report: Report,
 
     fn send(context: *anyopaque, timed: events.Timed) std.Io.Writer.Error!void {
         const self: *Screen = @ptrCast(@alignCast(context));
+        self.report.handle(timed) catch return error.WriteFailed;
         if (!self.json) return self.view.handle(timed);
         try std.json.Stringify.value(timed, .{}, self.out);
         try self.out.writeByte('\n');
@@ -72,11 +75,14 @@ const Screen = struct {
     fn receive(self: *Screen, gpa: std.mem.Allocator, bytes: []const u8) !void {
         if (self.json) {
             try self.out.print("{s}\n", .{bytes});
-            return self.out.flush();
+            try self.out.flush();
+            if (!self.report.wanted()) return;
         }
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
-        if (try events.Timed.parse(arena.allocator(), bytes)) |timed| try self.view.handle(timed);
+        const timed = try events.Timed.parse(arena.allocator(), bytes) orelse return;
+        try self.report.handle(timed);
+        if (!self.json) try self.view.handle(timed);
     }
 };
 
@@ -807,6 +813,20 @@ fn windowsActions(env: std.process.Environ) !bool {
     return error.InvalidWindowsActions;
 }
 
+/// Whether the CI host takes GitHub's workflow commands, as Gitea and Forgejo also do.
+fn isActions(env: std.process.Environ, a: std.mem.Allocator) !bool {
+    return std.mem.eql(u8, try variable(env, a, "GITHUB_ACTIONS") orelse "", "true");
+}
+
+/// An environment variable, or null if it is empty or not set.
+fn variable(env: std.process.Environ, a: std.mem.Allocator, comptime name: []const u8) !?[]const u8 {
+    const value = env.getAlloc(a, name) catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return null,
+        else => return err,
+    };
+    return if (value.len > 0) value else null;
+}
+
 /// Whether to draw a build as it runs. Windows consoles rarely show UTF-8.
 fn isInteractive(io: std.Io, env: std.process.Environ, file: std.Io.File) !bool {
     if (windows or !try file.supportsAnsiEscapeCodes(io)) return false;
@@ -866,6 +886,7 @@ const usage =
     \\         --target TARGET     build for x64-linux, arm64-linux, x64-windows or
     \\                             arm64-windows, and not for this machine
     \\         --json              print events for other programs
+    \\         --junit FILE        write what CI checks came to as JUnit XML
     \\         --fail-fast         start nothing more after a failure
     \\         --no-link           leave the link `result` as it is
     \\         --compile PACKAGE   compile it although its publisher has no result
@@ -898,6 +919,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     var options: Options = .{ .target = .default(use_wsl) };
     var json = false;
     var host: ?[]const u8 = null;
+    var junit: ?[]const u8 = null;
     var group: std.ArrayList(u8) = .empty;
     if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "ci") or std.mem.eql(u8, name, "lock")) {
         kind = std.meta.stringToEnum(Kind, name).?;
@@ -916,6 +938,10 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
                 options.no_link = true;
             } else if (std.mem.eql(u8, args[i], "--json")) {
                 json = true;
+            } else if (kind != .lock and std.mem.eql(u8, args[i], "--junit") and i + 1 < args.len) {
+                i += 1;
+                // From the user's directory, not the plan's.
+                junit = try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), args[i] });
             } else if (std.mem.eql(u8, args[i], "--compile") and i + 1 < args.len) {
                 i += 1;
                 try compile.print(a, "\n{s}", .{args[i]});
@@ -927,6 +953,10 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
             } else try words.append(a, args[i]);
         }
         if (kind == .lock) options.verbose = true else if (json) options.verbose = false;
+        if (options.verbose and junit != null) {
+            std.debug.print("six: --junit needs the events that -v replaces with the log\n", .{});
+            return 2;
+        }
         if (kind != .ci) {
             if (words.items.len > 1) return misuse();
             try group.appendSlice(a, if (words.items.len == 1) words.items[0] else "runtime");
@@ -947,11 +977,11 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     } else if (args.len != 1) return misuse();
     if (windows and (kind == .status or kind == .stop)) return error.ServerUnavailableOnWindows;
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
-    if (kind == .status or kind == .stop or host != null) return perform(io, gpa, kind, options, json, group.items, host, env);
+    if (kind == .status or kind == .stop or host != null) return perform(io, gpa, kind, options, json, junit, group.items, host, env);
     try prebuilt.openSettings(std.heap.page_allocator, env);
     try prebuilt.openServer(std.heap.page_allocator, env);
     while (true) {
-        const code = try perform(io, gpa, kind, options, json, group.items, null, env);
+        const code = try perform(io, gpa, kind, options, json, junit, group.items, null, env);
         if (code != unanswered) return code;
         // Only a person can answer an offer, and only at a terminal.
         if (json or !try std.Io.File.stdin().isTty(io) or !try std.Io.File.stdout().isTty(io)) return 1;
@@ -968,26 +998,40 @@ fn misuse() u8 {
 
 /// Sends a request to the machine `host`, or to the running executor, or else
 /// carries it out.
-fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, json: bool, group: []const u8, host: ?[]const u8, env: std.process.Environ) !u8 {
+fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, json: bool, junit: ?[]const u8, group: []const u8, host: ?[]const u8, env: std.process.Environ) !u8 {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var screen: Screen = .{ .json = json, .out = &stdout.interface, .view = .{ .a = arena.allocator(), .out = &stdout.interface } };
-    if (!json and try isInteractive(io, env, stdout.file)) screen.view.live = .init(arena.allocator(), io, stdout.file, &stdout.interface);
+    const a = arena.allocator();
+    const actions = try isActions(env, a);
+    var screen: Screen = .{
+        .json = json,
+        .out = &stdout.interface,
+        .view = .{ .a = a, .out = &stdout.interface, .folds = actions, .colors = actions and try variable(env, a, "NO_COLOR") == null },
+        // The server has an environment of its own, so its client writes these.
+        .report = .{ .a = a, .junit = junit, .summary = try variable(env, a, "GITHUB_STEP_SUMMARY") },
+    };
+    try screen.report.start(io);
+    if (!json and try isInteractive(io, env, stdout.file)) screen.view.live = .init(a, io, stdout.file, &stdout.interface);
     defer if (screen.view.live) |*live| live.stop();
     const sink: events.Sink = .{ .io = io, .start = .now(io, .awake), .context = &screen, .send = Screen.send };
     if (host) |machine| {
         try prebuilt.openSettings(std.heap.page_allocator, env);
         try engine.openCache(io, std.heap.page_allocator, env);
-        return remote.build(io, arena.allocator(), .{ .host = machine, .group = group, .verbose = options.verbose, .fail_fast = options.fail_fast, .no_link = options.no_link, .target = options.target }, &stdout.interface, sink);
+        const code = try remote.build(io, a, .{ .host = machine, .group = group, .verbose = options.verbose, .fail_fast = options.fail_fast, .no_link = options.no_link, .target = options.target }, &stdout.interface, sink);
+        try screen.report.write(io);
+        return code;
     }
     // A starting server holds the lock before it listens, and won't release
     // it until shutdown. Retry both paths instead of blocking on the lock.
     var waiting = false;
     const lock = while (true) {
         if (!windows) {
-            if (try request(io, gpa, kind, options, group, &screen)) |status| return @intCast(@min(@max(status, 0), 255));
+            if (try request(io, gpa, kind, options, group, &screen)) |status| {
+                try screen.report.write(io);
+                return @intCast(@min(@max(status, 0), 255));
+            }
         }
         if (kind == .status or kind == .stop) {
             std.debug.print("six: no executor serving {s}\n", .{socket_path});
@@ -1005,7 +1049,9 @@ fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, jso
     defer if (results) |path| gpa.free(path);
     var state: State = .{ .jobs = try jobLimit(env), .downloads = try downloadLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa), .results = results };
     defer state.plan_arena.deinit();
-    return @intCast(runLogged(io, gpa, &state, kind, options, group, &stdout.interface, sink));
+    const code = runLogged(io, gpa, &state, kind, options, group, &stdout.interface, sink);
+    try screen.report.write(io);
+    return @intCast(code);
 }
 
 pub fn main(init: std.process.Init.Minimal) !u8 {

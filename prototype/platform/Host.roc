@@ -18,6 +18,7 @@ Host := [].{
 		expands : List(Str),
 		origins : List(Str),
 		from : List(Str),
+		quiet : Bool,
 
 		## Another project whose plan chooses the graph, or empty names.
 		workspace : Build.Workspace,
@@ -179,6 +180,7 @@ lower = |target, path, task| {
 		expands: lowered.expands,
 		origins: lowered.origins,
 		from: task.from,
+		quiet: task.quiet,
 		workspace: lowered.workspace,
 	}
 }

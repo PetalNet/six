@@ -199,7 +199,7 @@ toolchain = "bootstrap.lock"
 
 zig = "/zig"
 
-env = [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }]
+env = [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }, { name: "CLICOLOR_FORCE", value: "1" }]
 
 compile : Str, Str, Zig.Spec, Str, List(Str) -> Build(Build.Built)
 compile = |name, command, spec, output, flags| {
