@@ -19,9 +19,10 @@ pub const Platform = enum {
 pub const Input = struct {
     path: []const u8,
     source: ?[]const u8 = null,
-    /// Identity of an immutable source in `.out/sources`, which Six verified
+    /// Identity of an immutable source in the user cache, which Six verified
     /// before publishing. Keys use it instead of the bytes, and the action
-    /// mounts the source in place instead of a snapshot.
+    /// mounts the source in place instead of a snapshot. Only Six sets it: a
+    /// false one would store a result under another action's key.
     digest: ?[]const u8 = null,
     /// An executable file with these bytes, such as a script in a plan. Six
     /// writes it, so it runs even where mounts drop the execute bit.
@@ -202,7 +203,7 @@ pub const Built = struct {
     fn find(self: Built, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         if (self.digest != null) return std.fs.path.join(a, &.{ self.path, name["source".len..] });
         for (self.outputs) |output| {
-            if (Task.holds(output.name, name)) return std.fmt.allocPrint(a, ".out/store/{s}/{s}", .{ output.entry, name });
+            if (Task.holds(output.name, name)) return inCache(a, "store/{s}/{s}", .{ output.entry, name });
         }
         return error.UnknownOutput;
     }
@@ -217,9 +218,26 @@ pub const Stored = struct {
     tree: ?[]const u8 = null,
 
     pub fn path(self: Stored, a: std.mem.Allocator) ![]const u8 {
-        return std.fmt.allocPrint(a, ".out/store/{s}/{s}", .{ self.entry, self.name });
+        return inCache(a, "store/{s}/{s}", .{ self.entry, self.name });
+    }
+
+    /// Whether `entry` is what a kept tree with the digest `tree` gets. Later
+    /// actions key on that digest and never read the tree to check it.
+    pub fn matches(self: Stored) bool {
+        const tree = self.tree orelse return true;
+        var hash = entryHash(self.name);
+        hashBytes(&hash, "tree");
+        hashBytes(&hash, tree);
+        return std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), self.entry);
     }
 };
+
+fn entryHash(name: []const u8) std.crypto.hash.sha2.Sha256 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hashBytes(&hash, "six-output-v1");
+    hashBytes(&hash, name);
+    return hash;
+}
 
 pub const Stats = struct { hits: u32 = 0, misses: u32 = 0 };
 
@@ -437,7 +455,7 @@ fn mountSplit(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const 
 /// sandbox sees as `dest`. Links are recreated, since bwrap takes too few
 /// arguments to mount thousands. Other entries are mounted read-only and listed
 /// in `mounted`, except directories that hold only links or lead to `inner`.
-fn placeTree(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u8), root: []const u8, host: []const u8, place: []const u8, dest: []const u8, rel: []const u8, inner: []const []const u8, mounted: *std.ArrayList([]const u8)) !void {
+fn placeTree(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u8), host: []const u8, place: []const u8, dest: []const u8, rel: []const u8, inner: []const []const u8, mounted: *std.ArrayList([]const u8)) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, place);
     var dir = try cwd.openDir(io, host, .{ .iterate = true });
@@ -458,10 +476,10 @@ fn placeTree(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u
             if (nested(sub, path)) break true;
         } else entry.kind == .directory and try onlyLinks(io, dir, name);
         if (split) {
-            try placeTree(io, a, command, root, from, at, to, sub, inner, mounted);
+            try placeTree(io, a, command, from, at, to, sub, inner, mounted);
             continue;
         }
-        try command.appendSlice(a, &.{ "--ro-bind", try std.fs.path.join(a, &.{ root, from }), to });
+        try command.appendSlice(a, &.{ "--ro-bind", from, to });
         try mounted.append(a, to);
     }
 }
@@ -519,7 +537,9 @@ fn hostPlace(a: std.mem.Allocator, inputs: []const Input, trees: []const ?Tree, 
 
 fn statEntry(io: std.Io, path: []const u8) !std.Io.File.Stat {
     const cwd = std.Io.Dir.cwd();
-    for (path, 0..) |byte, i| {
+    // The user may have put the cache itself behind a link.
+    const start = if (isCached(path)) cache.len + 1 else 0;
+    for (path[start..], start..) |byte, i| {
         if (std.fs.path.isSep(byte) and (try cwd.statFile(io, path[0..i], .{ .follow_symlinks = false })).kind != .directory)
             return error.NonRegularFile;
     }
@@ -683,6 +703,8 @@ pub const Tree = struct {
                     try files.append(allocator, .{ .path = name, .executable = exec });
                 },
                 .sym_link => {
+                    // Another project's `result` changes with each of its builds.
+                    if (std.mem.eql(u8, entry.basename, result_link) and try isResultLink(io, allocator, entry.dir)) continue;
                     if (windows) return error.NonRegularFile;
                     var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
                     const length = try entry.dir.readLink(io, entry.basename, &target);
@@ -731,33 +753,14 @@ fn syncDir(io: std.Io, path: []const u8) !void {
     if (std.os.linux.errno(std.os.linux.fsync(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
 }
 
-// Workers share one staging directory under the executor's workspace lock.
-// Serialize publication, not sandbox execution.
-var publication: std.Io.Mutex = .init;
-
-/// The actions now running. Several graphs can choose one action, in which
-/// case the first runs it and the others find its result in the store.
-const InFlight = struct {
-    const a = std.heap.page_allocator;
-    mutex: std.Io.Mutex = .init,
-    changed: std.Io.Condition = .init,
-    keys: std.AutoHashMapUnmanaged([64]u8, void) = .empty,
-
-    fn claim(self: *InFlight, io: std.Io, key: [64]u8) !void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        while (self.keys.contains(key)) self.changed.waitUncancelable(io, &self.mutex);
-        try self.keys.put(a, key, {});
-    }
-
-    fn release(self: *InFlight, io: std.Io, key: [64]u8) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        _ = self.keys.remove(key);
-        self.changed.broadcast(io);
-    }
-};
-var in_flight: InFlight = .{};
+/// Takes the user's lock `name`, waiting for any thread or process that holds
+/// it. Closing the file releases it, and so does the end of the process. Lock
+/// files stay, since deleting one could let two processes hold "the" lock.
+pub fn lockCache(io: std.Io, a: std.mem.Allocator, name: []const u8) !std.Io.File {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, try inCache(a, "locks", .{}));
+    return cwd.createFile(io, try inCache(a, "locks/{s}", .{name}), .{ .truncate = false, .lock = .exclusive });
+}
 
 /// Something in a kept tree. A file's bytes are at `offset` in the archive
 /// that holds the tree on Windows.
@@ -907,12 +910,11 @@ fn stageCopy(io: std.Io, allocator: std.mem.Allocator, built: []const u8, stage:
     }
 }
 
-/// Stores outputs from `work`, each under a digest of what it holds.
+/// Stores outputs from `work`, each under a digest of what it holds. `work` is
+/// the caller's alone, so what is staged beside it is too.
 pub fn keep(io: std.Io, allocator: std.mem.Allocator, work: []const u8, outputs: []const Output) ![]const Stored {
-    publication.lockUncancelable(io);
-    defer publication.unlock(io);
     const cwd = std.Io.Dir.cwd();
-    const pending = ".out/store/.pending";
+    const pending = try std.fmt.allocPrint(allocator, "{s}.stage", .{work});
     try cwd.deleteTree(io, pending);
     defer cwd.deleteTree(io, pending) catch {};
     const stored = try allocator.alloc(Stored, outputs.len);
@@ -923,9 +925,7 @@ pub fn keep(io: std.Io, allocator: std.mem.Allocator, work: []const u8, outputs:
         stage.* = try std.fmt.allocPrint(allocator, "{s}/{d}", .{ pending, i });
         try cwd.createDirPath(io, stage.*);
         const root = try std.fs.path.join(allocator, &.{ stage.*, output.name });
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hashBytes(&hash, "six-output-v1");
-        hashBytes(&hash, output.name);
+        var hash = entryHash(output.name);
         var tree: ?[]const u8 = null;
         if (output.tree) {
             tree = try allocator.dupe(u8, &try stageTree(io, allocator, built, root));
@@ -934,26 +934,32 @@ pub fn keep(io: std.Io, allocator: std.mem.Allocator, work: []const u8, outputs:
         } else try stageCopy(io, allocator, built, stage.*, root, &hash);
         result.* = .{ .name = output.name, .entry = try allocator.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower)), .tree = tree };
     }
+    const store = try inCache(allocator, "store", .{});
+    try cwd.createDirPath(io, store);
+    // Other actions can make the same output at the same time.
+    const lock = try lockCache(io, allocator, "store");
+    defer lock.close(io);
     for (stored, stages) |output, stage| {
-        const entry = try std.fmt.allocPrint(allocator, ".out/store/{s}", .{output.entry});
+        const entry = try inCache(allocator, "store/{s}", .{output.entry});
         if (cwd.access(io, try output.path(allocator), .{})) |_| continue else |err| if (err != error.FileNotFound) return err;
         try cwd.deleteTree(io, entry);
         try cwd.rename(stage, cwd, entry, io);
     }
-    try syncDir(io, ".out/store");
+    try syncDir(io, store);
     return stored;
 }
 
 /// Records at `receipt` which outputs an action made.
 fn writeReceipt(io: std.Io, allocator: std.mem.Allocator, receipt: []const u8, stored: []const Stored) !void {
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, ".out/actions");
+    const receipts = std.fs.path.dirname(receipt).?;
+    try cwd.createDirPath(io, receipts);
     var staged = try cwd.createFileAtomic(io, receipt, .{ .replace = true });
     defer staged.deinit(io);
     try staged.file.writeStreamingAll(io, try std.json.Stringify.valueAlloc(allocator, stored, .{}));
     try staged.file.sync(io);
     try staged.replace(io);
-    try syncDir(io, ".out/actions");
+    try syncDir(io, receipts);
 }
 
 /// The outputs that an earlier run of an action stored, or null if it has not
@@ -1030,7 +1036,31 @@ pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) 
 
 /// Six's directory in the user cache, which `openCache` sets. A repository can
 /// commit an `.out`, so Six runs only toolchains that it unpacked here itself.
+///
+/// All of the user's workspaces share what is here:
+/// - `store/DIGEST/NAME` holds outputs, and `actions/KEY` lists those of an action.
+/// - `sources` holds verified downloads.
+/// - `work` holds scratch space, so that a rename can move it to the store.
+/// - `locks` has a file for each lock, and `roots` one for each `result` link.
 var cache: []const u8 = "";
+
+/// A path in Six's user cache.
+pub fn inCache(a: std.mem.Allocator, comptime format: []const u8, args: anytype) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/" ++ format, .{cache} ++ args);
+}
+
+fn isCached(path: []const u8) bool {
+    return cache.len > 0 and path.len > cache.len and std.mem.startsWith(u8, path, cache) and std.fs.path.isSep(path[cache.len]);
+}
+
+/// How bwrap names a path in the cache. WSL starts it there, and may mount
+/// Windows drives anywhere.
+fn bindPath(a: std.mem.Allocator, path: []const u8) ![]const u8 {
+    if (!windows) return path;
+    const relative = try a.dupe(u8, path[cache.len + 1 ..]);
+    std.mem.replaceScalar(u8, relative, '\\', '/');
+    return relative;
+}
 
 /// Finds the user cache, then gives every file made after it the same mode on
 /// every machine, since actions inherit the umask and see their inputs' modes.
@@ -1047,10 +1077,8 @@ pub fn openCache(io: std.Io, a: std.mem.Allocator, env: std.process.Environ) !vo
             // A relative one would lie in the workspace.
             if (!std.fs.path.isAbsolute(base)) return error.RelativeCacheDirectory;
             cache = try std.fs.path.join(a, &.{ base, name[1], "six" });
-            if (!windows) {
-                try std.Io.Dir.cwd().createDirPath(io, cache);
-                _ = std.os.linux.syscall1(.umask, 0o022);
-            }
+            try std.Io.Dir.cwd().createDirPath(io, cache);
+            if (!windows) _ = std.os.linux.syscall1(.umask, 0o022);
             return;
         }
     }
@@ -1071,11 +1099,10 @@ pub fn toolchainPath(a: std.mem.Allocator, lock: []const u8) ![]const u8 {
 /// elsewhere, such as in `.git`.
 pub fn refuseLinks(io: std.Io, log: *std.Io.Writer) !void {
     for ([_][]const u8{
-        ".out",               ".out/actions",   ".out/locks",     ".out/platform",
-        ".out/sources",       ".out/store",     ".out/work",      ".out/configure.log",
-        ".out/executor.lock", ".out/graph.bin", ".out/plan.json", ".out/provision.log",
-        ".out/six-configure", ".out/roc-cache", ".out/published", ".out/offers",
-        times.path,
+        ".out",           ".out/actions",       ".out/locks",         ".out/platform",
+        ".out/work",      ".out/configure.log", ".out/executor.lock", ".out/graph.bin",
+        ".out/plan.json", ".out/provision.log", ".out/six-configure", ".out/roc-cache",
+        ".out/published", ".out/offers",        times.path,
     }) |path| {
         const stat = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
@@ -1105,7 +1132,7 @@ pub fn claimOutput(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) !void 
         } else |_| {};
     } else |_| {};
     var dropped = false;
-    for ([_][]const u8{ ".out/actions", ".out/store", ".out/sources", ".out/published", ".out/roc-cache", ".out/graph.bin", mark }) |path| {
+    for ([_][]const u8{ ".out/actions", ".out/published", ".out/roc-cache", ".out/graph.bin", mark }) |path| {
         if (cwd.statFile(io, path, .{ .follow_symlinks = false })) |_| dropped = true else |err| if (err != error.FileNotFound) return err;
         try cwd.deleteTree(io, path);
     }
@@ -1126,6 +1153,150 @@ pub fn claimOutput(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) !void 
 fn fileIdentity(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]const u8 {
     const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
     return std.fmt.allocPrint(a, "{d} {d}\n", .{ stat.inode, stat.ctime.nanoseconds });
+}
+
+/// What a build leaves beside the plan: a link to a directory in the store that
+/// holds the group's outputs by name, as Nix does.
+const result_link = "result";
+
+/// An output of the group, and the task that made it.
+pub const Named = struct { task: []const u8, output: Stored };
+
+/// Whether `dir` has a `result` that leads into the store, so that Six made it.
+fn isResultLink(io: std.Io, a: std.mem.Allocator, dir: std.Io.Dir) !bool {
+    var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const length = dir.readLink(io, result_link, &target) catch |err| switch (err) {
+        error.FileNotFound, error.NotLink => return false,
+        else => return err,
+    };
+    const path = target[0..length];
+    const store = try inCache(a, "store", .{});
+    if (windows) for ([_][]u8{ path, @constCast(store) }) |text| std.mem.replaceScalar(u8, text, '\\', '/');
+    return nested(store, path);
+}
+
+/// Points `result` to `outputs`. Returns each output's name and its path there.
+/// What cannot be there is not an error: `log` then says where it is.
+pub fn linkResult(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, outputs: []const Named) ![]const events.Output {
+    var linked: std.ArrayList(Named) = .empty;
+    var clashing: std.ArrayList(Named) = .empty;
+    for (outputs, 0..) |one, i| {
+        const again = for (outputs[0..i]) |other| {
+            if (std.mem.eql(u8, one.output.name, other.output.name) and std.mem.eql(u8, one.output.entry, other.output.entry)) break true;
+        } else false;
+        if (again) continue;
+        const clashes = for (outputs) |other| {
+            const same = std.mem.eql(u8, one.output.name, other.output.name);
+            if (same and !std.mem.eql(u8, one.output.entry, other.output.entry)) break true;
+            if (nested(one.output.name, other.output.name) or nested(other.output.name, one.output.name)) break true;
+        } else false;
+        try (if (clashes) &clashing else &linked).append(a, one);
+    }
+    if (clashing.items.len > 0) try explainUnlinked(a, log, "Some outputs have the same name, so they are not in result:\n", clashing.items);
+    if (linked.items.len == 0) return &.{};
+    std.mem.sort(Named, linked.items, {}, struct {
+        fn lessThan(_: void, l: Named, r: Named) bool {
+            return std.mem.lessThan(u8, l.output.name, r.output.name);
+        }
+    }.lessThan);
+
+    const cwd = std.Io.Dir.cwd();
+    const present = if (cwd.statFile(io, result_link, .{ .follow_symlinks = false })) |_| true else |err| if (err == error.FileNotFound) false else return err;
+    if (present and !try isResultLink(io, a, cwd)) {
+        try explainUnlinked(a, log, "Six did not make the file result, so it left that alone. The outputs are at:\n", linked.items);
+        return &.{};
+    }
+    pointResult(io, a, linked.items, present) catch |err| {
+        try log.print("cannot make result: {s}\n", .{@errorName(err)});
+        try explainUnlinked(a, log, "The outputs are at:\n", linked.items);
+        return &.{};
+    };
+    const links = try a.alloc(events.Output, linked.items.len);
+    for (linked.items, links) |one, *link| link.* = .{ .name = one.output.name, .path = try std.fmt.allocPrint(a, result_link ++ "/{s}", .{one.output.name}) };
+    return links;
+}
+
+fn explainUnlinked(a: std.mem.Allocator, log: *std.Io.Writer, reason: []const u8, outputs: []const Named) !void {
+    try log.writeAll(reason);
+    for (outputs) |one| try log.print("  {s}  {s}\n", .{ std.mem.trimStart(u8, one.task, "/"), try one.output.path(a) });
+}
+
+fn pointResult(io: std.Io, a: std.mem.Allocator, outputs: []const Named, present: bool) !void {
+    const cwd = std.Io.Dir.cwd();
+    const target = try inCache(a, "store/{s}", .{if (outputs.len == 1) outputs[0].output.entry else try storeLinks(io, a, outputs)});
+    // Record it first, so that no cleanup of the store can miss it.
+    const place = try std.fs.path.join(a, &.{ try std.process.currentPathAlloc(io, a), result_link });
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(place, &digest, .{});
+    try cwd.createDirPath(io, try inCache(a, "roots", .{}));
+    try cwd.writeFile(io, .{ .sub_path = try inCache(a, "roots/{s}", .{std.fmt.bytesToHex(digest, .lower)}), .data = place });
+    if (windows) {
+        if (present) try cwd.deleteDir(io, result_link);
+        return junction(io, a, target);
+    }
+    if (present) try cwd.deleteFile(io, result_link);
+    try cwd.symLink(io, target, result_link, .{ .is_directory = true });
+}
+
+/// Stores a directory with a link to each output, and returns its entry.
+fn storeLinks(io: std.Io, a: std.mem.Allocator, outputs: []const Named) ![]const u8 {
+    // Windows allows few users to make links to files.
+    if (windows) return error.LinksUnsupported;
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hashBytes(&hash, "six-links-v1");
+    for (outputs) |one| {
+        hashBytes(&hash, one.output.name);
+        hashBytes(&hash, one.output.entry);
+    }
+    const entry = try a.dupe(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower));
+    const cwd = std.Io.Dir.cwd();
+    const lock = try lockCache(io, a, "store");
+    defer lock.close(io);
+    const dest = try inCache(a, "store/{s}", .{entry});
+    if (cwd.access(io, dest, .{})) |_| return entry else |err| if (err != error.FileNotFound) return err;
+    const stage = try inCache(a, "work/{s}.links", .{entry});
+    try cwd.deleteTree(io, stage);
+    for (outputs) |one| {
+        const link = try std.fs.path.join(a, &.{ stage, one.output.name });
+        try cwd.createDirPath(io, std.fs.path.dirname(link).?);
+        // Relative, so that a restored cache may have another place.
+        var target: std.ArrayList(u8) = .empty;
+        for (0..std.mem.countScalar(u8, one.output.name, '/') + 1) |_| try target.appendSlice(a, "../");
+        try target.print(a, "{s}/{s}", .{ one.output.entry, one.output.name });
+        try cwd.symLink(io, target.items, link, .{});
+    }
+    try cwd.rename(stage, cwd, dest, io);
+    return entry;
+}
+
+extern "kernel32" fn CreateFileW(path: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, creation: u32, flags: u32, template: ?*anyopaque) callconv(.winapi) std.os.windows.HANDLE;
+extern "kernel32" fn DeviceIoControl(file: std.os.windows.HANDLE, code: u32, in: *const anyopaque, in_size: u32, out: ?*anyopaque, out_size: u32, returned: *u32, overlapped: ?*anyopaque) callconv(.winapi) i32;
+
+/// Makes `result` a directory junction to `target`. Unlike a symlink, that needs
+/// no special rights.
+fn junction(io: std.Io, a: std.mem.Allocator, target: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const path = try a.dupe(u8, target);
+    std.mem.replaceScalar(u8, path, '/', '\\');
+    const real = try std.unicode.wtf8ToWtf16LeAllocZ(a, try std.fmt.allocPrint(a, "\\??\\{s}", .{path}));
+    const shown = try std.unicode.wtf8ToWtf16LeAllocZ(a, path);
+    // REPARSE_DATA_BUFFER for a mount point: both names, each with a final zero.
+    const real_size: u16 = @intCast(real.len * 2);
+    const shown_size: u16 = @intCast(shown.len * 2);
+    var data: std.ArrayList(u8) = .empty;
+    try data.appendSlice(a, std.mem.asBytes(&@as(u32, 0xA0000003)));
+    for ([_]u16{ 8 + real_size + 2 + shown_size + 2, 0, 0, real_size, real_size + 2, shown_size }) |field| try data.appendSlice(a, std.mem.asBytes(&field));
+    for ([_][:0]const u16{ real, shown }) |name| try data.appendSlice(a, std.mem.sliceAsBytes(name[0 .. name.len + 1]));
+
+    try cwd.createDir(io, result_link, .default_dir);
+    errdefer cwd.deleteDir(io, result_link) catch {};
+    // GENERIC_WRITE, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    const handle = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral(result_link), 0x40000000, 0, null, 3, 0x02200000, null);
+    if (handle == std.os.windows.INVALID_HANDLE_VALUE) return error.JunctionFailed;
+    defer std.os.windows.CloseHandle(handle);
+    var returned: u32 = 0;
+    // FSCTL_SET_REPARSE_POINT
+    if (DeviceIoControl(handle, 0x900A4, data.items.ptr, @intCast(data.items.len), null, 0, &returned, null) == 0) return error.JunctionFailed;
 }
 
 /// Downloads and unpacks a Windows host lock's archive into `base/root`, without
@@ -1313,6 +1484,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     var action = declared;
     const inputs_built = try allocator.dupe(Input, declared.inputs);
     for (inputs_built) |*input| {
+        if (input.digest != null) return error.InvalidInput;
         if (input.producer == null) continue;
         const producer = try Plan.producerOf(tasks, deps, task, input.*);
         const built = results[producer] orelse return error.DependencyNotBuilt;
@@ -1392,9 +1564,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             continue;
         }
         if (input.digest) |digest| {
-            const source = input.source orelse return error.InvalidInput;
-            try checkPath(source);
-            if (!std.mem.startsWith(u8, source, ".out/sources/") and !std.mem.startsWith(u8, digest, tree_pin)) return error.InvalidInput;
+            const source = input.source.?;
+            if (!isCached(source)) return error.InvalidInput;
             const kind = (try statEntry(io, source)).kind;
             if (kind != .file and kind != .directory) return error.NonRegularFile;
             hashBytes(&hash, "pinned");
@@ -1494,24 +1665,30 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     const key = std.fmt.bytesToHex(digest, .lower);
-    const receipt = try std.fmt.allocPrint(allocator, ".out/actions/{s}", .{key});
-    try in_flight.claim(io, key);
-    defer in_flight.release(io, key);
+    const receipt = try inCache(allocator, "actions/{s}", .{key});
+    // Another graph or workspace may be running this action. Then its result is
+    // this one's too. The first receipt stays, so that everyone sees one result.
+    const lock_file = try lockCache(io, allocator, &key);
+    defer lock_file.close(io);
+    // What this repository published before counts only here: elsewhere the user
+    // has not said to trust its results.
+    const republished = try std.fmt.allocPrint(allocator, ".out/actions/{s}", .{key});
     // A publisher's results fit each other, so they come before the user's own.
     const publisher: prebuilt.Place = if (!task.offers) .compile else for (deps) |dep| {
         const source = tasks[dep].fetch orelse continue;
         if (std.mem.eql(u8, source.url, task.from[0])) break try job.prebuilt.place(io, log, source.url, results[dep].?.path, task.host);
     } else return error.DependencyNotBuilt;
-    const scratch = try std.fmt.allocPrint(allocator, ".out/work/{s}", .{key});
+    const work = try inCache(allocator, "work/{s}", .{key});
     const found = switch (publisher) {
-        .ready => |ready| try prebuilt.obtain(io, allocator, log, ready.offer, ready.snapshot, &key, action.outputs, scratch),
-        else => null,
-    } orelse try recall(io, allocator, receipt) orelse if (job.prebuilt.base) |base| published: {
-        if (task.chooses) break :published null;
-        const made = try prebuilt.obtain(io, allocator, log, base.offer, base.snapshot, &key, action.outputs, scratch) orelse break :published null;
-        try writeReceipt(io, allocator, receipt, made);
-        break :published made;
-    } else null;
+        .ready => |ready| try prebuilt.obtain(io, allocator, log, ready.offer, ready.snapshot, &key, action.outputs, work),
+        else => if (job.prebuilt.base) |base| published: {
+            // Bytes that others may have come before any made on this machine.
+            if (task.chooses) break :published null;
+            const made = try prebuilt.obtain(io, allocator, log, base.offer, base.snapshot, &key, action.outputs, work) orelse break :published null;
+            try writeReceipt(io, allocator, republished, made);
+            break :published made;
+        } else null,
+    } orelse try recall(io, allocator, republished) orelse try recall(io, allocator, receipt);
     if (found) |made| {
         try log.print("cache hit {s}:\n", .{task.name});
         try logOutputs(allocator, log, task, made);
@@ -1524,22 +1701,20 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     }
     if (task.from.len > 0) try job.compiling(io, task.name, task.from);
 
-    const work = try std.fmt.allocPrint(allocator, ".out/work/{s}", .{key});
-    // A miss gets fresh scratch space, including after an interrupted failure.
-    try std.Io.Dir.cwd().deleteTree(io, work);
-    try std.Io.Dir.cwd().createDirPath(io, work);
+    // A miss gets fresh scratch space, including after an interruption.
+    try cwd.deleteTree(io, work);
+    try cwd.createDirPath(io, work);
+    defer cwd.deleteTree(io, work) catch {};
     if (lock_host != null) return .{ .outputs = try runNative(io, allocator, log, job, task, action, trees, contents, work, receipt, rootfs), .key = try allocator.dupe(u8, &key) };
     // Starting WSL is slow, so only an action that runs there looks.
     if (windows) try provision(io, allocator, log, lock);
-    const root = try std.process.currentPathAlloc(io, allocator);
-    const output_dir = if (windows) work else try std.fs.path.join(allocator, &.{ root, work });
     var command: std.ArrayList([]const u8) = .empty;
     const args_path = try std.fmt.allocPrint(allocator, "{s}.args", .{work});
     if (windows) {
         // Keep recipe arguments out of shell code. Only the digest-derived
         // toolchain path is relative to the WSL user's cache.
         try command.appendSlice(allocator, &.{
-            try systemTool(allocator, "wsl"), "--cd", root,      "--exec",                                                 "/bin/sh",                                                 "-c",
+            try systemTool(allocator, "wsl"), "--cd", cache,                              "--exec",                                                                          "/bin/sh",                                                 "-c",
             \\cache="${XDG_CACHE_HOME:-$HOME/.cache}/six"
             \\root="$cache/$1" args=$2 inputs=$3 skeleton=$4; shift 4
             \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain' >&2; exit 1; }
@@ -1562,7 +1737,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             \\rm -rf -- "$inputs" "$skeleton"
             \\exit "$status"
             ,
-            "six",                            rootfs, args_path, try std.fmt.allocPrint(allocator, "{s}.inputs", .{work}), try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}),
+            "six",                            rootfs, try bindPath(allocator, args_path), try std.fmt.allocPrint(allocator, "{s}.inputs", .{try bindPath(allocator, work)}), try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}),
         });
     } else {
         try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", rootfs, "/" });
@@ -1583,7 +1758,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     // execute bits work: `work` is that directory, `out-N` a kept tree that the
     // action writes, `tree-N` a link to one that WSL has unpacked, and `place-N`
     // where the sandbox sees it inside a copied directory.
-    const skeleton = if (windows) try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}) else try std.fs.path.join(allocator, &.{ root, snapshots, "skeleton" });
+    const skeleton = if (windows) try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}) else try std.fs.path.join(allocator, &.{ snapshots, "skeleton" });
     const skeleton_file: ?std.Io.File = if (windows) try cwd.createFile(io, try std.fmt.allocPrint(allocator, "{s}/skeleton.tar", .{snapshots}), .{}) else null;
     defer if (skeleton_file) |file| file.close(io);
     var skeleton_buffer: [64 * 1024]u8 = undefined;
@@ -1646,19 +1821,19 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         } else continue;
         const tree = entry orelse {
             const pinned = input.source.?;
+            const bound = try bindPath(allocator, pinned);
             if (windows and input.executables.len > 0) {
-                try command.appendSlice(allocator, &.{ "--bind", pinned, destination });
+                try command.appendSlice(allocator, &.{ "--bind", bound, destination });
                 for (input.executables) |file| try command.appendSlice(allocator, &.{ "--chmod", "0755", try std.fmt.allocPrint(allocator, "{s}/{s}", .{ destination, file }) });
                 try command.appendSlice(allocator, &.{ "--remount-ro", destination });
                 continue;
             }
-            const bound = if (windows) pinned else try std.fs.path.join(allocator, &.{ root, pinned });
             var inner: std.ArrayList([]const u8) = .empty;
             for (action.inputs) |other| if (!other.overlay and nested(input.path, other.path)) try inner.append(allocator, other.path[input.path.len + 1 ..]);
             // A kept tree's own directory stays writable, so tools can add
             // caches there, such as `node_modules/.cache`.
             if (windows and std.mem.startsWith(u8, input.digest.?, tree_pin)) {
-                try kept.print(allocator, "{d} {s} {s}\n", .{ i, input.digest.?[tree_pin.len..], pinned });
+                try kept.print(allocator, "{d} {s} {s}\n", .{ i, input.digest.?[tree_pin.len..], bound });
                 const copied = for (action.inputs, trees) |outer, other| {
                     if (other != null and other.?.directory and !outer.overlay and nested(outer.path, input.path)) break true;
                 } else false;
@@ -1668,7 +1843,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
                 continue;
             }
             if (std.mem.startsWith(u8, input.digest.?, tree_pin)) {
-                try placeTree(io, allocator, &command, root, pinned, try hostPlace(allocator, action.inputs, trees, snapshots, input.path), destination, "", inner.items, &read_only);
+                try placeTree(io, allocator, &command, pinned, try hostPlace(allocator, action.inputs, trees, snapshots, input.path), destination, "", inner.items, &read_only);
                 continue;
             }
             try read_only.append(allocator, destination);
@@ -1705,7 +1880,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
                 if (std.mem.eql(u8, mount, inside) or nested(mount, inside)) break true;
             } else false;
             if (shadowed) {
-                try command.appendSlice(allocator, &.{ "--bind", try std.fs.path.join(allocator, &.{ root, snapshot }), inside });
+                try command.appendSlice(allocator, &.{ "--bind", snapshot, inside });
                 continue;
             }
             // Never write through a link that another input placed there.
@@ -1718,7 +1893,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             try cwd.rename(snapshot, cwd, place, io);
         }
         if (input.overlay and !windows) continue;
-        const bound = if (windows) source else try std.fs.path.join(allocator, &.{ root, source });
+        const bound = try bindPath(allocator, source);
         if (input.overlay) {
             // bwrap in WSL reads these paths, so they use `/` on Windows too.
             for (tree.files) |file| {
@@ -1744,18 +1919,18 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         if (windows and output.tree) {
             const out = try std.fmt.allocPrint(allocator, "out-{d}", .{i});
             try tarEntry(skeleton_tar, '5', out, "", 0o755, "");
-            try archived.print(allocator, "{d} {s}\n", .{ i, host });
+            try archived.print(allocator, "{d} {s}\n", .{ i, try bindPath(allocator, host) });
             try cwd.createDirPath(io, std.fs.path.dirnamePosix(host).?);
             try command.appendSlice(allocator, &.{ "--bind", try std.fmt.allocPrint(allocator, "{s}/{s}", .{ skeleton, out }), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
             continue;
         }
         try cwd.createDirPath(io, host);
-        try command.appendSlice(allocator, &.{ "--bind", if (windows) host else try std.fs.path.join(allocator, &.{ root, host }), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
+        try command.appendSlice(allocator, &.{ "--bind", try bindPath(allocator, host), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
     };
     if (action.directory) |directory| try checkPath(directory);
     const start = if (action.directory) |directory| try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{directory}) else "/tmp/work";
     try command.appendSlice(allocator, &.{
-        "--bind", output_dir, "/tmp/out", "--chdir", start, "--clearenv",
+        "--bind", try bindPath(allocator, work), "/tmp/out", "--chdir", start, "--clearenv",
     });
     for (action.env) |entry| try command.appendSlice(allocator, &.{ "--setenv", entry.name, entry.value });
     if (windows) {
@@ -1765,7 +1940,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(allocator, "{s}/outputs", .{snapshots}), .data = archived.items });
         // Windows caps a command line at 32767 characters, which a package
         // manager layout's mounts exceed, so bwrap reads its options from a
-        // NUL-separated file in the workspace.
+        // NUL-separated file.
         var options: std.ArrayList(u8) = .empty;
         for (command.items[options_start..]) |arg| {
             try options.appendSlice(allocator, arg);
@@ -1825,9 +2000,10 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
     try log.print("building {s} ({s})\n", .{ task.name, isolation });
     try log.flush();
     job.start(io);
-    // Tool output goes to a host-side log beside (not inside) the scratch
-    // directory, then to the caller's log, which may be a remote client.
-    const log_path = try std.fmt.allocPrint(allocator, "{s}.log", .{work});
+    // Tool output goes to a log in the workspace, then to the caller's log,
+    // which may be a remote client.
+    try cwd.createDirPath(io, ".out/work");
+    const log_path = try std.fmt.allocPrint(allocator, ".out/work/{s}.log", .{std.fs.path.basename(work)});
     // Opened before the tool runs, which could put links in their place.
     var buffer: [2]Tail = undefined;
     var tails: []Tail = buffer[0..0];
@@ -1883,7 +2059,16 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
         break :blk try child.wait(io);
     };
     const failed = term != .exited or term.exited != 0;
-    // A failing check reports on its captured output.
+    // A failing check reports on its captured output, which goes with the
+    // scratch directory.
+    if (failed and tails.len == 2) {
+        const copy = try std.fmt.allocPrint(allocator, ".out/work/{s}.stdout", .{std.fs.path.basename(work)});
+        // Never write through a link that came with the repository.
+        cwd.deleteFile(io, copy) catch |err| if (err != error.FileNotFound) return err;
+        try copyFile(io, tails[1].path, copy, .{});
+        tails[1].path = copy;
+        job.logs = try allocator.dupe([]const u8, &.{ log_path, copy });
+    }
     for (tails[0..if (failed) tails.len else 1]) |tail| try tail.writeEnd(io, allocator, log);
     if (failed) return error.BuildFailed;
 }
@@ -1971,13 +2156,7 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         try cwd.createDirPath(io, place);
     };
 
-    const root = try std.process.currentPathAlloc(io, allocator);
-    const places: Places = .{
-        .work = try std.fs.path.join(allocator, &.{ root, inputs }),
-        .out = try std.fs.path.join(allocator, &.{ root, work }),
-        .tmp = try std.fs.path.join(allocator, &.{ root, tmp }),
-        .toolchain = rootfs,
-    };
+    const places: Places = .{ .work = inputs, .out = work, .tmp = tmp, .toolchain = rootfs };
     const argv = try allocator.alloc([]const u8, action.argv.len);
     for (argv, action.argv) |*mapped, arg| mapped.* = try places.arg(allocator, arg);
     // The toolchain's own programs; a program among the inputs has its full name.
@@ -2053,11 +2232,13 @@ pub const Options = struct {
     snapshot: ?[]const u8 = null,
 };
 
+/// What a group built.
+pub const Outcome = struct { results: []const events.Result, outputs: []const Named };
+
 /// Builds the selected group from an analyzed plan. Downloads without a pin
 /// fail, unless they lack one in the file `pins`, which then gains it. After a
-/// failure, tasks that do not need the failed one still run. Returns what the
-/// group built.
-pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8, report: ?Report, options: Options) ![]const events.Result {
+/// failure, tasks that do not need the failed one still run.
+pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8, report: ?Report, options: Options) !Outcome {
     const dynamic = for (plan.tasks) |task| {
         if (task.chooses) break true;
     } else false;
@@ -2476,19 +2657,26 @@ pub const Scheduler = struct {
         try found.put(self.allocator, i, {});
     }
 
-    /// What a group built.
-    fn outcome(self: *Scheduler, tasks: []const Task, planned: usize, group: []const u8) ![]const events.Result {
+    fn outcome(self: *Scheduler, tasks: []const Task, planned: usize, group: []const u8) !Outcome {
         var found: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
         for (tasks[0..planned], 0..) |task, i| {
             if (std.mem.eql(u8, task.group, group) and !isPart(tasks[0..planned], task)) try self.leaves(tasks, @intCast(i), false, &found);
         }
         const all = try self.allocator.alloc(events.Result, found.count());
+        var outputs: std.ArrayList(Named) = .empty;
         for (all, found.keys()) |*result, id| {
             var parts: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
             try self.leaves(tasks, id, true, &parts);
             result.* = .{ .id = id, .parts = parts.keys() };
+            for (parts.keys()) |part| for (self.results[part].?.outputs) |output| {
+                // A chosen result can make more than its chooser declares.
+                const declared = !tasks[id].chooses or for (tasks[id].expands) |name| {
+                    if (Task.holds(output.name, name)) break true;
+                } else false;
+                if (declared) try outputs.append(self.allocator, .{ .task = tasks[id].name, .output = output });
+            };
         }
-        return all;
+        return .{ .results = all, .outputs = outputs.items };
     }
 
     /// Completes a finished choosing task once `result` does.

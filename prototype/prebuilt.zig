@@ -576,6 +576,8 @@ pub fn obtain(io: std.Io, a: Allocator, log: *std.Io.Writer, offer: Offer, snaps
         } else return error.InvalidSnapshot;
         if (!isDigest(published.entry) or !isDigest(published.blob) or (published.tree != null) != output.tree) return error.InvalidSnapshot;
         result.* = .{ .name = output.name, .entry = published.entry, .tree = published.tree };
+        // A stored output skips the checks below, and vouches only for its entry.
+        if (!result.matches()) return untrusted(log, "its record names a tree that is not the one it stores");
         if (cwd.access(io, try result.path(a), .{})) |_| continue else |err| if (err != error.FileNotFound) return err;
 
         errdefer log.print("cannot use the output {s} from {s}\n", .{ output.name, offer.from }) catch {};

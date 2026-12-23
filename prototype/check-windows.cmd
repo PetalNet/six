@@ -16,7 +16,7 @@ xcopy /e /i /q "%~dp0packages" packages >nul || goto fail
 "%six%" build -v >warm.log || goto fail
 find "cache hit //packages:welcome@1.0.0:" warm.log || goto fail
 find "building //packages" warm.log >nul && goto fail
-for /d %%D in (.out\store\*) do call :try "%%D\result"
+call :try result\result
 find "Hello, world!" hello.log || goto fail
 
 rem pnpm needs Linux tools, and a node_modules whose links the store keeps.
@@ -31,7 +31,7 @@ xcopy /e /i /q "%~dp0examples\pnpm" pnpm >nul || goto fail
 find "cache hit //pnpm:start:" warm.log || goto fail
 find "building //pnpm" warm.log >nul && goto fail
 type nul >hello.log
-for /d %%D in (.out\store\*) do if exist "%%D\log" type "%%D\log" >>hello.log
+if exist result\log type result\log >>hello.log
 find "Hello, pnpm!" hello.log || goto fail
 
 :passed

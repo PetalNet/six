@@ -41,7 +41,8 @@ bootstrap() (
   flock -n 9 || { echo 'Stop the server or finish the active build before bootstrapping.' >&2; exit 1; }
   seed=$(mktemp -d .out/seed.XXXXXX)
   trap 'rm -rf "$seed"' EXIT
-  mkdir -p "$seed"/{.out,platform/targets/{x64musl,x64v1musl}}
+  mkdir -p "$seed"/{.out,cache/six/.out,platform/targets/{x64musl,x64v1musl}}
+  ln -s "$toolchains" "$seed/cache/six/.out/toolchains"
   cp *.zig plan.roc Recipes.roc bootstrap*.lock toolchain.lock windows-*.lock node*.lock run.sh provision.sh "$seed/"
   cp platform/*.roc "$seed/platform/"
   tools="$toolchains/$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)/root"
@@ -56,13 +57,13 @@ bootstrap() (
     done
     "$tools/zig" build-exe executor.zig "${flags[@]}" -femit-bin=.out/seed
     link_receipt
-    .out/seed build self
+    XDG_CACHE_HOME=$PWD/cache .out/seed build self --no-link
   )
 
   # A fresh store has exactly one output with each of these names. A missing
   # or ambiguous output fails installation rather than picking an old artifact.
   for name in six six-configure libhost.a host.o roc_platform_abi.zig; do
-    cp -T "$seed"/.out/store/*/"$name" "$seed/$name"
+    cp -T "$seed"/cache/six/store/*/"$name" "$seed/$name"
   done
   (cd "$seed" && sha256sum six six-configure libhost.a host.o roc_platform_abi.zig) >"$seed/stage1.sha256"
   "$seed/six-configure" "$seed/plan.json"

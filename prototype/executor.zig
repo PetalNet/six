@@ -3,7 +3,8 @@
 // runs it, and reads the plan that it writes. `six serve` keeps one
 // executor alive across builds; `six build` without a server runs one
 // executor for that build. Either way, only an executor holding
-// `.out/executor.lock` writes the action store.
+// `.out/executor.lock` writes the workspace's `.out`. All workspaces share the
+// store in the user cache, which has locks of its own.
 const std = @import("std");
 const windows = @import("builtin").os.tag == .windows;
 const linux = std.os.linux;
@@ -23,7 +24,7 @@ const configurer_path = ".out/six-configure";
 const configure_log_path = ".out/configure.log";
 const plan_path = ".out/plan.json";
 const magic = "SXR";
-const version = "7";
+const version = "8";
 const max_group_bytes = 4096;
 const max_plan_bytes = 16 * 1024 * 1024;
 
@@ -46,7 +47,9 @@ const Options = packed struct(u8) {
     /// Send the whole log instead of events.
     verbose: bool = false,
     fail_fast: bool = false,
-    _: u6 = 0,
+    /// Leave `result` as it is.
+    no_link: bool = false,
+    _: u5 = 0,
 };
 
 /// Shows events to whoever started the build.
@@ -579,7 +582,15 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             report = .{ .sink = q.sink.?, .detail = q.detail };
             try q.sink.?.emit(.{ .ready = .{ .jobs = state.jobs, .downloads = state.downloads } });
         }
-        done.results = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items });
+        const outcome = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items });
+        done.results = outcome.results;
+        // `result` is for people, who start builds and not events.
+        if (kind == .ci or options.no_link) return;
+        var text: std.Io.Writer.Allocating = .init(scratch);
+        done.links = try engine.linkResult(io, scratch, &text.writer, outcome.outputs);
+        if (quiet) |q| return q.notice(scratch, text.written());
+        try log.writeAll(text.written());
+        for (done.links) |link| try log.print("linked {s}\n", .{link.path});
         return;
     }
     if (rest.len == 0) return error.BadRequest;
@@ -652,7 +663,7 @@ fn handle(io: std.Io, gpa: std.mem.Allocator, state: *State, stream: std.Io.net.
 
 extern "kernel32" fn CreateFileW(path: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, creation: u32, flags: u32, template: ?*anyopaque) callconv(.winapi) *anyopaque;
 
-fn lockStore(io: std.Io) !?std.Io.File {
+fn lockWorkspace(io: std.Io) !?std.Io.File {
     var text: [256]u8 = undefined;
     var log = std.Io.Writer.fixed(&text);
     engine.refuseLinks(io, &log) catch |err| {
@@ -665,7 +676,7 @@ fn lockStore(io: std.Io) !?std.Io.File {
         const lock_handle = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral(lock_path), 0x40000000, 0, null, 4, 0, null);
         if (lock_handle == std.os.windows.INVALID_HANDLE_VALUE) {
             if (std.os.windows.GetLastError() == .SHARING_VIOLATION) return null;
-            return error.StoreLockFailed;
+            return error.WorkspaceLockFailed;
         }
         return .{ .handle = lock_handle, .flags = .{ .nonblocking = false } };
     }
@@ -680,7 +691,7 @@ fn serve(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ) !void {
     const jobs = try jobLimit(env);
     const downloads = try downloadLimit(env);
     // The kernel releases the lock if this process dies, however it dies.
-    const lock = try lockStore(io) orelse return error.ExecutorAlreadyRunning;
+    const lock = try lockWorkspace(io) orelse return error.ExecutorAlreadyRunning;
     defer lock.close(io);
     try engine.openCache(io, std.heap.page_allocator, env);
     // Holding the lock means any socket file is stale.
@@ -700,7 +711,7 @@ fn serve(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ) !void {
     var state: State = .{ .jobs = jobs, .downloads = downloads, .plan_arena = std.heap.ArenaAllocator.init(gpa) };
     defer state.plan_arena.deinit();
     std.debug.print("six: executor pid {d} serving {s}\n", .{ linux.getpid(), socket_path });
-    // One request at a time: the store is not safe for concurrent writers.
+    // One request at a time: they share `.out` and the plan.
     while (true) {
         const stream = server.accept(io) catch |err| {
             std.debug.print("six: accept failed: {s}\n", .{@errorName(err)});
@@ -765,7 +776,7 @@ fn exists(io: std.Io, path: []const u8) !bool {
 
 extern "kernel32" fn SetCurrentDirectoryW(path: [*:0]const u16) callconv(.winapi) i32;
 
-// Resolve once before connecting or taking the store lock, while single-threaded.
+// Resolve once before connecting or taking the lock, while single-threaded.
 fn enterWorkspace(io: std.Io, gpa: std.mem.Allocator, control: bool) !void {
     const start = try std.process.currentPathAlloc(io, gpa);
     defer gpa.free(start);
@@ -805,6 +816,7 @@ const usage =
     \\options: -v                  print everything
     \\         --json              print events for other programs
     \\         --fail-fast         start nothing more after a failure
+    \\         --no-link           leave the link `result` as it is
     \\         --compile PACKAGE   compile it although its publisher has no result
     \\
 ;
@@ -843,6 +855,8 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
                 options.verbose = true;
             } else if (std.mem.eql(u8, args[i], "--fail-fast")) {
                 options.fail_fast = true;
+            } else if (std.mem.eql(u8, args[i], "--no-link") and kind == .build) {
+                options.no_link = true;
             } else if (std.mem.eql(u8, args[i], "--json")) {
                 json = true;
             } else if (std.mem.eql(u8, args[i], "--compile") and i + 1 < args.len) {
@@ -912,7 +926,7 @@ fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, jso
             std.debug.print("six: no executor serving {s}\n", .{socket_path});
             return 1;
         }
-        if (try lockStore(io)) |lock| break lock;
+        if (try lockWorkspace(io)) |lock| break lock;
         if (!waiting) std.debug.print("six: waiting for another executor to release {s}\n", .{lock_path});
         waiting = true;
         try std.Io.sleep(io, .fromMilliseconds(50), .awake);

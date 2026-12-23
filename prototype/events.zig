@@ -82,6 +82,14 @@ pub const Done = struct {
     ran: u32 = 0,
     cached: u32 = 0,
     results: []const Result = &.{},
+    /// The outputs that the link `result` holds, and where: `result/NAME`.
+    links: []const Output = &.{},
+
+    /// Where people find an output that is at `path` in the store.
+    pub fn shown(self: Done, name: []const u8, path: []const u8) []const u8 {
+        for (self.links) |link| if (std.mem.eql(u8, link.name, name)) return link.path;
+        return path;
+    }
 };
 
 pub const Timed = struct {

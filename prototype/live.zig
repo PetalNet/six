@@ -25,7 +25,7 @@ const Step = struct {
     kind: events.Kind,
     deps: []const u32,
     expected_ms: ?u64,
-    outputs: []const []const u8 = &.{},
+    outputs: []const events.Output = &.{},
     state: enum { waiting, running, built, cached, failed, skipped } = .waiting,
     started_ms: u64 = 0,
     /// The last line that its tool printed.
@@ -147,11 +147,11 @@ pub const Live = struct {
             .cached => |e| {
                 const step = self.steps.getPtr(e.id).?;
                 step.state = .cached;
-                step.outputs = try self.paths(e.outputs);
+                step.outputs = try self.copies(e.outputs);
             },
             .finished => |e| {
                 const step = self.steps.getPtr(e.id).?;
-                step.outputs = try self.paths(e.outputs);
+                step.outputs = try self.copies(e.outputs);
                 self.bytes += e.bytes orelse 0;
                 const reason = e.@"error" orelse {
                     step.state = .built;
@@ -180,9 +180,9 @@ pub const Live = struct {
         }
     }
 
-    fn paths(self: *Live, outputs: []const events.Output) ![]const []const u8 {
-        const kept = try self.a.alloc([]const u8, outputs.len);
-        for (outputs, kept) |output, *path| path.* = try self.a.dupe(u8, output.path);
+    fn copies(self: *Live, outputs: []const events.Output) ![]const events.Output {
+        const kept = try self.a.alloc(events.Output, outputs.len);
+        for (outputs, kept) |output, *copy| copy.* = .{ .name = try self.a.dupe(u8, output.name), .path = try self.a.dupe(u8, output.path) };
         return kept;
     }
 
@@ -249,7 +249,7 @@ pub const Live = struct {
             if (done.results.len == 1) for (result.parts) |id| {
                 const step = self.steps.get(id).?;
                 if (result.parts.len > 1) try w.print("  {s}\n", .{step.name});
-                for (step.outputs) |path| try w.print("    {s}\n", .{path});
+                for (step.outputs) |output| try w.print("    {s}\n", .{done.shown(output.name, output.path)});
             };
         }
         for (self.steps.keys(), self.steps.values()) |id, step| if (step.state == .failed) {

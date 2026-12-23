@@ -60,11 +60,15 @@ class Six(unittest.TestCase):
         # Each test has a user cache of its own, which shares the toolchains.
         roc = os.environ.get('ROC_CACHE_DIR') or Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'roc'
         self.cache = self.work / 'cache'
-        (self.cache / 'six/.out').mkdir(parents=True)
-        (self.cache / 'six/.out/toolchains').symlink_to(TOOLCHAINS)
+        self.shared = self.user_cache(self.cache)
         patch = mock.patch.dict(os.environ, XDG_CACHE_HOME=str(self.cache), ROC_CACHE_DIR=str(roc))
         patch.start()
         self.addCleanup(patch.stop)
+
+    def user_cache(self, place):
+        (place / 'six/.out').mkdir(parents=True)
+        (place / 'six/.out/toolchains').symlink_to(TOOLCHAINS)
+        return place / 'six'
 
     def cli(self, *args, code=0, env=None, cwd=None, brief=False):
         if args[:1] == ('build',) and not brief:
@@ -271,15 +275,15 @@ class Six(unittest.TestCase):
         # Six names another project's packages before it compiles them, and only then.
         told = lambda **options: re.findall(r'^  compiling (.*)$', self.cli('build', env=env, **options), re.M)
         self.assertEqual(told(brief=True), [])
-        shutil.rmtree(self.out / 'actions')
+        shutil.rmtree(self.shared / 'actions')
         both = [f'p:acme/tools/{id} from {origin}/{path}' for id, path in [('world@0.2.2', 'next'), ('hello@1.0.0', 'old')]]
         self.assertEqual(told(brief=True), both)
-        shutil.rmtree(self.out / 'actions')
+        shutil.rmtree(self.shared / 'actions')
         self.assertEqual(told(), both)
         # GitHub's archives go by the repository's name. This one is already cached.
         github = 'https://codeload.github.com/acme/tools/tar.gz/0123456789abcdef0123456789abcdef01234567'
         digest = hashlib.sha256(files['/old']).hexdigest()
-        (self.out / 'sources' / digest).write_bytes(files['/old'])
+        (self.shared / 'sources' / digest).write_bytes(files['/old'])
         (self.work / 'github.pins').write_text(f'{digest} {github}\n')
         write(f'Project({{ namespace: "acme/tools", url: "{github}", directory: "sub" }})', 'acme/tools/world', '^0.2.0', 'github.pins')
         self.assertEqual(told(brief=True), ['p:acme/tools/world@0.2.1 from github.com/acme/tools'])
@@ -293,7 +297,7 @@ class Six(unittest.TestCase):
         self.cli('pin', 'six.pins', env=env)
         self.assertEqual(result(build(env=env)[0], 'acme/tools/listed@1.0.0').read_text(), 'listed')
         # Its recipe is one project's, and what it compiles is another's.
-        shutil.rmtree(self.out / 'actions')
+        shutil.rmtree(self.shared / 'actions')
         self.assertEqual(told(), [f'p:acme/tools/listed@1.0.0 from {origin}/listed, {origin}/file'])
 
         def local(*members):
@@ -310,7 +314,7 @@ class Six(unittest.TestCase):
         write('Here(Recipes.all)', 'wrapped', '1.0.0')
         self.plan.write_text(self.plan.read_text().replace('Package.build(all, "wrapped"))', f'Package.build(all, "wrapped")).with_origins(["{origin}"])'))
         self.assertEqual(told(), [f'p:wrapped@1.0.0 from {origin}/one, {origin}/two'])
-        shutil.rmtree(self.out / 'actions')
+        shutil.rmtree(self.shared / 'actions')
         events = [json.loads(line) for line in self.cli('build', '--json', env=env, brief=True).splitlines()]
         wrapped, = (e['id'] for e in events if e.get('name') == '//p:wrapped@1.0.0')
         self.assertEqual([e.get('text') for e in events if e['event'] == 'notice' or e['event'] == 'started' and e['id'] == wrapped],
@@ -438,6 +442,9 @@ class Six(unittest.TestCase):
             """)
         offer = {'from': f'{host}/acme/tools/six', 'github': 7, 'workflow': 'acme/six/.github/workflows/publish.yml', 'ref': 'refs/heads/main'}
         theirs = self.work / 'theirs'
+        # The publisher is someone else, with a store of their own.
+        their_cache = self.user_cache(self.work / 'their-cache')
+        by_them = env | {'XDG_CACHE_HOME': str(self.work / 'their-cache')}
 
         def tools(**changes):
             files = {'Recipes.roc': f'import pf.Recipe\n\nRecipes := [].{{\n\tall : Str -> List(Recipe)\n\tall = |_| [{package("app", "lib")}, {package("lib")}]\n}}\n',
@@ -459,16 +466,34 @@ class Six(unittest.TestCase):
         wrapper.parent.mkdir()
         wrapper.write_text(f'#!/bin/bash\n[[ "$*" != *--hostname* ]] || exit 1\nexec {shutil.which("bwrap")} "$@"\n')
         wrapper.chmod(0o755)
-        self.assertIn('HostNameNotFixed', self.cli('export', 'layout', code=1, env=env | {'PATH': f'{wrapper.parent}:{os.environ["PATH"]}'}, cwd=theirs))
-        self.assertIn('has no public results yet', self.cli('export', 'layout', env=env, cwd=theirs))
-        log = self.cli('build', env=env, cwd=theirs)
+        self.assertIn('HostNameNotFixed', self.cli('export', 'layout', code=1, env=by_them | {'PATH': f'{wrapper.parent}:{os.environ["PATH"]}'}, cwd=theirs))
+        self.assertIn('has no public results yet', self.cli('export', 'layout', env=by_them, cwd=theirs))
+        log = self.cli('build', env=by_them, cwd=theirs)
         original = made(log, 'app@1.0.0', theirs)
         commits = ['a' * 64, *(c * 40 for c in 'bcdef0')]
         publish(theirs / 'layout', commits[0])
         # Publishing again elsewhere keeps the bytes that readers may have.
-        shutil.rmtree(theirs / '.out')
-        self.assertNotRegex(self.cli('export', 'again', env=env, cwd=theirs), 'building //(p|mine|tree)')
+        # That holds even where another workspace made its own.
+        def forget():
+            shutil.rmtree(theirs / '.out')
+            for name in ('actions', 'store'):
+                shutil.rmtree(their_cache / name)
+
+        forget()
+        self.assertNotEqual(made(self.cli('build', env=by_them, cwd=theirs), 'app@1.0.0', theirs), original)
+        self.assertNotRegex(self.cli('export', 'again', env=by_them, cwd=theirs), 'building //(p|mine|tree)')
         self.assertEqual((theirs / 'layout/index.json').read_text(), (theirs / 'again/index.json').read_text())
+        # What this repository published counts for no other, which never said yes.
+        forget()
+        self.cli('export', 'more', env=by_them, cwd=theirs)
+        name = lambda digest: digest.removeprefix('sha256:')
+        manifest = json.loads((theirs / 'more/index.json').read_text())['manifests'][0]['digest']
+        config = json.loads((theirs / 'more/blobs/sha256' / name(json.loads((theirs / 'more/blobs/sha256' / name(manifest)).read_text())['config']['digest'])).read_text())
+        published = {action['key'] for action in config['actions']}
+        self.assertEqual(len(published), 4)
+        self.assertEqual({path.name for path in (theirs / '.out/actions').iterdir()}, published)
+        self.assertFalse(published & {path.name for path in (their_cache / 'actions').iterdir()})
+        self.assertEqual(made(self.cli('build', env=by_them, cwd=theirs), 'app@1.0.0', theirs), original)
 
         def use(commit, salt='1', **changes):
             data = io.BytesIO()
@@ -479,14 +504,14 @@ class Six(unittest.TestCase):
                     tar.addfile(info, io.BytesIO(text.encode()))
             url = f'https://codeload.github.com/acme/tools/tar.gz/{commit}'
             digest = hashlib.sha256(data.getvalue()).hexdigest()
-            (self.out / 'sources').mkdir(exist_ok=True)
-            (self.out / 'sources' / digest).write_bytes(data.getvalue())
+            (self.shared / 'sources').mkdir(exist_ok=True)
+            (self.shared / 'sources' / digest).write_bytes(data.getvalue())
             (self.work / 'six.pins').write_text(f'{digest} {url}\n')
             self.plan.write_text(plan.replace('PLATFORM', 'platform/main.roc').replace('SOURCE', f'Project({{ namespace: "acme", url: "{url}", directory: "" }})').replace('NAME', 'acme/app').replace('PINS', 'six.pins').replace('SALT', salt))
 
         def fresh():
-            for name in ('actions', 'store', 'published'):
-                shutil.rmtree(self.out / name, ignore_errors=True)
+            for place in (self.shared / 'actions', self.shared / 'store', self.out / 'published'):
+                shutil.rmtree(place, ignore_errors=True)
 
         def refuses(*texts, **options):
             log = self.cli('build', code=1, env=env, **options)
@@ -516,7 +541,7 @@ class Six(unittest.TestCase):
         self.assertNotIn('compiling', log)
         self.assertEqual(made(log, 'acme/app@1.0.0', self.work), original)
         self.assertIn('/token?service=' + host + '&scope=repository:acme/tools/six:pull', requests)
-        tool = next(self.out.glob('store/*/result/tool'))
+        tool = next(self.shared.glob('store/*/result/tool'))
         self.assertTrue(os.access(tool, os.X_OK))
         self.assertEqual((settings / 'six/publishers').read_text(), 'trust github.com/acme/tools 7 acme/six/.github/workflows/publish.yml refs/heads/main\n')
         # A no drops them again, and nothing is asked of the network twice.
@@ -551,6 +576,21 @@ class Six(unittest.TestCase):
         def vouch(digest, commit, **claims):
             holder = push(json.dumps({'config': {'digest': digest}, 'layers': [{'digest': push(attest(digest.removeprefix('sha256:'), commit=commit, **claims))}]}).encode())
             registry[digest.replace(':', '-')] = json.dumps({'manifests': [{'digest': holder, 'artifactType': 'application/vnd.dev.sigstore.bundle.v0.3+json'}]}).encode()
+
+        # A record cannot give a stored tree another's digest, on which later keys
+        # would depend.
+        real = json.loads((theirs / 'layout/index.json').read_text())['manifests'][0]['digest']
+        false = json.loads(registry[json.loads(registry[real])['config']['digest']])
+        tree, = (output for action in false['actions'] for output in action['outputs'] if output.get('tree'))
+        self.assertTrue((their_cache / 'store' / tree['entry'] / 't').is_dir())
+        tree['tree'] = 'f' * 64
+        digest = push(json.dumps({'config': {'mediaType': 'application/vnd.six.snapshot.v1+json', 'digest': push(json.dumps(false).encode())}, 'layers': []}).encode())
+        vouch(digest, commits[0])
+        latest, registry[f'latest-{platform}'] = registry[f'latest-{platform}'], registry[digest]
+        shutil.rmtree(theirs / '.out')
+        tools()
+        self.assertIn('its record names a tree that is not the one it stores', self.cli('export', 'false', env=by_them, cwd=theirs, code=1))
+        registry[f'latest-{platform}'] = latest
 
         vouch(manifest, commits[1])
         registry[f'{commits[1]}-{platform}'] = registry[manifest]
@@ -675,21 +715,21 @@ fi
 
     def test_download_limit(self):
         # Downloads that wait for an action take none of its slots.
-        def stalled():
+        def stalled(data):
             for _ in range(200):
-                if (self.out / 'actions').exists() and any((self.out / 'actions').iterdir()):
-                    return b'data'
+                if (self.shared / 'actions').exists() and any((self.shared / 'actions').iterdir()):
+                    return data
                 time.sleep(0.05)
             return b'no action ran'
 
-        _, env, base, _ = self.https({f'/{i}': stalled for i in range(4)})
+        _, env, base, _ = self.https({f'/{i}': lambda i=i: stalled(str(i).encode()) for i in range(4)})
         self.plan.write_text(textwrap.dedent("""\
             app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
             import pf.Plan
 
-            fetch = |i| Build.fetch({ name: "//data-${i}", group: "all", url: "BASE/${i}", digest: Sha256("DIGEST"), unpack: File })
+            fetch = |i| Build.fetch({ name: "//data-${i}", group: "all", url: "BASE/${i}", digest: Sha256(Dict.from_list([DIGESTS]).get(i) ?? ""), unpack: File })
 
             plan : Plan
             plan = {
@@ -701,7 +741,7 @@ fi
                     output: "text",
                 }))],
             }
-            """).replace('BASE', base).replace('DIGEST', hashlib.sha256(b'data').hexdigest()))
+            """).replace('BASE', base).replace('DIGESTS', ', '.join(f'("{i}", "{hashlib.sha256(str(i).encode()).hexdigest()}")' for i in range(4))))
         log = self.cli('build', 'all', '--json', env=env | {'SIX_JOBS': '1', 'SIX_DOWNLOADS': '2'}, brief=True)
         events = [json.loads(line) for line in log.splitlines()]
         self.assertEqual((events[1]['jobs'], events[1]['downloads']), (1, 2))
@@ -749,7 +789,7 @@ fi
             """))
         env = dict(os.environ, SIX_JOBS='1')
         for brief in (True, False):
-            shutil.rmtree(self.out / 'actions', ignore_errors=True)
+            shutil.rmtree(self.shared / 'actions', ignore_errors=True)
             log = self.cli('build', 'all', env=env, code=1, brief=brief)
             for number in ('first', 'second', 'third', 'fourth'):
                 self.assertEqual(len(re.findall(f'^.*{number} reason$', log, re.M)), 1, log)
@@ -761,7 +801,7 @@ fi
                 'failed broken: BuildFailed', 'failed also-broken: BuildFailed', 'failed part: BuildFailed',
                 'skipped user: needs broken', 'skipped top: needs broken', 'skipped chosen-user: needs part', 'six: BuildFailed'])
         # With one slot, nothing starts after the first failure.
-        for path in (self.out / 'actions').iterdir():
+        for path in (self.shared / 'actions').iterdir():
             path.unlink()
         log = self.cli('build', 'all', '--fail-fast', env=env, code=1)
         self.assertIn('first reason', log)
@@ -812,7 +852,7 @@ fi
                 while not self.sock.exists():
                     time.sleep(0.01)
             for path in ('actions', 'sources'):
-                shutil.rmtree(self.out / path, ignore_errors=True)
+                shutil.rmtree(self.shared / path, ignore_errors=True)
             events = build('top')
             self.assertEqual([events[0]['event'], events[0]['version'], events[1]['event'], events[-1]['event']], ['begin', 1, 'ready', 'done'])
             tasks = {e['name']: e for e in events if e['event'] == 'task'}
@@ -859,7 +899,7 @@ fi
             today = int(time.time() // 86400)
             times.write_text(json.dumps([{'name': '//slow', 'day': today, 'ms': [9000, 1, 2, 3, 4, 700, 800, 900, 950, 960]},
                                          {'name': '//old', 'day': today - 91, 'ms': [1]}, {'name': '//kept', 'day': today - 80, 'ms': [1]}]))
-            shutil.rmtree(self.out / 'actions')
+            shutil.rmtree(self.shared / 'actions')
             self.assertEqual([e['expected_ms'] for e in build('top') if e.get('name') == '//slow'], [800])
             kept = {entry['name']: entry['ms'] for entry in json.loads(times.read_text())}
             self.assertEqual((kept['//slow'][:-1], len(kept['//slow'])), ([1, 2, 3, 4, 700, 800, 900, 950, 960], 10))
@@ -910,8 +950,7 @@ fi
         self.assertEqual(len(lines), 5)
         for line in lines:
             digest, name = line.split()
-            artifact, = self.out.glob(f'store/*/{name}')
-            self.assertEqual(hashlib.sha256(artifact.read_bytes()).hexdigest(), digest, name)
+            self.assertEqual(hashlib.sha256((self.work / 'result' / name).read_bytes()).hexdigest(), digest, name)
         warm = subprocess.check_output([self.out / 'six', 'build', 'self', '-v'], cwd=self.work, timeout=30)
         self.assertEqual(warm.count(b'cache hit //six:'), 5)
 
@@ -1082,14 +1121,15 @@ fi
         self.cli('build', cwd=repo, env=env)
         log, = (repo / '.out/work').glob('*.log')
         self.assertEqual(log.read_text(), 'output\n')
-        for name in (f'work/{log.name}', 'configure.log', 'plan.json', 'graph.bin', 'executor.lock', 'locks', 'store', 'work', ''):
+        for name in (f'work/{log.name}', 'configure.log', 'plan.json', 'graph.bin', 'executor.lock', 'locks', 'actions', 'work', ''):
             shutil.rmtree(repo / '.out')
             victim = repo.parent / 'victim'
-            directory = name in ('locks', 'store', 'work', '')
+            directory = name in ('locks', 'actions', 'work', '')
             victim.mkdir() if directory else victim.write_text('kept')
             link = repo / '.out' / name
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(victim)
+            shutil.rmtree(store.parents[1] / 'actions', ignore_errors=True)
             text = self.cli('build', cwd=repo, env=env, code=0 if name.startswith('work/') else 1)
             if not name.startswith('work/'):
                 self.assertIn('LinkedOutputDirectory', text)
@@ -1133,46 +1173,48 @@ fi
             self.assertEqual(text.read_text(), 'honest\n', log)
             return log
 
+        (repo / 'plan.roc').write_text(first)
+        self.cli('build', cwd=repo, env=env)
+        record, = (store.parents[1] / 'actions').iterdir()
+        honest = record.read_text()
         (repo / 'plan.roc').write_text(both)
-        (repo / '.gitignore').write_text('.out/\n')
+        (repo / '.gitignore').write_text('.out/\nresult\n')
         git('init', '-q')
         git('add', '.')
         git('commit', '-qm', 'honest')
         user = repo.parent / 'user'
         git('clone', '-q', repo, user)
-        build(user)
         log = build(user)
         self.assertIn('cache hit //first', log)
         self.assertNotIn('dropped', log)
 
-        # The first action's record names a file outside the workspace.
-        (repo / 'plan.roc').write_text(first)
-        self.cli('build', cwd=repo, env=env)
-        (repo / 'plan.roc').write_text(both)
-        record, = (repo / '.out/actions').iterdir()
-        record.write_text('[{"name":"text","entry":"../../../secret"}]')
+        # The first action's record names a file outside the store.
+        forged = repo / '.out/actions' / record.name
+        forged.parent.mkdir()
+        forged.write_text('[{"name":"text","entry":"../../../secret"}]')
 
         # An .out that came with the files, with a real mark of this user's Six.
         (repo / '.out/roc-cache/planted').touch()
         copy = repo.parent / 'copy'
-        shutil.copytree(repo, copy, ignore=shutil.ignore_patterns('.git'))
+        shutil.copytree(repo, copy, symlinks=True, ignore=shutil.ignore_patterns('.git'))
         self.assertIn('Six did not make this .out', build(copy))
         self.assertFalse((copy / '.out/roc-cache/planted').exists())
         self.assertIn('cache hit //first', build(copy))
 
         # One that came in a clone, and one that a commit brings to Six's own.
         (repo / '.out/owner').unlink(missing_ok=True)
-        git('add', '-f', '.out/actions', '.out/store')
+        git('add', '-f', '.out/actions')
         git('commit', '-qm', 'forged')
         clone = repo.parent / 'clone'
         git('clone', '-q', repo, clone)
         git('pull', '-q', '--ff-only', cwd=user)
-        self.assertEqual((user / '.out/actions' / record.name).read_text(), record.read_text())
+        self.assertEqual((user / '.out/actions' / record.name).read_text(), forged.read_text())
         for workspace in (clone, user):
             self.assertIn('Git tracks files in .out', build(workspace))
         git('rm', '-rq', '--cached', '.out', cwd=user)
         build(user)
-        self.assertIn('cache hit //first', build(user))
+        self.assertNotIn('dropped', build(user))
+        self.assertEqual(record.read_text(), honest)
 
     def test_untrusted_imports(self):
         # A plan reads the workspace's files, but none outside it.
@@ -1246,11 +1288,11 @@ fi
         for served in (False, True):
             if served:
                 self.serve()
-                shutil.rmtree(self.out / 'actions')
+                shutil.rmtree(self.shared / 'actions')
             log = build()
-            self.assertRegex(log, r'\A  app:generate  \d+\.\d s\n  app:server  \d+\.\d s\n✓ app:server\n    \S+/six-demo\n2 run, 0 cached, \d+\.\d s\n\Z')
+            self.assertRegex(log, r'\A  app:generate  \d+\.\d s\n  app:server  \d+\.\d s\n✓ app:server\n    result/six-demo\n2 run, 0 cached, \d+\.\d s\n\Z')
             self.assertTrue((self.work / log.splitlines()[3].strip()).is_file())
-            self.assertRegex(build(), r'\A✓ app:server\n    \S+\n0 run, 2 cached, \d+\.\d s\n\Z')
+            self.assertRegex(build(), r'\A✓ app:server\n    result/six-demo\n0 run, 2 cached, \d+\.\d s\n\Z')
             # A failure shows the log of the step that failed, and no other.
             log = build('probe', code=1)
             self.assertIn('undeclared input was unavailable', log)
@@ -1260,7 +1302,7 @@ fi
             groups = self.cli()
             self.assertIn('runtime   //app:server\n', groups)
             self.assertNotIn('/0', groups)
-        self.assertRegex(build('crates'), r'(?m)^✓ cargo:app\n    \S+/app$')
+        self.assertRegex(build('crates'), r'(?m)^✓ cargo:app\n    result/app$')
         self.plan.write_text(self.plan.read_text() + '\nbroken = 1 + "x"\n')
         self.assertIn('type mismatch', build(code=1).lower())
 
@@ -1337,31 +1379,178 @@ fi
                 plan = { outputs: [TASKS] }
                 """).replace('TASKS', tasks))
 
-        entries = lambda: sorted(path.name for path in (self.out / 'store').iterdir())
+        build = lambda: self.cli('build', '--no-link')
+        entries = lambda: sorted(path.name for path in (self.shared / 'store').iterdir())
         ran = lambda log: re.findall(r'^building (\S+)', log, re.M)
         plan('make("//a", "echo same > /tmp/out/text;").and_then(|built| use("//use", built))')
-        self.assertEqual(ran(self.cli('build')), ['//a', '//use'])
+        self.assertEqual(ran(build()), ['//a', '//use'])
         first = entries()
         self.assertEqual(len(first), 3)
 
         # Names of tasks are not part of a key.
         plan('make("//b", "echo same > /tmp/out/text;").and_then(|built| use("//other", built))')
-        self.assertEqual(ran(self.cli('build')), [])
+        self.assertEqual(ran(build()), [])
 
         # Another action with the same outputs shares them, and what follows does not run.
         plan('make("//b", "echo sa > text; echo same > /tmp/out/text;").and_then(|built| use("//other", built))')
-        self.assertEqual(ran(self.cli('build')), ['//b'])
+        self.assertEqual(ran(build()), ['//b'])
         self.assertEqual(entries(), first)
 
         # Only a different output adds an entry, whatever else the action made.
         plan('make("//b", "echo new > /tmp/out/text;")')
-        self.assertEqual(ran(self.cli('build')), ['//b'])
+        self.assertEqual(ran(build()), ['//b'])
         self.assertEqual(len(entries()), 4)
 
         # An action whose outputs are gone runs again.
-        shutil.rmtree(self.out / 'store')
-        self.assertEqual(ran(self.cli('build')), ['//b'])
+        shutil.rmtree(self.shared / 'store')
+        self.assertEqual(ran(build()), ['//b'])
         self.assertEqual(len(entries()), 2)
+
+    def workspace(self, name, tasks):
+        """A workspace with tasks of (name, group, script, outputs)."""
+        repo = self.work / name
+        (repo / '.out').mkdir(parents=True)
+        listed = ', '.join(f'sh("{task}", "{group}", "{script}", [{", ".join(outputs)}])' for task, group, script, outputs in tasks)
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            sh = |name, group, script, outputs| Build.task(name, group, Run({
+                toolchain: "node.lock", argv: ["/bin/sh", "-ec", "cd /tmp/out; ${script}"], env: [{ name: "PATH", value: "/bin" }], inputs: [], outputs,
+            }))
+
+            plan : Plan
+            plan = { outputs: [TASKS] }
+            """).replace('TASKS', listed))
+        return repo
+
+    def test_shared_store(self):
+        text = 'Build.output("text", "text")'
+        ran = lambda log: re.findall(r'^building (\S+)', log, re.M)
+        slow = ('//slow', 'runtime', 'sleep 2; cat /proc/sys/kernel/random/uuid > text', [text])
+
+        def together(*repos, **options):
+            builds = [subprocess.Popen([SIX, 'build', '-v'], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **options) for repo in repos]
+            logs = [build.communicate(timeout=180)[0] for build in builds]
+            self.assertEqual([build.returncode for build in builds], [0] * len(builds), logs)
+            return logs
+
+        # Two workspaces that need one action at once run it once.
+        one, two = (self.workspace(name, [slow]) for name in ('one', 'two'))
+        self.assertEqual(len(ran(''.join(together(one, two)))), 1)
+        self.assertEqual((one / 'result').readlink(), (two / 'result').readlink())
+        # Later ones find the result, whatever they call it.
+        other = self.workspace('other', [('//renamed', *slow[1:])])
+        self.assertEqual(ran(self.cli('build', cwd=other)), [])
+        # So does a checkout that gets back only the user cache.
+        shutil.copytree(self.shared, self.work / 'restored/six', symlinks=True)
+        fresh = self.workspace('fresh', [slow])
+        self.assertEqual(ran(self.cli('build', cwd=fresh, env=dict(os.environ, XDG_CACHE_HOME=str(self.work / 'restored')))), [])
+        self.assertEqual((fresh / 'result/text').read_text(), (one / 'result/text').read_text())
+        self.assertTrue(str((fresh / 'result').readlink()).startswith(str(self.work / 'restored')))
+
+        # Other actions do not disturb each other, even if their outputs are the same.
+        tree = 'Build.tree("tree", "tree")'
+        many = lambda who: [(f'//{who}{i}', 'runtime', f'mkdir -p tree/d; echo {who}{i} > text; for j in 1 2 3 4 5 6 7 8 9; do echo {i} > tree/d/$j; done', [text, tree]) for i in range(12)]
+        logs = together(self.workspace('left', many('left')), self.workspace('right', many('right')))
+        self.assertEqual([len(ran(log)) for log in logs], [12, 12])
+        for who, log in zip(('left', 'right'), logs):
+            made = dict(re.findall(r'^artifact //(\w+)/text: (.*)$', log, re.M))
+            trees = dict(re.findall(r'^artifact //(\w+)/tree: (.*)$', log, re.M))
+            for i in range(12):
+                self.assertEqual(Path(made[f'{who}{i}']).read_text(), f'{who}{i}\n')
+                self.assertEqual([(Path(trees[f'{who}{i}']) / 'd' / str(j)).read_text() for j in range(1, 10)], [f'{i}\n'] * 9)
+        self.assertEqual(list((self.shared / 'work').iterdir()), [])
+
+        # The workspace and the user cache can be on two file systems.
+        if Path('/dev/shm').is_dir() and os.stat('/dev/shm').st_dev != os.stat(self.work).st_dev:
+            with tempfile.TemporaryDirectory(dir='/dev/shm') as place:
+                self.user_cache(Path(place) / 'cache')
+                env = dict(os.environ, XDG_CACHE_HOME=f'{place}/cache')
+                log = self.cli('build', cwd=self.workspace('across', many('across')), env=env)
+                self.assertEqual(len(ran(log)), 12)
+
+    def test_result_link(self):
+        text, mark = 'Build.output("text", "text")', 'Build.output("mark", "mark")'
+        nested = 'Build.output("bin/tool", "tool")'
+        repo = self.workspace('repo', [
+            ('//one', 'runtime', 'echo one > text', [text]),
+            ('//two', 'two', 'echo two > text; echo mark > mark; echo tool > tool', [text, mark, nested]),
+            ('//left', 'clash', 'echo left > text; echo mark > mark', [text, mark]),
+            ('//right', 'clash', 'echo right > text', [text]),
+            ('//same', 'same', 'echo one > text', [text]),
+            ('//again', 'same', 'true; echo one > text', [text]),
+            ('//broken', 'broken', 'exit 1', [text]),
+        ])
+        link, store = repo / 'result', str(self.shared / 'store')
+        build = lambda *args, **options: self.cli('build', *args, cwd=repo, brief=True, **options)
+        shown = lambda: {str(path.relative_to(link)): path.read_text() for path in link.rglob('*') if path.is_file()}
+
+        self.assertRegex(build(), r'\n    result/text\n')
+        self.assertEqual(shown(), {'text': 'one\n'})
+        self.assertRegex(build('two', '--no-link'), rf'\n    {re.escape(store)}/\w+/text\n')
+        self.assertEqual(shown(), {'text': 'one\n'})
+        self.assertRegex(build('two'), r'\n    result/text\n    result/mark\n    result/bin/tool\n')
+        self.assertEqual(shown(), {'text': 'two\n', 'mark': 'mark\n', 'bin/tool': 'tool\n'})
+        self.assertTrue(str(link.readlink()).startswith(store))
+        # A cleanup of the store can find every link.
+        self.assertEqual([path.read_text() for path in (self.shared / 'roots').iterdir()], [str(link)])
+        # Nothing replaces it but another build with outputs.
+        build('broken', code=1)
+        self.assertEqual(shown()['text'], 'two\n')
+
+        # Outputs that share a name are left out, unless they are the same.
+        log = build('clash')
+        self.assertRegex(log, rf'not in result:\n  left  {re.escape(store)}/\w+/text\n  right  {re.escape(store)}/\w+/text\n')
+        self.assertEqual(shown(), {'mark': 'mark\n'})
+        self.assertNotIn('same name', build('same'))
+        self.assertEqual(shown(), {'text': 'one\n'})
+        events = [json.loads(line) for line in build('two', '--json').splitlines()]
+        self.assertEqual({entry['name']: entry['path'] for entry in events[-1]['links']},
+                         {name: f'result/{name}' for name in ('text', 'mark', 'bin/tool')})
+
+        # What Six did not make stays, and the build still passes.
+        link.unlink()
+        for kind in ('file', 'directory', 'link'):
+            if kind == 'file':
+                link.write_text('mine')
+            elif kind == 'directory':
+                link.mkdir()
+            else:
+                (repo / 'elsewhere').mkdir()
+                link.symlink_to('elsewhere')
+            before = link.lstat()
+            self.assertRegex(build(), rf'left that alone(?s:.*)\n    {re.escape(store)}/\w+/text\n')
+            self.assertEqual((link.lstat().st_ino, link.lstat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+            link.rmdir() if kind == 'directory' else link.unlink()
+        self.assertEqual(list((repo / 'elsewhere').iterdir()), [])
+
+        # Another project's `result` is not part of a source that holds it.
+        build()
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            plan : Plan
+            plan = { outputs: [Build.task("//list", "list", Capture({
+                toolchain: "node.lock", argv: ["/bin/ls", "in"], env: [], inputs: [Build.source("repo/sub", "in")], output: "text",
+            }))] }
+            """))
+        sub = repo / 'sub'
+        sub.mkdir()
+        (sub / 'kept').symlink_to('dangling')
+        (sub / 'result').symlink_to(link.readlink())
+        self.cli('build', 'list')
+        self.assertEqual((self.work / 'result/text').read_text(), 'kept\n')
+        (sub / 'result').unlink()
+        self.assertIn('cache hit //list', self.cli('build', 'list'))
+        (sub / 'result').symlink_to('dangling')
+        self.cli('build', 'list')
+        self.assertEqual((self.work / 'result/text').read_text(), 'kept\nresult\n')
 
     def test_same_identity(self):
         # An action sees nothing of who builds it, or where.
@@ -1387,9 +1576,11 @@ fi
         for umask in (0o077, 0o002):
             shutil.rmtree(self.out)
             self.out.mkdir()
+            for name in ('actions', 'store'):
+                shutil.rmtree(self.shared / name, ignore_errors=True)
             log = subprocess.run([SIX, 'build', 'who', '-v'], cwd=self.work, umask=umask, capture_output=True, text=True, timeout=180)
             self.assertEqual(log.returncode, 0, log.stdout + log.stderr)
-            built, = (self.out / 'store').glob('*/text')
+            built, = (self.shared / 'store').glob('*/text')
             self.assertEqual(built.read_text().split(), ['1000', '1000', host, '0022', '644', '755'])
         # The caller's umask still keeps others out.
         shutil.rmtree(self.out)
@@ -1412,7 +1603,7 @@ fi
         self.assertIn('cache hit //app:docs', self.cli('build', 'docs'))
         (self.work / 'demo/src/main.rs').write_text('fn main() { println!("wrong"); }\n')
         self.assertIn('unexpected demo output', self.cli('build', 'test', code=1))
-        self.assertEqual(list((self.out / 'store').glob('*/test.txt')), [report])
+        self.assertEqual(list((self.shared / 'store').glob('*/test.txt')), [report])
         log = self.cli('build', 'docs')
         changed = self.work / log.split('artifact //app:docs/README.md: ')[1].splitlines()[0]
         self.assertIn('    wrong', changed.read_text())
@@ -1439,12 +1630,12 @@ fi
         curl.write_text('#!/bin/sh\nexit 7\n')
         curl.chmod(0o755)
         offline = dict(os.environ, PATH=f"{curl.parent}:{os.environ['PATH']}")
-        shutil.rmtree(self.out / 'store')
+        shutil.rmtree(self.shared / 'store')
         log = self.cli('build', 'crates', env=offline)
         self.assertIn('cache hit //crates.io:itoa@1.0.5', log)
         self.assertEqual(crates(log, 'building'), ['app', 'formal', 'itoa', 'words'])
         self.assertEqual(run(self.cli('build', 'crates', env=offline)), 'Good evening, Six! (3 letters)\n')
-        shutil.rmtree(self.out / 'sources')
+        shutil.rmtree(self.shared / 'sources')
         self.assertIn('SourceFetchFailed', self.cli('build', 'crates', env=offline, code=1))
 
         # An unselected crate changes Cargo's input but not its plan.
@@ -3105,13 +3296,13 @@ fi
         for group in ('undeclared', 'prefix', 'widen'):
             self.assertIn('UndeclaredOrigin', self.cli('build', group, env=env, code=1))
         self.assertEqual(len(requests), 2)
-        for corrupt in self.out.glob(f'sources/{pin("/data.txt")}'):
+        for corrupt in self.shared.glob(f'sources/{pin("/data.txt")}'):
             corrupt.write_bytes(b'corrupt')
         self.assertIn('fetched //file', self.cli('build', 'chosen', env=env))
-        shutil.rmtree(self.out / 'sources')
+        shutil.rmtree(self.shared / 'sources')
         for group, reason in [('wrong', 'SourceChecksumMismatch'), ('redirect', 'SourceFetchFailed')]:
             self.assertIn(reason, self.cli('build', group, env=env, code=1))
-        self.assertEqual(list((self.out / 'sources').iterdir()), [])
+        self.assertEqual(list((self.shared / 'sources').iterdir()), [])
 
         # An archive can neither write outside its tree nor add links to it.
         good = pin('/kit.tgz')
@@ -3125,7 +3316,7 @@ fi
             self.plan.write_text(self.plan.read_text().replace(good, pin('/kit.tgz')))
             good = pin('/kit.tgz')
             self.assertIn(reason, self.cli('build', 'use', env=env, code=1))
-            self.assertFalse((self.out / f'sources/{good}-1').exists())
+            self.assertFalse((self.shared / f'sources/{good}-1').exists())
 
     def test_private_downloads(self):
         # Git's login for a host goes with each request, and Six asks Git once.
@@ -3171,7 +3362,7 @@ fi
         self.assertNotIn(password, log)
         self.assertEqual((asked.read_text(), len(requests)), ('get\n', 2))
         # Without a login, it fails instead of asking for one.
-        shutil.rmtree(self.out / 'sources')
+        shutil.rmtree(self.shared / 'sources')
         config.write_text('')
         # Events say why, and curl prints nothing beside them.
         log = self.cli('build', 'file', '--json', env=env, code=1, brief=True)
@@ -3396,13 +3587,11 @@ exec {shutil.which('bwrap')} "$@"
         self.plan.write_text(original.replace('outputs: [Build.output("message", "message.txt")',
             'outputs: [Build.output("message", "message.txt"), Build.output("missing", "absent")'))
         self.assertIn('FileNotFound', self.cli('build', 'internal', code=1))
-        self.assertEqual(list((self.out / 'store').iterdir()), [])
-        pending = self.out / 'store/.pending'
-        pending.mkdir()
-        (pending / 'partial').touch()
+        self.assertFalse((self.shared / 'store').exists())
+        self.assertEqual(list((self.shared / 'work').iterdir()), [])
         self.plan.write_text(original)
         self.cli('build', 'internal')
-        entry, = (self.out / 'store').iterdir()
+        entry, = (self.shared / 'store').iterdir()
         self.assertEqual([p.name for p in entry.iterdir()], ['message'])
 
     def test_stalled_and_incompatible_clients(self):

@@ -1,4 +1,4 @@
-//! Downloads pinned by digest: verified, cached in `.out/sources`, and
+//! Downloads pinned by digest: verified, kept in `sources` in the user cache, and
 //! optionally unpacked.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,9 +16,6 @@ pub fn within(origin: Str, url: Str) bool {
 
 /// `six pin` records one download at a time.
 var pinning: std.Io.Mutex = .init;
-
-/// Unpacking shares one staging directory, and pins may share an archive.
-var unpacking: std.Io.Mutex = .init;
 
 /// Android's NDK is 689 MiB.
 const max_bytes = 1024 * 1024 * 1024;
@@ -57,13 +54,13 @@ pub const Download = struct {
     }
 
     pub fn cachePath(self: Download, a: Allocator) !Str {
-        return std.fmt.allocPrint(a, ".out/sources/{s}", .{try self.key(a)});
+        return engine.inCache(a, "sources/{s}", .{try self.key(a)});
     }
 
     /// What recipes mount at `path`: the file, or the tree unpacked from it.
     pub fn sourcePath(self: Download, a: Allocator) !Str {
         if (self.unpack == null) return self.cachePath(a);
-        return std.fmt.allocPrint(a, ".out/sources/{s}-{d}", .{ try self.key(a), self.strip orelse 0 });
+        return engine.inCache(a, "sources/{s}-{d}", .{ try self.key(a), self.strip orelse 0 });
     }
 
     /// Names the verified bytes, and the unpacked tree derived from them.
@@ -75,10 +72,9 @@ pub const Download = struct {
 
     /// Unpacks the verified archive into a fresh tree, then renames it into
     /// place. Only directories and regular files with checked relative paths
-    /// are created; links and special entries fail.
+    /// are created; links and special entries fail. The caller holds the
+    /// archive's lock.
     fn extract(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
-        unpacking.lockUncancelable(io);
-        defer unpacking.unlock(io);
         const cwd = std.Io.Dir.cwd();
         const tree = try self.sourcePath(a);
         // `<tree>.exec` lists the entries that had the execute bit, which a
@@ -86,7 +82,7 @@ pub const Download = struct {
         const modes = try std.fmt.allocPrint(a, "{s}.exec", .{tree});
         if (cwd.access(io, modes, .{})) |_| return else |_| try cwd.deleteTree(io, tree);
         var exec_list: std.ArrayList(u8) = .empty;
-        const tmp = ".out/sources/.unpacking";
+        const tmp = try std.fmt.allocPrint(a, "{s}.part", .{tree});
         try cwd.deleteTree(io, tmp);
         defer cwd.deleteTree(io, tmp) catch {};
         try cwd.createDirPath(io, tmp);
@@ -186,10 +182,13 @@ pub const Download = struct {
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(self.path);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.indexOfScalar(u8, self.url, 0) != null) return error.InvalidSourceUrl;
-        _ = try self.key(a);
+        const id = try self.key(a);
         if (self.unpack) |format| if (!std.mem.eql(u8, format, "tar.gz")) return error.UnsupportedArchive;
         if (self.unpack == null and self.strip != null) return error.StripWithoutUnpack;
         const dest = try self.cachePath(a);
+        // Another workspace may be fetching the same bytes.
+        const lock = try engine.lockCache(io, a, id);
+        defer lock.close(io);
         if (self.verify(io, dest)) |_| {
             if (self.unpack != null) try self.extract(io, a, log);
             return false;
@@ -198,9 +197,7 @@ pub const Download = struct {
             error.SourceChecksumMismatch => {}, // replaced below
             else => return err,
         }
-        // Different downloads may run at once, even of the same bytes.
-        const id = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, self.url), try self.sourcePath(a));
-        const tmp = try std.fmt.allocPrint(a, ".out/sources/.partial-{x}", .{id});
+        const tmp = try std.fmt.allocPrint(a, "{s}.partial", .{dest});
         defer cwd.deleteFile(io, tmp) catch {};
         try log.print("fetching {s}: {s}\n", .{ self.path, dest });
         try log.flush();
@@ -219,7 +216,10 @@ pub const Download = struct {
         const cwd = std.Io.Dir.cwd();
         try engine.checkPath(file);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.findAny(u8, self.url, "\x00\n ") != null) return error.InvalidSourceUrl;
-        const tmp = try std.fmt.allocPrint(a, ".out/sources/.pinning-{x}", .{std.hash.Wyhash.hash(0, self.url)});
+        const id = try std.fmt.allocPrint(a, "pinning-{x}", .{std.hash.Wyhash.hash(0, self.url)});
+        const lock = try engine.lockCache(io, a, id);
+        defer lock.close(io);
+        const tmp = try engine.inCache(a, "sources/{s}", .{id});
         defer cwd.deleteFile(io, tmp) catch {};
         job.start(io);
         try self.transfer(io, a, log, tmp);
@@ -255,7 +255,7 @@ pub const Download = struct {
     /// even for a public file, so then asks without one.
     fn transfer(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, tmp: Str) !void {
         const cwd = std.Io.Dir.cwd();
-        try cwd.createDirPath(io, ".out/sources");
+        try cwd.createDirPath(io, std.fs.path.dirname(tmp).?);
         try cwd.deleteTree(io, tmp);
         const host = loginHost(self.url);
         if (host) |name| if (try login(io, a, name)) |user| switch (try self.attempt(io, a, log, tmp, user)) {

@@ -3,7 +3,7 @@
 Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
 The same plan builds [local packages](Recipes.roc) that discover dependencies at build time.
 Use it on a local filesystem with Linux user namespaces, `flock`, and atomic
-directory rename. The executor and server share a store.
+directory rename. All your repositories share [one store](#all-repositories-share-one-store).
 
 **On Linux and in WSL2, a repository's plan and tools run only in a sandbox.** Windows
 itself has none, so there a plan can read any file that you can and send it to a server.
@@ -48,9 +48,17 @@ If it built one thing, it also prints where the outputs are:
 ```text
 $ six build
 ✓ app:server
-    .out/store/481b6fe6fb9c…/six-demo
+    result/six-demo
 0 run, 2 cached, 0.1 s
 ```
+
+As in Nix, `result` is a link beside `plan.roc` that leads into the store. It is always a
+directory, which holds each output of the group by name. If two outputs have the same
+name but not the same contents, Six leaves both out and prints where they are in the
+store. A build that fails or has no outputs leaves `result` alone, and so do `six ci` and
+`six build --no-link`. If there is a `result` that Six did not make, Six keeps it, says
+so and prints the paths in the store. On Windows, `result` is a directory junction, and
+only a group with one output gets it.
 
 If an action fails, its log follows, and Six still finishes everything that does not
 need its result. The build ends with what failed and what never ran:
@@ -92,14 +100,14 @@ bash prototype/run.sh install          # copies .out/six to ~/.local/bin/six
 bash prototype/run.sh install /usr/local/bin
 ```
 
-Then write a `plan.roc` at the root of the repository, add `.out/` to
-`.gitignore`, and run `six build`. [Any repository can have a
+Then write a `plan.roc` at the root of the repository, add `.out/` and
+`result` to `.gitignore`, and run `six build`. [Any repository can have a
 plan](#any-repository-can-have-a-plan) covers what a plan names.
 
 A fresh clone needs only the installed `six`. The first build that needs a
 toolchain lock assembles it from its pinned, checksummed archives in
-`${XDG_CACHE_HOME:-~/.cache}/six`. Later clones reuse the cached tree, and
-identical sources produce the same action keys in every clone.
+`${XDG_CACHE_HOME:-~/.cache}/six`. Later clones reuse that tree and every result there,
+since identical sources produce the same action keys in every clone.
 
 Run Six from the directory that holds `plan.roc` or any directory below it. Six
 walks up to the nearest one, stopping at a Git or `.out` boundary.
@@ -287,7 +295,7 @@ that directory. A native action that keeps a directory's links fails with
 
 ## Build on Windows with WSL2
 
-With `SIX_WINDOWS_ACTIONS=wsl`, `six.exe` keeps the store and cache on Windows
+With `SIX_WINDOWS_ACTIONS=wsl`, `six.exe` keeps the store in `%LOCALAPPDATA%\six`
 and downloads with Windows' own curl. On a cache miss it runs the action inside
 bubblewrap in the default WSL2 distribution, with no unsandboxed fallback. The
 server requires Linux.
@@ -323,8 +331,8 @@ From PowerShell in `prototype/`, run:
 The check builds a [Roc plan](examples/windows/plan.roc) in a temporary
 workspace, checks the cache hits and runs the program. With `wsl` it does so in
 WSL2, followed by a [pnpm plan](examples/windows/pnpm.roc), and without it,
-natively. Keep the WSL toolchains in place and use one host per workspace: the
-Windows and Linux store locks are independent.
+natively. Keep the WSL toolchains in place and use one host per workspace: Windows and
+Linux do not see each other's lock on `.out`, and each has a store of its own.
 
 ## The seed builds a sandboxed copy of six
 
@@ -529,7 +537,7 @@ itoa = Build.fetch({
 
 The digest is `Sha256` or `Sha512` in hexadecimal, or `Integrity` in npm's
 `sha512-` form. It is the same download that package manifests declare, with the same cache in
-`.out/sources` and the same unpacking rules. A cached file is checked again on
+`sources` in the user cache and the same unpacking rules. A cached file is checked again on
 each build and needs no network, even when the action store is empty. Actions
 mount it read-only and key on its digest, not its URL. It does not count toward
 the 64 MiB input limit. A wrong digest fails with `SourceChecksumMismatch`.
@@ -954,7 +962,8 @@ public once by hand. Until then, readers find nothing.
 
 Readers get what the plan's packages make for its `target`, on x86-64 Linux. They must
 use the same version of Six, or one that gives the same action keys. Each run starts
-from the last results, and a commit keeps its first ones. If several pushes wait, GitHub
+from the last results, and a commit keeps its first ones. Six keeps the record of those
+in the repository's `.out`, so they never stand in for another repository's own. If several pushes wait, GitHub
 builds only the newest, and the commits between have no results.
 
 `six export DIR [GROUP]` is the part that writes the results, as an [OCI image
@@ -1098,7 +1107,7 @@ one-shot build waits for it, and `six serve` refuses to start while it is held.
 The kernel releases the lock when its holder dies, so after a crash the next
 `six build` can proceed. `six serve` replaces any stale socket.
 
-The server creates the Unix socket with mode 0600 and checks the `SXR7`
+The server creates the Unix socket with mode 0600 and checks the `SXR8`
 protocol version. Each incoming request and each outgoing frame has a two-second
 transfer deadline. Groups are limited to 4 KiB and plans to 16 MiB. The server
 handles one request at a time. A running compiler or action has no wall-clock
@@ -1120,7 +1129,7 @@ $ six build --json
 {"time_ms":61,"event":"started","id":0}
 {"time_ms":412,"event":"output","id":0,"text":"   Compiling generator v0.1.0\n"}
 …
-{"time_ms":9120,"event":"done","ran":2,"cached":0,"results":[{"id":1,"parts":[1]}]}
+{"time_ms":9120,"event":"done","ran":2,"cached":0,"results":[{"id":1,"parts":[1]}],"links":[{"name":"six-demo","path":"result/six-demo"}]}
 ```
 
 [`events.zig`](events.zig) describes each event and the order that they come in. Match
@@ -1160,8 +1169,7 @@ eight by default. Set `SIX_JOBS` to a number from 1 through 256 to override
 that limit. Downloads have a limit of their own, 16 or `SIX_DOWNLOADS`, so a slow one
 does not hold up a compiler. For a persistent executor, set both when starting `six serve` and
 check them with `six status`. Each action has separate input snapshots
-and logs. The executor prints each log on completion
-and serializes publication. For each action, bubblewrap mounts the pinned toolchain tree
+and logs. The executor prints each log on completion. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
 runs the declared command. Every action sees user and group 1000, the host name
@@ -1170,13 +1178,28 @@ call filter forbids setting the host name, so actions there see the container's.
 a miss the executor mounts private, writable copies of the bytes it hashed, so tools
 may write beside their sources, and gives the action fresh output space.
 
-The store is content-addressed. Six stages the named outputs in
-`.out/store/.pending`, hashes each one, syncs it, and renames it to
-`.out/store/<digest>/<name>`, where the digest covers the output's name, bytes and
-execute bits. Then it writes `.out/actions/<key>`, which lists the outputs that the
-action made. Actions that make the same output share one copy. A failed collection
-publishes nothing. The next publication clears abandoned staging. If an output is
-missing from the store, the action that made it runs again.
+### All repositories share one store
+
+The store is in Six's user cache, `${XDG_CACHE_HOME:-~/.cache}/six`, or
+`%LOCALAPPDATA%\six` on Windows. An action that any of your repositories has run is a
+cache hit in all of them. The cache holds everything that a fresh checkout needs, so CI
+can save and restore that directory alone.
+
+The store is content-addressed. Six stages an action's named outputs in `work`, hashes
+each one, syncs it, and renames it to `store/<digest>/<name>`, where the digest covers the
+output's name, bytes and execute bits. Then it writes `actions/<key>`, which lists the
+outputs that the action made. Actions that make the same output share one copy. A failed
+collection publishes nothing. If an output is missing from the store, the action that made
+it runs again.
+
+Any number of builds can use the store at once. Six holds a file lock for each action that
+it runs, so a second build that needs the same action waits and takes the result. The
+first result for a key stays. Scratch space is in the cache too, so your repositories can
+be on another file system.
+
+Nothing deletes from the store yet, so it grows. You can delete the whole cache while no
+build runs, and Six then builds everything again. `roots` lists each `result` link that
+Six made, for a cleanup that keeps what they need.
 
 The key covers what the tool can see: its command, environment, input paths and
 their bytes, declared outputs, toolchain lockfile and a versioned execution policy. It
@@ -1250,32 +1273,37 @@ uses the `tar`, `gzip`, `xz`, `zstd` and Bash in `/usr` or `/bin`.
 Six refuses to build if `.out`, or a file or directory that it writes there, is a link,
 which could lead to a file such as `.git/config`.
 
-Six reuses results only from an `.out` that it made itself, because a repository could
-forge them and so show its actions files from outside the workspace. It marks its own
+Six uses no results that come with a repository, which could forge them. The store is in
+the user cache, and a sandboxed plan or action cannot write to it. An `.out` still holds
+what only its own workspace may use: Roc's cache, the analyzed graph, and the records of
+published results. Six uses those only from an `.out` that it made itself. It marks its own
 `.out` with the file `owner`, and records that file's inode and change time in the user
 cache, which no copy of the file shares. In any other `.out` it deletes `actions`,
-`store`, `sources`, `roc-cache` and `graph.bin`, says so, and builds everything again. This happens
+`published`, `roc-cache` and `graph.bin`, and says so. This happens
 once if an `.out` has no mark, if you copy or restore a workspace, or if you clear the
-user cache. Moving a workspace within a file system keeps its results.
+user cache.
 
 A commit could also change an `.out` that Six made. So while Git tracks any file there,
-each build starts over. Six cannot notice other programs that change `.out`, so do not
+each build drops them. Six cannot notice other programs that change `.out`, so do not
 unpack an archive from someone else over a workspace.
 
 Native Windows has no sandbox. A plan there can run any program that its lock pins, with
 your rights. A file import can also read any file that you can, and the plan can put the
 text in a download's URL. This happens even if you only run `six` to list the groups.
-Set `SIX_WINDOWS_ACTIONS=wsl` to compile the plan and run its actions in WSL2's sandbox.
+An action there can also change the store, and so the results that your other
+repositories use. Set `SIX_WINDOWS_ACTIONS=wsl` to compile the plan and run its actions in
+WSL2's sandbox.
 
 The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
-non-deterministic tools still matter. Six trusts its own action store and the user
-cache; checked archive digests do not mean the assembled tree is re-audited
-on every run. Keep the cache outside every repository. There is no
+non-deterministic tools still matter. Six trusts the user cache, and does not hash a
+stored output or an unpacked toolchain again on later runs. So do not edit files through
+`result`: every repository would get the change. Restore a cache in CI only if trusted
+builds saved it. Keep the cache outside every repository. There is no
 scoped lockfile, remote execution, OS activation, or CI emitter. Sandboxing requires Linux and bubblewrap.
 
-Keep `.out` private. The advisory lock covers cooperating executors in one
-workspace. Do not share the store across workspaces or use this server as a
-multi-user service. The [GitHub Actions workflow](../.github/workflows/ci.yml)
+Keep `.out` and the user cache private. Their advisory locks cover cooperating executors
+of one user. Do not share the store between users or use this server as a multi-user
+service. The [GitHub Actions workflow](../.github/workflows/ci.yml)
 runs `bash prototype/check.sh` on GitHub; an Amp-only remote needs a separate
 CI runner to invoke the same command.

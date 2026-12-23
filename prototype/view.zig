@@ -60,7 +60,7 @@ pub const View = struct {
                     if (e.results.len == 1) for (e.results[0].parts) |id| {
                         const part = self.tasks.get(id).?;
                         if (e.results[0].parts.len > 1) try w.print("  {s}\n", .{part.name});
-                        for (part.outputs) |output| try w.print("    {s}\n", .{output.path});
+                        for (part.outputs) |output| try w.print("    {s}\n", .{e.shown(output.name, output.path)});
                     };
                     // `six ci` may find nothing to run.
                     if (e.results.len > 0) try w.print("{d} run, {d} cached, {d:.1} s\n", .{ e.ran, e.cached, seconds(timed.time_ms) });
