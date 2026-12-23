@@ -24,14 +24,20 @@ Plan := {
 }
 
 start : Ci.Workflow -> Build(Build.Built)
-start = |{ name: workflow, jobs, .. }| Build.all(jobs.map(|{ name, runs }| run("${workflow}/${name}", Build.all(runs)))).and_then(|built| Build.group("//${workflow}", workflow, built))
+start = |{ name: workflow, jobs, .. }| Build.all(jobs.map(|{ name, runs }| run("${workflow}/${name}", runs))).and_then(|built| Build.group("//${workflow}", workflow, built))
 
-## A job whose builds wait for data needs a target to choose them.
-run : Str, Build(List(Build.Built)) -> Build(Build.Built)
-run = |job, builds| match builds.state {
-	Waiting(_) => Build.target({ name: "//${job}", group: job, outputs: [] }, builds.and_then(|built| Build.group("//${job}:all", job, built)))
-	_ => builds.and_then(|built| Build.group("//${job}", job, built))
-}
+## A build that waits for data needs a target to choose its tasks. Each gets its
+## own, since two may choose different tasks of one name, as `cargo build` and
+## `cargo test` do for a crate that they compile with different features.
+run : Str, List(Build(Build.Built)) -> Build(Build.Built)
+run = |job, runs| Build.all(
+	runs.map_with_index(
+		|build, i| match build.state {
+			Waiting(_) => Build.target({ name: "//${job}/${i.to_str()}", group: job, outputs: [] }, build)
+			_ => build
+		},
+	),
+).and_then(|built| Build.group("//${job}", job, built))
 
 ## A group for each trigger, which `six ci` builds and `six` does not list.
 events : List(Ci.Workflow) -> List(Build(Build.Built))

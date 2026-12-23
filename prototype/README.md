@@ -452,8 +452,9 @@ NDK, a download of about 700 MB. Libraries for both CPUs share the macros and
 build scripts. These builds need Linux, because Six on Windows gives actions no
 file that large.
 
-`Cargo.test`, `Cargo.clippy` and `Cargo.format` check one package the way
-`cargo test`, `cargo clippy --all-targets` and `cargo fmt --check` do:
+`Cargo.format`, `Cargo.clippy`, `Cargo.build` and `Cargo.test` check one package the
+way `cargo fmt --check`, `cargo clippy --all-targets`, `cargo build` and `cargo test`
+do. `Cargo.ci_defaults` is a job of all four, named after the package:
 
 ```roc
 core = { name: "//core", root: "core", sources: ["src", "tests"], member: "core", features: [] }
@@ -461,14 +462,7 @@ core = { name: "//core", root: "core", sources: ["src", "tests"], member: "core"
 plan : Plan
 plan = {
 	workflows: [
-		Ci.workflow("ci", {
-			on: [Push("main"), PullRequest],
-			jobs: [
-				Ci.job("format", [Cargo.format(core)]),
-				Ci.job("clippy", [Cargo.clippy(core)]),
-				Ci.job("test", [Cargo.test(core)]),
-			],
-		}),
+		Ci.workflow("ci", { on: [Push("main"), PullRequest], jobs: [Cargo.ci_defaults(core)] }),
 	],
 }
 ```
@@ -478,8 +472,13 @@ package's steps, all of which see its `sources`, and leaves the dependencies
 cached. Clippy uses the libraries that the tests built. An action's `log` holds
 what its tool printed, which Six shows when the tool fails. Tests also get a
 loopback network and the certificate authorities in `toolchain.lock`. `Cargo.test`
-refuses the integration tests of a package that also has programs. Sources of path
-dependencies outside `root` start with `../`. [The plan for
+refuses the integration tests of a package that also has programs.
+
+Six finds the crates that `Cargo.toml` names as path dependencies, `[patch]` entries or
+workspace members, and those that they name in turn, so a plan need not list them. It
+does not find members that `Cargo.toml` gives as a pattern, such as `crates/*`; list
+those in `sources`. If `sources` names parts of a crate, the build sees only those.
+Paths outside `root` start with `../`. [The plan for
 loom-core](examples/repositories/loom-core/plan.roc) checks a crate with 450
 dependencies.
 

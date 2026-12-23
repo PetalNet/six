@@ -2129,8 +2129,8 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     return scheduler.outcome(graph.tasks.items, plan.tasks.len, group);
 }
 
-/// Whether a task is a part of another's choice, which `Build.choices` names
-/// after it with a number.
+/// Whether a task is a part of another's choice or of a CI job, which
+/// `Build.choices` and Plan.roc name after it with a number.
 fn isPart(tasks: []const Task, task: Task) bool {
     const slash = std.mem.findScalarLast(u8, task.name, '/') orelse return false;
     if (!task.chooses or slash + 1 == task.name.len) return false;
@@ -2468,6 +2468,8 @@ pub const Scheduler = struct {
         if (self.nodes[i].result) |result| {
             if (choices) return self.leaves(tasks, result, choices, found);
         } else if (tasks[i].action == null and tasks[i].fetch == null) {
+            // The parts of a CI job have only numbers for names.
+            if (!choices) for (self.nodes[i].deps) |dep| if (isPart(tasks, tasks[dep])) return found.put(self.allocator, i, {});
             for (self.nodes[i].deps) |dep| try self.leaves(tasks, dep, choices, found);
             return;
         }

@@ -1430,7 +1430,7 @@ fi
         self.assertNotIn('casual', first)
         warm = self.cli('build', 'crates')
         self.assertNotIn('building //', warm)
-        self.assertEqual(warm.count('cache hit '), 10)
+        self.assertEqual(warm.count('cache hit '), 12)
         self.assertEqual(run(warm), 'Good evening, Six! (3 letters)\n')
 
         # Without a network, the verified crate rebuilds everything else.
@@ -1795,10 +1795,12 @@ fi
                 edition = "2021"
                 [dependencies]
                 itoa = "1"
+                # Six finds this crate, and the one that it uses.
                 [dev-dependencies]
-                cases = { path = "../vendor/cases" }
+                cases = { version = "0.1", path = "../vendor/cases" } # not { path = "gone" }
                 """,
-            'Cargo.lock': 'version = 3\n\n[[package]]\nname = "cases"\nversion = "0.1.0"\n\n' + itoa +
+            'Cargo.lock': 'version = 3\n\n[[package]]\nname = "cases"\nversion = "0.1.0"\ndependencies = [\n "one",\n]\n\n' + itoa +
+                          '\n[[package]]\nname = "one"\nversion = "0.1.0"\n' +
                           '\n[[package]]\nname = "sum"\nversion = "0.1.0"\ndependencies = [\n "cases",\n "itoa",\n]\n',
             'src/lib.rs': """
                 /// ```
@@ -1827,8 +1829,10 @@ fi
                 }
                 """,
             'tests/file.txt': '42',
-            '../vendor/cases/Cargo.toml': '[package]\nname = "cases"\nversion = "0.1.0"\nedition = "2021"\n',
-            '../vendor/cases/src/lib.rs': 'pub const ONE: i32 = 1;\n',
+            '../vendor/cases/Cargo.toml': '[package]\nname = "cases"\nversion = "0.1.0"\nedition = "2021"\n[dependencies.one]\npath = "../one"\n',
+            '../vendor/cases/src/lib.rs': 'pub use one::ONE;\n',
+            '../vendor/one/Cargo.toml': '[package]\nname = "one"\nversion = "0.1.0"\nedition = "2021"\n',
+            '../vendor/one/src/lib.rs': 'pub const ONE: i32 = 1;\n',
         }.items():
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(textwrap.dedent(text).lstrip('\n'))
@@ -1837,14 +1841,18 @@ fi
 
             import pf.Build
             import pf.Cargo
+            import pf.Ci
             import pf.Plan
 
-            sum = { name: "//sum", root: "pkg", sources: ["src", "examples", "tests", "../vendor/cases"], member: "sum", features: [] }
+            sum = { name: "//sum", root: "pkg", sources: ["src", "examples", "tests"], member: "sum", features: [] }
 
             check = |group, build| Build.target({ name: "//${group}", group, outputs: [] }, build)
 
             plan : Plan
-            plan = { outputs: [check("test", Cargo.test(sum)), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum))] }
+            plan = {
+                outputs: [check("test", Cargo.test(sum)), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum))],
+                workflows: [Ci.workflow("ci", { on: [], jobs: [Cargo.ci_defaults(sum)] })],
+            }
             """))
         ran = lambda log: sorted(re.findall('building //cargo:sum@0.1.0/(\\S+)', log))
         log = self.cli('build', 'test')
@@ -1855,7 +1863,9 @@ fi
         # Lints use the libraries that the tests built, and no others.
         self.assertEqual(ran(self.cli('build', 'clippy')), ['clippy', 'example/hello/clippy', 'test/lib/sum/clippy', 'test/test/file/clippy'])
         self.cli('build', 'format')
-        for group in ['test', 'clippy', 'format']:
+        # The job of all checks only has the library's own build left to do.
+        self.assertEqual(ran(self.cli('build', 'ci/sum')), [])
+        for group in ['test', 'clippy', 'format', 'ci']:
             self.assertNotIn('building //', self.cli('build', group))
 
         (root / 'tests/file.txt').write_text('43')
@@ -3301,6 +3311,9 @@ exec {shutil.which('bwrap')} "$@"
             # A job can wait for data that another task builds.
             chosen = echo("data", "x").and_then(|built| Build.read(built, "text", |text| Ok(text.trim()))).and_then(|text| echo("from-${text}", "x"))
 
+            # Another build of the job can give that name to a different task.
+            other = echo("data", "x").and_then(|built| Build.read(built, "text", |text| Ok(text.trim()))).and_then(|text| Build.group("//t:from-${text}", "x", [{ producer: "//t:data" }]))
+
             plan : Plan
             plan = {
                 FIELDS
@@ -3308,7 +3321,7 @@ exec {shutil.which('bwrap')} "$@"
             """)
         write = lambda *fields: self.plan.write_text(plan.replace('FIELDS', ', '.join(fields)))
         ran = lambda *args: sorted(re.findall(r'^(?:building|cache hit) //t:([\w-]+)', self.cli('build', *args), re.M))
-        ci = 'Ci.workflow("ci", { on: [Push("main"), PullRequest], jobs: [Ci.job("lint", [echo("lint", "x")]), Ci.job("test", [chosen, site])] })'
+        ci = 'Ci.workflow("ci", { on: [Push("main"), PullRequest], jobs: [Ci.job("lint", [echo("lint", "x")]), Ci.job("test", [chosen, other, site])] })'
         nightly = 'Ci.workflow("nightly", { on: [Schedule("0 6 * * *"), Push("main")], jobs: [Ci.job("lint", [echo("slow-lint", "x")])] })'
         write('outputs: [site]', f'workflows: [{ci}, {nightly}]')
         self.assertEqual(ran(), ['site'])

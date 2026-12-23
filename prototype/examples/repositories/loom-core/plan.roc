@@ -1,29 +1,25 @@
-# Checks https://github.com/PetalNet/loom-core at b956f8e, as its CI
+# Checks https://github.com/PetalNet/loom-core at 4cc49e1, as its CI
 # does for Rust and for Dart lints. Copy this to its root.
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
 import pf.Cargo
+import pf.Ci
 import pf.Plan
 import pf.Pub
 
-vendored = ["vendor/ruma-client-api", "vendor/ruma-identifiers-validation"]
+# The core shares its directory with the bridge and a Flutter package.
+crate = |name, member| { name, root: "", sources: ["core/Cargo.toml", "core/src", "core/examples"], member, features: [] }
 
-core = { name: "//core", root: "core", sources: ["src", "examples"].concat(vendored), member: "loom-core", features: [] }
+core = crate("//core", "loom-core")
 
-bridge = {
-	name: "//bridge",
-	root: "app/rust",
-	sources: ["src"].concat(["Cargo.toml", "src"].concat(vendored).map(|path| "../../core/${path}")),
-	member: "rust_lib_loom_spike",
-	features: [],
-}
+bridge = crate("//bridge", "rust_lib_loom_spike")
 
 dart = Pub.workspace({
 	name: "//dart",
 	root: "",
 	sdk: Pub.flutter({ version: "3.50.1", sha256: "4ad17fc8462fbcef2ba19ff4a78c0a16b7147fde1add8578e267ea62cdb92678" }),
-	sources: ["contacts", "app", "ui", "tool/openbubbles_private"],
+	sources: ["contacts", "core", "ui", "tool"],
 	plugins: [{ name: "flutter_hooks_lint_plugin", version: "0.8.1", sha256: "3894bc327a1d891a2fd6f8e250c5d332ec09ac7ed017939f24a121a10997d618" }],
 })
 
@@ -49,18 +45,20 @@ android = |name, cpu| Build.target(
 	}).and_then(|graph| Cargo.compile(graph.root)),
 )
 
-check = |name, build| Build.target({ name: "//rust:${name}", group: "rust", outputs: [] }, build)
-
 plan : Plan
 plan = {
-	outputs: [
-		check("core-format", Cargo.format(core)),
-		check("core-clippy", Cargo.clippy(core)),
-		check("core-test", Cargo.test(core)),
-		check("bridge-format", Cargo.format(bridge)),
-		check("bridge-clippy", Cargo.clippy(bridge)),
-		Build.target({ name: "//lints", group: "dart", outputs: ["log"] }, analyze),
-		android("arm64", Arm64),
-		android("x64", X64),
+	outputs: [android("arm64", Arm64), android("x64", X64)],
+	workflows: [
+		Ci.workflow(
+			"ci",
+			{
+				on: [Push("main"), PullRequest],
+				jobs: [
+					Cargo.ci_defaults(core),
+					Ci.job("bridge", [Cargo.format(bridge), Cargo.clippy(bridge)]),
+					Ci.job("dart", [analyze]),
+				],
+			},
+		),
 	],
 }

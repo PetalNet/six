@@ -1,4 +1,5 @@
 import Build
+import Ci
 
 ## Cargo's command, environment, and output conventions live here, not in apps.
 Cargo := [].{
@@ -25,8 +26,11 @@ Cargo := [].{
 		)
 	}
 
-	## What to build from a Cargo workspace. `sources` holds the member
-	## directories, or files within them. `name` prefixes the planning task.
+	## What to build from a Cargo workspace. Six finds the crates that
+	## Cargo.toml names by path, and those that they name in turn. `sources`
+	## adds the package's own files, members that Cargo.toml finds by pattern,
+	## and the only parts to use of a crate that holds more than its build
+	## needs. `name` prefixes the planning task.
 	Workspace : { name : Str, root : Str, sources : List(Str), member : Str, binary : Str, features : List(Str) }
 
 	## A step that Cargo plans: compiling a crate, or running a build script.
@@ -48,36 +52,48 @@ Cargo := [].{
 	## Cargo's plan for one binary or static library, `root`, and everything it links.
 	UnitGraph : { units : List(Unit), root : Unit }
 
-	## One member of a Cargo workspace, or a package on its own. `sources` holds
-	## the member directories, or files within them. For path dependencies that
-	## lie outside `root`, they start with `../`, as in Cargo.toml.
+	## One member of a Cargo workspace, or a package on its own, with `sources`
+	## as in `Workspace`. Those outside `root` start with `../`.
 	Member : { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str) }
+
+	## A CI job, named after the member, that checks its format, runs Clippy,
+	## builds it and tests it.
+	ci_defaults : Member -> Ci.Job
+	ci_defaults = |member| Ci.job(member.member, [format(member), clippy(member), build(member), test(member)])
+
+	## Does what `cargo build` does for the member, without optimizing it.
+	build : Member -> Build(Build.Built)
+	build = |member| located(whole(member), |placed| plan_units(placed, "${member.name}:build", ["build"], []))
+		.and_then(|graph| Build.all(graph.roots.map(|root| root.check)))
+		.and_then(|built| Build.group("${member.name}:build", "cargo", built))
 
 	## Does what `cargo test` does for the member: builds its libraries and
 	## examples, then runs its unit, integration and documentation tests.
 	## Each crate and each test program is a cached action. A test sees the
 	## member's `sources` and no network but its own loopback.
 	test : Member -> Build(Build.Built)
-	test = |member| plan_units(whole(member), "${member.name}:test", ["test"], [])
+	test = |member| located(whole(member), |placed| plan_units(placed, "${member.name}:test", ["test"], []))
 		.and_then(|graph| Build.all(graph.roots.map(|root| root.check)))
 		.and_then(|checks| Build.group("${member.name}:test", "cargo", checks))
 
 	## Does what `cargo clippy --all-targets` does for the member, on the
 	## libraries that `test` builds. Only lints at the level `deny` fail.
 	clippy : Member -> Build(Build.Built)
-	clippy = |member| plan_units(whole(member), "${member.name}:clippy", all_targets, [])
-		.and_then(
-			|graph| lint_levels(whole(member)).and_then(
+	clippy = |member| located(
+		whole(member),
+		|placed| plan_units(placed, "${member.name}:clippy", all_targets, []).and_then(
+			|graph| lint_levels(placed).and_then(
 				|levels| Build.all(graph.members.map(|{ directory, lint, .. }| lint(levels.get(directory) ?? []))),
 			),
-		)
+		),
+	)
 		.and_then(|checks| Build.group("${member.name}:clippy", "cargo", checks))
 
 	## Runs `cargo fmt --check` for the member.
 	format : Member -> Build(Build.Built)
-	format = |member| {
-		placed = whole(member)
-		Build.task(
+	format = |member| located(
+		whole(member),
+		|placed| Build.task(
 			"${member.name}:format",
 			"cargo",
 			Run({
@@ -87,18 +103,18 @@ Cargo := [].{
 				inputs: manifests(placed),
 				outputs: [Build.output("log", "log")],
 			}),
-		)
-	}
+		),
+	)
 
 	## Asks Cargo how it would build the workspace's binary, after downloading
 	## the crates.io packages that Cargo.lock pins.
 	unit_graph : Workspace -> Build(UnitGraph)
-	unit_graph = |workspace| plan_units(place(workspace), workspace.name, ["build", "--release"], ["--bin", workspace.binary]).and_then(only_root)
+	unit_graph = |workspace| located(workspace, |placed| plan_units(placed, workspace.name, ["build", "--release"], ["--bin", workspace.binary])).and_then(only_root)
 
 	## Like `unit_graph`, but for the member's library, which must have the crate
 	## type `staticlib`. Programs in other languages can link the result.
 	library_graph : { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str) } -> Build(UnitGraph)
-	library_graph = |{ name, root, sources, member, features }| plan_units(whole({ name, root, sources, member, features }), name, ["build", "--release"], ["--lib"]).and_then(only_root)
+	library_graph = |{ name, root, sources, member, features }| located(whole({ name, root, sources, member, features }), |placed| plan_units(placed, name, ["build", "--release"], ["--lib"])).and_then(only_root)
 
 	## Like `library_graph`, but for the member's shared library on Android,
 	## which must have the crate type `cdylib`. `api` is the oldest Android API
@@ -107,8 +123,10 @@ Cargo := [].{
 	android : { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str), cpu : [Arm64, X64], api : U16, ndk : { release : Str, sha256 : Str } } -> Build(UnitGraph)
 	android = |{ name, root, sources, member, features, cpu, api, ndk }| {
 		target = Android({ cpu, api, ndk })
-		placed = whole({ name, root, sources, member, features })
-		plan_units({ ..placed, target }, "${name}:${triple_of(target)}", ["build", "--release", "--target", triple_of(target)], ["--lib"]).and_then(only_root)
+		located(
+			whole({ name, root, sources, member, features }),
+			|placed| plan_units({ ..placed, target }, "${name}:${triple_of(target)}", ["build", "--release", "--target", triple_of(target)], ["--lib"]),
+		).and_then(only_root)
 	}
 
 	## Performs a unit and what it needs, each as a cached action.
@@ -131,8 +149,102 @@ Placed : { name : Str, root : Str, directory : Str, sources : List(Str), member 
 ## What the crates run on, unlike the scripts and macros that build them.
 Target : [Host, Android({ cpu : [Arm64, X64], api : U16, ndk : { release : Str, sha256 : Str } })]
 
-whole : Cargo.Member -> Placed
-whole = |{ name, root, sources, member, features }| place({ name, root, sources, member, features, binary: "" })
+whole : Cargo.Member -> Cargo.Workspace
+whole = |{ name, root, sources, member, features }| { name, root, sources, member, features, binary: "" }
+
+## Adds the crates in this repository that the manifests lead to, then places
+## the workspace. A crate that `sources` names any part of stays as it is there.
+located : Cargo.Workspace, (Placed -> Build(a)) -> Build(a)
+located = |workspace, next| {
+	top = normal(workspace.root)
+	listed = workspace.sources.map(|path| normal(under(top, path)))
+	crates_beneath([top], []).and_then(
+		|directories| {
+			missing = directories.drop_if(|path| within(path, top) or listed.any(|other| within(path, other) or within(other, path)))
+			outermost = missing.drop_if(|path| missing.any(|other| other != path and within(other, path)))
+			next(place({ ..workspace, root: top, sources: workspace.sources.concat(outermost.map(|path| relative(top, path))) }))
+		},
+	).with_origins([crates_io, rust_dist, android_dist])
+}
+
+## The directories of the crates in `next`, and of all that their manifests name.
+crates_beneath : List(Str), List(Str) -> Build(List(Str))
+crates_beneath = |next, known| match next.find_first(|path| path == ".." or path.starts_with("../")) {
+	Ok(path) => Build.fail("Cargo needs the crate at ${path}, which is outside the repository")
+	Err(_) if next.is_empty() => Build.ready(known)
+	Err(_) => Build.all(next.map(|directory| Build.read_source(under(directory, "Cargo.toml"), |text| Ok(local_crates(text).map(|path| normal(under(directory, path))))))).and_then(
+		|lists| {
+			seen = known.concat(next)
+			more = lists.join().fold([], |new, path| if (seen.contains(path) or new.contains(path)) new else new.append(path))
+			crates_beneath(more, seen)
+		},
+	)
+}
+
+## The directories that a Cargo.toml names, relative to its own: dependencies
+## and patches with a `path`, and workspace members, except by pattern.
+local_crates : Str -> List(Str)
+local_crates = |manifest| {
+	lines = manifest.replace_each("'", "\"").split_on("\n").map(|line| (line.split_first("#").map_ok(|{ before, .. }| before) ?? line).trim())
+	{ paths, workspace, .. } = lines.fold(
+		{ section: "", paths: [], workspace: "" },
+		|state, line| if line.starts_with("[") and line.ends_with("]") {
+			{ ..state, section: line }
+		} else if state.section == "[workspace]" {
+			{ ..state, workspace: "${state.workspace}\n${line}" }
+		} else if state.section.contains("dependencies") or state.section.starts_with("[patch") {
+			{ ..state, paths: state.paths.concat(path_values(line)) }
+		} else {
+			state
+		},
+	)
+	listed = match workspace.split_first("\nmembers") {
+		Ok({ after, .. }) => quoted_in(after.split_first("]").map_ok(|{ before, .. }| before) ?? "")
+		Err(_) => []
+	}
+	paths.concat(listed.drop_if(|path| ["*", "?", "["].any(|sign| path.contains(sign))))
+}
+
+## The value of each key `path` in a line, such as `a = { path = "../a" }`.
+path_values : Str -> List(Str)
+path_values = |line| {
+	parts = line.split_on("\"")
+	parts.map_with_index(
+		|part, i| {
+			key = part.trim().drop_suffix("=").trim()
+			word = ["{", ",", "."].fold(key, |text, sign| text.replace_each(sign, " ")).split_on(" ").last() ?? ""
+			if (i % 2 == 0 and part.trim().ends_with("=") and word == "path") [parts.get(i + 1) ?? ""] else []
+		},
+	).join()
+}
+
+## The strings in part of a manifest.
+quoted_in : Str -> List(Str)
+quoted_in = |text| text.split_on("\"").map_with_index(|part, i| if (i % 2 == 1) [part] else []).join()
+
+## A path without `.` and, except at its start, without `..`.
+normal : Str -> Str
+normal = |path| Str.join_with(
+	path.split_on("/").fold(
+		[],
+		|parts, part| if part == "" or part == "." {
+			parts
+		} else if part == ".." and !parts.is_empty() and parts.last() != Ok("..") {
+			parts.drop_last(1)
+		} else {
+			parts.append(part)
+		},
+	),
+	"/",
+)
+
+## The way from one directory of the repository to another.
+relative : Str, Str -> Str
+relative = |from, to| if within(from, to) {
+	if (from.is_empty()) to else to.drop_prefix("${from}/")
+} else {
+	"../${relative(Str.join_with(from.split_on("/").drop_last(1), "/"), to)}"
+}
 
 ## Moves `root` up until every source is under it.
 place : Cargo.Workspace -> Placed
@@ -192,7 +304,7 @@ plan_units = |workspace, name, verb, selection| Build.read_source(lockfile(works
 		}
 		_ => Build.fail("Cargo's plan is incomplete")
 	},
-).with_origins([crates_io, rust_dist, android_dist])
+)
 
 ## The conditions that rustc sets for a target.
 conditions : Target -> Build(Build.Built)
