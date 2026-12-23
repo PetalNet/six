@@ -36,7 +36,13 @@ cargo install --path prototype/demo --root /tmp/six-demo-install --offline
 (cd prototype && .out/six build runtime)
 ```
 
-A build prints each action that it runs and how long that took, then what it built.
+In a terminal, a build shows the steps that are running, each with its time and the last
+line that it printed, then what comes next and how much is left. A `+` after what is
+left means that the plan can still add steps. The build ends with a summary that names
+what failed. Windows, a terminal with `NO_COLOR` set and anything that is not a
+terminal get plain text instead.
+
+As plain text, a build prints each action that it runs and how long that took, then what it built.
 If it built one thing, it also prints where the outputs are:
 
 ```text

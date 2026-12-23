@@ -1,12 +1,14 @@
 """Exercise the installed executor against isolated workspaces and empty stores."""
 
 import base64
+import contextlib
 import hashlib
 import http.server
 import io
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import shutil
 import socket
@@ -920,6 +922,55 @@ fi
         self.assertRegex(build('crates'), r'(?m)^✓ cargo:app\n    \S+/app$')
         self.plan.write_text(self.plan.read_text() + '\nbroken = 1 + "x"\n')
         self.assertIn('type mismatch', build(code=1).lower())
+
+    def test_terminal(self):
+        # A terminal shows a step while it runs. Its output cannot move the cursor.
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            plan : Plan
+            plan = {
+                outputs: [
+                    Build.task("//slow", "all", Capture({
+                        toolchain: "node.lock",
+                        argv: ["/bin/sh", "-c", "printf 'half\\\\033[2Jway\\\\n'; sleep 1; echo reason; exit 1"],
+                        env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                        inputs: [],
+                        output: "text",
+                    })),
+                ],
+            }
+            """))
+
+        def build(**env):
+            base = {name: value for name, value in os.environ.items() if name != 'NO_COLOR'}
+            main, terminal = pty.openpty()
+            process = subprocess.Popen([SIX, 'build', 'all'], cwd=self.work, env=base | {'TERM': 'xterm'} | env, stdout=terminal, stderr=terminal)
+            os.close(terminal)
+            text = b''
+            # Linux reports the closed terminal as an error.
+            with contextlib.suppress(OSError):
+                while data := os.read(main, 65536):
+                    text += data
+            os.close(main)
+            self.assertEqual(process.wait(), 1)
+            return text.decode()
+
+        for served in (False, True):
+            if served:
+                self.serve()
+            text = build()
+            self.assertNotIn('\x1b[2J', text)
+            frames = [re.sub(r'\x1b\[[?\d;]*[a-zA-Z]', '', frame) for frame in text.split('\x1b[?2026h')]
+            self.assertTrue(any(re.search(r'slow +0\.\ds +halfway', frame) for frame in frames), text)
+            self.assertRegex(frames[-1], r'│ reason\r\n(?s:.*)✗ slow\r\nall failed in \d\.\ds  1 failed\r\n\Z')
+        for plain in ({'NO_COLOR': '1'}, {'TERM': 'dumb'}):
+            text = build(**plain)
+            self.assertNotIn('\x1b[?', text)
+            self.assertTrue(text.endswith('failed slow: BuildFailed\r\nsix: BuildFailed\r\n'), text)
 
     def test_content_addressed_store(self):
         def plan(tasks):

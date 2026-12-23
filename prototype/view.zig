@@ -1,6 +1,7 @@
 //! Shows a build's events to people.
 const std = @import("std");
 const events = @import("events.zig");
+const Live = @import("live.zig").Live;
 
 /// Windows consoles rarely show UTF-8.
 const tick = if (@import("builtin").os.tag == .windows) "ok" else "✓";
@@ -16,13 +17,13 @@ pub const View = struct {
     /// Holds what later events refer to. An event's own memory is short-lived.
     a: std.mem.Allocator,
     out: *std.Io.Writer,
+    /// Set in a terminal, where it draws the build instead.
+    live: ?Live = null,
     tasks: std.AutoArrayHashMapUnmanaged(u32, Task) = .empty,
     downloads: u32 = 0,
 
     pub fn handle(self: *View, timed: events.Timed) std.Io.Writer.Error!void {
-        self.show(timed) catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return error.WriteFailed,
-        };
+        (if (self.live) |*live| live.handle(timed) else self.show(timed)) catch return error.WriteFailed;
     }
 
     fn show(self: *View, timed: events.Timed) !void {

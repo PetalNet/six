@@ -10,6 +10,7 @@ const linux = std.os.linux;
 const engine = @import("engine.zig");
 const events = @import("events.zig");
 const View = @import("view.zig").View;
+const Live = @import("live.zig").Live;
 
 const arm = @import("builtin").cpu.arch == .aarch64;
 /// Whether a Windows host builds plans in WSL2, which `SIX_WINDOWS_ACTIONS` sets.
@@ -736,6 +737,13 @@ fn windowsActions(env: std.process.Environ) !bool {
     return error.InvalidWindowsActions;
 }
 
+/// Whether to draw a build as it runs. Windows consoles rarely show UTF-8.
+fn isInteractive(io: std.Io, env: std.process.Environ, file: std.Io.File) !bool {
+    if (windows or !try file.supportsAnsiEscapeCodes(io)) return false;
+    if (env.getPosix("NO_COLOR")) |value| if (value.len > 0) return false;
+    return !std.mem.eql(u8, env.getPosix("TERM") orelse "dumb", "dumb");
+}
+
 fn exists(io: std.Io, path: []const u8) !bool {
     _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
@@ -820,6 +828,8 @@ fn command(io: std.Io, gpa: std.mem.Allocator, given: []const [:0]const u8, env:
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var screen: Screen = .{ .json = json, .out = &stdout.interface, .view = .{ .a = arena.allocator(), .out = &stdout.interface } };
+    if (!json and try isInteractive(io, env, stdout.file)) screen.view.live = .init(arena.allocator(), io, stdout.file, &stdout.interface);
+    defer if (screen.view.live) |*live| live.stop();
     // A starting server holds the lock before it listens, and won't release
     // it until shutdown. Retry both paths instead of blocking on the lock.
     var waiting = false;

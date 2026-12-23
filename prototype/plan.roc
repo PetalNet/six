@@ -156,7 +156,7 @@ executor = host.and_then(
 		"executor",
 		["/zig", "build-exe", "executor.zig", "-femit-bin=/tmp/out/six"].concat(zig_flags),
 		platform_files.append(Build.artifact(library, "libhost.a", "platform/targets/x64musl/libhost.a")).concat(
-			sources(["executor.zig", "engine.zig", "download.zig", "events.zig", "times.zig", "view.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "toolchain.lock", "windows-x86_64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
+			sources(["executor.zig", "engine.zig", "download.zig", "events.zig", "times.zig", "view.zig", "live.zig", "provision.sh", "bootstrap.lock", "bootstrap-aarch64.lock", "toolchain.lock", "windows-x86_64.lock", "node.lock", "node-glibc.lock", "node-aarch64.lock", "node-glibc-aarch64.lock"]),
 		),
 		"six",
 	),
