@@ -114,7 +114,7 @@ sends everything but `.out` and the `result` links. Downloads use the logins of 
 machine, whose `SIX_JOBS` and `SIX_DOWNLOADS` also apply.
 
 The answers to [offers of prebuilt results](#download-prebuilt-results-instead) are the
-remote machine's own too. Yours are never sent, and `six trust` here does not change
+remote machine's own too. Yours are never sent, and answering here does not change
 them. A remote build never waits for an answer. It fails, and prints the command that
 answers on that machine.
 
@@ -122,15 +122,33 @@ The remote machine keeps the workspace in `~/.cache/six/remote`, and its results
 store there, so the next build on it reuses them. If you stop Six or lose the connection,
 the remote build stops too. The exit status is the build's, or 255 if `ssh` fails.
 
-Six copies the group's outputs to the store here and hashes them itself. It does not
-record their actions as done, so a build here still runs its own. If the group ends in a
-download, that stays on the remote machine, and Six prints it as `HOST:PATH`.
+Six copies the group's outputs to the store here and hashes them itself. A build here
+still runs its own actions, unless you trust the machine:
+
+```sh
+six trust ssh:builder@fast.example     # `six decline` takes it back
+```
+
+Write HOST as you give it to `--remote`. From then on, each build on that machine also
+brings back the outputs of every action that the store here lacks, and records them. All
+your repositories then reuse them as if the actions had run here. So trust a machine only
+if you trust everyone who can change files in that account.
+
+`six decline` keeps what is recorded already. A result that you have already stays. Six
+records nothing that [publishers](#download-prebuilt-results-instead) made, and nothing
+from a machine where it cannot set the host name that actions see, as in Docker by
+default. An action whose source directory holds ignored files still runs here, as those
+were not sent.
+
+If the group ends in a download, that stays on the remote machine, and Six prints it as
+`HOST:PATH`.
 
 With `--json`, a remote build prints the same [events](#builds-send-events) as one here,
 and what SSH says goes to standard error. `done` comes once the results are here. Only the
-outputs of tasks in its `results` are. Those of other tasks stay on the remote machine,
-although their events have paths in the store here too. If the connection drops during the build, `done` has an `error`. If the build
-never starts there, such as when SSH cannot connect, there are no events.
+outputs of tasks in its `results` are. Unless you trust the machine, those of other tasks
+stay there, although their events have paths in the store here too. If the connection
+drops during the build, `done` has an `error`. If the build never starts there, such as
+when SSH cannot connect, there are no events.
 
 `--remote` works while `six serve` is running and does not use it. It does not work on
 Windows.

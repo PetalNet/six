@@ -589,7 +589,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         }
         const outcome = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items, .remote = state.results != null });
         done.results = outcome.results;
-        if (state.results) |file| try remote.list(io, scratch, file, outcome.outputs);
+        if (state.results) |file| try remote.list(io, scratch, file, outcome);
         // `result` is for people, who start builds and not events.
         if (kind == .ci or options.no_link) return;
         var text: std.Io.Writer.Allocating = .init(scratch);
@@ -815,6 +815,7 @@ const usage =
     \\       six ci EVENT [OPTIONS]           build what an event starts:
     \\                                        push BRANCH, pull_request or schedule CRON
     \\       six trust | decline PUBLISHER    answer an offer of prebuilt results
+    \\       six trust | decline ssh:HOST     reuse all that --remote HOST builds, or not
     \\       six pin FILE [GROUP]             record the hashes that FILE lacks
     \\       six export DIR [GROUP]           write prebuilt results to publish
     \\       six serve | status | stop
@@ -929,6 +930,7 @@ fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, jso
     defer if (screen.view.live) |*live| live.stop();
     const sink: events.Sink = .{ .io = io, .start = .now(io, .awake), .context = &screen, .send = Screen.send };
     if (host) |machine| {
+        try prebuilt.openSettings(std.heap.page_allocator, env);
         try engine.openCache(io, std.heap.page_allocator, env);
         return remote.build(io, arena.allocator(), .{ .host = machine, .group = group, .verbose = options.verbose, .fail_fast = options.fail_fast, .no_link = options.no_link }, &stdout.interface, sink);
     }

@@ -1,11 +1,13 @@
 // `six build --remote HOST` runs a whole build on another Linux machine through
 // the user's own `ssh`. It sends the source and, if the machine lacks it, this
 // executable. Then it fetches the outputs that the group ends in, and stores them
-// here. It records no action as done, so later builds here still run their own.
+// here. From a host that the user trusts, it fetches the outputs of every action and
+// records those, so that later builds here need not run them.
 const std = @import("std");
 const builtin = @import("builtin");
 const engine = @import("engine.zig");
 const events = @import("events.zig");
+const prebuilt = @import("prebuilt.zig");
 
 const system = "Linux " ++ @tagName(builtin.cpu.arch);
 /// Starts the lines of the script that are for this process, since a login
@@ -17,7 +19,8 @@ const mark = "six-remote ";
 /// prints to, and then arguments for `six build`. Everything uses one connection, so
 /// SSH asks for a password once. Standard input carries Six, if wanted, and the
 /// source, and then stays open: if it closes, the client has gone, so everything
-/// here stops. The workspace and the store stay for the next build. No single quotes
+/// here stops. After the build comes a line, and what to send from the store, each
+/// with a final zero. The workspace and the store stay for the next build. No single quotes
 /// or backslashes, since login shells differ in how they read those.
 const script =
     \\set -eu
@@ -52,15 +55,15 @@ const script =
     \\shift 6
     \\SIX_RESULTS=../results "$six" build "$@" --no-link </dev/null >&"$to" 3<&- &
     \\build=$!
-    \\{ cat <&3; kill 0; } >/dev/null 2>&1 9>&- &
+    \\{ read -r go <&3 || kill 0; } >/dev/null 2>&1 9>&- &
     \\watch=$!
     \\code=0
     \\wait "$build" || code=$?
-    \\kill "$watch"
-    \\[ "$code" = 0 ] || exit "$code"
+    \\[ "$code" = 0 ] || { kill "$watch"; exit "$code"; }
     \\mkdir -p "$cache/store"
-    \\head -n 1 ../results
-    \\tail -n +2 ../results | tar -C "$cache/store" -cf - --mode=u+w --null -T -
+    \\cat ../results
+    \\wait "$watch"
+    \\exec tar -C "$cache/store" -cf - --mode=u+w --null -T - <&3
 ;
 
 pub const Request = struct {
@@ -90,18 +93,13 @@ pub fn build(io: std.Io, a: std.mem.Allocator, request: Request, out: *std.Io.Wr
     return code;
 }
 
-/// Writes the file that the script reads: a line for the client with the outputs,
-/// then their paths in the store, each with a final zero.
-pub fn list(io: std.Io, a: std.mem.Allocator, file: []const u8, outputs: []const engine.Named) !void {
-    var text: std.Io.Writer.Allocating = .init(a);
-    try text.writer.print(mark ++ "{f}\n", .{std.json.fmt(outputs, .{})});
-    var listed: std.StringHashMapUnmanaged(void) = .empty;
-    for (outputs) |one| {
-        // Several tasks can make the same output.
-        if ((try listed.getOrPut(a, one.output.entry)).found_existing) continue;
-        try text.writer.print("{s}/{s}\x00", .{ one.output.entry, one.output.name });
-    }
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = text.written() });
+/// What a remote build made. `actions` is as in `engine.Outcome`.
+const Made = struct { outputs: []const engine.Named, actions: ?[]const engine.Recorded };
+
+/// Writes the script's line about what the build made to `file`.
+pub fn list(io: std.Io, a: std.mem.Allocator, file: []const u8, outcome: engine.Outcome) !void {
+    const made: Made = .{ .outputs = outcome.outputs, .actions = outcome.actions };
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = try std.fmt.allocPrint(a, mark ++ "{f}\n", .{std.json.fmt(made, .{})}) });
 }
 
 /// Passes on the events of a remote build, but `done` only once its outputs are here.
@@ -167,8 +165,8 @@ const Relay = struct {
 
 fn transfer(io: std.Io, a: std.mem.Allocator, request: Request, log_out: *std.Io.Writer, relay: ?*Relay) !u8 {
     if (builtin.os.tag == .windows) return error.RemoteUnavailableOnWindows;
-    // SSH would read it as an option, which can run a command here.
-    if (request.host.len == 0 or request.host[0] == '-') return error.InvalidRemoteHost;
+    if (!prebuilt.isHost(request.host)) return error.InvalidRemoteHost;
+    const trusted = try prebuilt.trustsHost(io, a, request.host);
     const cwd = std.Io.Dir.cwd();
     const workspace = try workspaceName(io, a);
     try cwd.createDirPath(io, try engine.inCache(a, "locks", .{}));
@@ -220,12 +218,22 @@ fn transfer(io: std.Io, a: std.mem.Allocator, request: Request, log_out: *std.Io
     var read_buffer: [64 * 1024]u8 = undefined;
     var reader = ssh.stdout.?.readerStreaming(io, &read_buffer);
     const out = &reader.interface;
-    const wanted = try answer(a, out, null) orelse return stopped(io, &ssh);
+    const copy = try answer(a, out, null) orelse return stopped(io, &ssh);
     var write_buffer: [64 * 1024]u8 = undefined;
     var sender = ssh.stdin.?.writerStreaming(io, &write_buffer);
-    send(io, &sender.interface, if (std.mem.eql(u8, wanted, "need")) six else "", source) catch return stopped(io, &ssh);
-    const made = try answer(a, out, relay) orelse return stopped(io, &ssh);
-    const sent = try std.json.parseFromSliceLeaky([]const engine.Named, a, made, .{});
+    send(io, &sender.interface, if (std.mem.eql(u8, copy, "need")) six else "", source) catch return stopped(io, &ssh);
+    const line = try answer(a, out, relay) orelse return stopped(io, &ssh);
+    const made = std.json.parseFromSliceLeaky(Made, a, line, .{}) catch return error.RemoteResultsInvalid;
+    const actions = if (trusted) made.actions orelse &.{} else &.{};
+    var wanted: Wanted = .empty;
+    for (made.outputs) |one| try want(io, a, &wanted, one.output);
+    for (actions) |action| {
+        if (!isDigest(action.key)) return error.RemoteResultsInvalid;
+        for (action.outputs) |output| try want(io, a, &wanted, output);
+    }
+    order(&sender.interface, wanted) catch return stopped(io, &ssh);
+    ssh.stdin.?.close(io);
+    ssh.stdin = null;
 
     const results = try std.fs.path.join(a, &.{ work, "results" });
     try cwd.createDir(io, results, .default_dir);
@@ -241,33 +249,49 @@ fn transfer(io: std.Io, a: std.mem.Allocator, request: Request, log_out: *std.Io
     const code = try finish(io, &ssh);
     if (code != 0) return code;
 
-    try store(io, a, results, sent);
+    try store(io, a, results, wanted);
+    for (actions) |action| try engine.adopt(io, a, action);
     var text: std.Io.Writer.Allocating = .init(a);
-    const links = if (request.no_link) &.{} else try engine.linkResult(io, a, &text.writer, sent);
+    if (trusted and made.actions == null)
+        try text.writer.print("{s} cannot set the host name that actions see, as in Docker by default, so builds here will not reuse its results.\n", .{request.host});
+    const links = if (request.no_link) &.{} else try engine.linkResult(io, a, &text.writer, made.outputs);
     if (relay) |r| {
         r.links = links;
         try r.notice(text.written());
         return 0;
     }
     // The log above names the remote machine's store.
-    for (sent) |one| try log_out.print("copied {s}\n", .{try one.output.path(a)});
+    for (made.outputs) |one| try log_out.print("copied {s}\n", .{try one.output.path(a)});
     try log_out.writeAll(text.written());
     for (links) |link| try log_out.print("linked {s}\n", .{link.path});
     try log_out.flush();
     return 0;
 }
 
-/// Stores what the remote machine sent, under digests that this one computes.
-fn store(io: std.Io, a: std.mem.Allocator, work: []const u8, sent: []const engine.Named) !void {
-    var outputs: std.StringArrayHashMapUnmanaged(engine.Output) = .empty;
-    for (sent) |one| {
-        try engine.checkPath(one.output.name);
-        try engine.checkPath(one.output.entry);
-        const path = try std.fs.path.join(a, &.{ one.output.entry, one.output.name });
-        try outputs.put(a, one.output.entry, .{ .name = one.output.name, .path = path, .tree = one.output.tree != null });
-    }
-    for (try engine.keep(io, a, work, outputs.values()), outputs.keys()) |stored, entry|
+/// Outputs to fetch, by entry.
+const Wanted = std.StringArrayHashMapUnmanaged(engine.Output);
+
+/// Adds the outputs that the store here lacks.
+fn want(io: std.Io, a: std.mem.Allocator, wanted: *Wanted, output: engine.Stored) !void {
+    try engine.checkPath(output.name);
+    // A stored output skips the checks below, and vouches only for its entry.
+    if (!isDigest(output.entry) or !output.matches()) return error.RemoteResultsInvalid;
+    if (std.Io.Dir.cwd().access(io, try output.path(a), .{})) |_| return else |err| if (err != error.FileNotFound) return err;
+    const path = try std.fs.path.join(a, &.{ output.entry, output.name });
+    try wanted.put(a, output.entry, .{ .name = output.name, .path = path, .tree = output.tree != null });
+}
+
+/// Stores what the remote machine sent, under digests that this one computes. An
+/// entry's covers that of a kept tree.
+fn store(io: std.Io, a: std.mem.Allocator, work: []const u8, wanted: Wanted) !void {
+    for (try engine.keep(io, a, work, wanted.values()), wanted.keys()) |stored, entry|
         if (!std.mem.eql(u8, stored.entry, entry)) return error.RemoteResultsInvalid;
+}
+
+fn isDigest(text: []const u8) bool {
+    return text.len == 64 and for (text) |c| {
+        if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) break false;
+    } else true;
 }
 
 /// The rest of the script's next line for this process, or null if it ended.
@@ -289,6 +313,13 @@ fn send(io: std.Io, w: *std.Io.Writer, six: []const u8, source: std.Io.File) !vo
     var buffer: [64 * 1024]u8 = undefined;
     var reader = source.readerStreaming(io, &buffer);
     _ = try reader.interface.streamRemaining(w);
+    try w.flush();
+}
+
+/// Asks for outputs from the remote machine's store.
+fn order(w: *std.Io.Writer, wanted: Wanted) !void {
+    try w.writeByte('\n');
+    for (wanted.values()) |output| try w.print("{s}\x00", .{output.path});
     try w.flush();
 }
 

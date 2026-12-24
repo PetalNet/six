@@ -962,6 +962,18 @@ fn writeReceipt(io: std.Io, allocator: std.mem.Allocator, receipt: []const u8, s
     try syncDir(io, receipts);
 }
 
+/// What an action made, for another machine to record too.
+pub const Recorded = struct { key: []const u8, outputs: []const Stored };
+
+/// Records what an action made on another machine, unless this one already has a
+/// result for it. The outputs must be in the store.
+pub fn adopt(io: std.Io, allocator: std.mem.Allocator, action: Recorded) !void {
+    const lock = try lockCache(io, allocator, action.key);
+    defer lock.close(io);
+    const receipt = try inCache(allocator, "actions/{s}", .{action.key});
+    if (try recall(io, allocator, receipt) == null) try writeReceipt(io, allocator, receipt, action.outputs);
+}
+
 /// The outputs that an earlier run of an action stored, or null if it has not
 /// run or the store no longer has them all.
 fn recall(io: std.Io, allocator: std.mem.Allocator, receipt: []const u8) !?[]const Stored {
@@ -2235,7 +2247,13 @@ pub const Options = struct {
 };
 
 /// What a group built.
-pub const Outcome = struct { results: []const events.Result, outputs: []const Named };
+pub const Outcome = struct {
+    results: []const events.Result,
+    outputs: []const Named,
+    /// In a remote build, each action that this machine has a result for. Null if
+    /// other machines can't rely on those.
+    actions: ?[]const Recorded = null,
+};
 
 /// Builds the selected group from an analyzed plan. Downloads without a pin
 /// fail, unless they lack one in the file `pins`, which then gains it. After a
@@ -2309,7 +2327,20 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         try prebuilt.write(io, allocator, dir, native, made.items);
         try log.print("wrote the results of {d} actions to {s}\n", .{ made.items.len, dir });
     }
-    return scheduler.outcome(graph.tasks.items, plan.tasks.len, group);
+    var outcome = try scheduler.outcome(graph.tasks.items, plan.tasks.len, group);
+    // A tool could record the host name, as for a snapshot.
+    if (options.remote and mayNameHost(io)) {
+        var actions: std.StringArrayHashMapUnmanaged(Recorded) = .empty;
+        for (scheduler.results[0..graph.tasks.items.len]) |result| {
+            const key = (result orelse continue).key;
+            if (key.len == 0 or actions.contains(key)) continue;
+            // What a publisher made has no receipt, as it counts for one repository.
+            const outputs = try recall(io, allocator, try inCache(allocator, "actions/{s}", .{key})) orelse continue;
+            try actions.put(allocator, key, .{ .key = key, .outputs = outputs });
+        }
+        outcome.actions = actions.values();
+    }
+    return outcome;
 }
 
 /// Whether a task is a part of another's choice or of a CI job, which

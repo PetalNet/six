@@ -1317,6 +1317,13 @@ fi
             plan = { outputs: [
                 sh("it's", "ls src > /tmp/out/list; ln -s list tree/link", [Build.output("list", "list"), Build.tree("tree", "tree")]),
                 sh("fail", "echo went wrong; exit 3", [Build.output("x", "x")]),
+                sh("first", "echo first > /tmp/out/first", [Build.output("first", "first")]).and_then(|first| Build.task("//chain", "chain", Run({
+                    toolchain: "node.lock",
+                    argv: ["/bin/sh", "-ec", "cat first > /tmp/out/last; echo last >> /tmp/out/last"],
+                    env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                    inputs: [Build.artifact(first, "first", "first")],
+                    outputs: [Build.output("last", "last")],
+                }))),
             ] }
             """))
         subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
@@ -1356,10 +1363,11 @@ fi
         self.assertEqual(listing.read_text(), 'new\n')
 
         # What arrives must match its digest.
+        shutil.rmtree(listing.resolve().parent)
         stored = far / 'six/store' / listing.resolve().parent.name / 'list'
         stored.write_text('altered')
         self.assertIn('six: RemoteResultsInvalid', build("it's", code=1))
-        self.assertEqual(listing.read_text(), 'new\n')
+        self.assertFalse(listing.exists())
         stored.write_text('new\n')
 
         # Events are the same as here, and `done` names results that have arrived.
@@ -1372,6 +1380,37 @@ fi
         self.assertEqual([link['path'] for link in events[-1]['links']], ['result/list', 'result/tree'])
         events = [json.loads(line) for line in build('fail', '--json', code=1).splitlines()]
         self.assertEqual([e['error'] for e in events if e['event'] == 'done'], ['BuildFailed'])
+
+        # Builds here reuse all that a trusted host made, and only from exactly that host.
+        env['XDG_CONFIG_HOME'] = str(self.work / 'config')
+        here = lambda group: self.cli('build', group, cwd=repo, env=env, brief=True)
+        trust = lambda answer, host, code=0: self.cli(answer, host, code=code, cwd=repo, env=env)
+        for host in ('ssh:', 'ssh:-oProxyCommand=x', 'ssh:a b', 'ssh:a\ttrust', 'ssh://localhost'):
+            self.assertIn('InvalidRemoteHost', trust('trust', host, code=1))
+        trust('trust', 'ssh:LOCALHOST')
+        build('chain')
+        self.assertFalse((self.shared / 'actions').exists())
+        trust('trust', 'ssh:localhost')
+        trust('decline', 'ssh:LOCALHOST')
+        self.assertIn('0 run, 2 cached', build('chain'))
+        # An ignored file is an input only here, so what reads it is another action.
+        self.assertIn('1 run, 1 cached', here('chain'))
+        shutil.rmtree(self.shared / 'actions')
+        (repo / 'src/secret').unlink()
+        build('chain')
+        self.assertIn('0 run, 2 cached', here('chain'))
+        self.assertEqual((repo / 'result/last').read_text(), 'first\nlast\n')
+        # The first result for an action stays.
+        receipts = list((self.shared / 'actions').iterdir())
+        self.assertEqual(len(receipts), 2)
+        for path in receipts:
+            path.write_text(path.read_text() + '\n')
+        build('chain')
+        self.assertTrue(all(path.read_text().endswith('\n') for path in receipts))
+        trust('decline', 'ssh:localhost')
+        shutil.rmtree(self.shared / 'actions')
+        build('chain')
+        self.assertFalse((self.shared / 'actions').exists())
 
         # An offer of prebuilt results fails the build, and says how to answer there.
         data = io.BytesIO()

@@ -96,7 +96,7 @@ fn isPlace(name: Str) bool {
 
 // The user's answers. Each line is `trust` or `decline`, a place such as
 // `github.com/acme/tools` or `github.com/acme`, and who signs its results, once
-// Six has seen that.
+// Six has seen that. A place can also be `ssh:HOST`, for remote builds.
 
 /// Six's directory in the user's settings, which `openSettings` sets.
 var settings: Str = "";
@@ -139,8 +139,31 @@ fn readAnswers(io: std.Io, a: Allocator) ![]const Answered {
 }
 
 fn answerFor(answers: []const Answered, place: Str) ?Answered {
-    for (answers) |one| if (std.ascii.eqlIgnoreCase(one.place, place)) return one;
+    for (answers) |one| if (isSame(one.place, place)) return one;
     return null;
+}
+
+/// GitHub ignores case, but user names on a machine differ by it.
+fn isSame(l: Str, r: Str) bool {
+    return if (std.mem.startsWith(u8, r, ssh)) std.mem.eql(u8, l, r) else std.ascii.eqlIgnoreCase(l, r);
+}
+
+const ssh = "ssh:";
+
+/// Whether `ssh` takes `host` as a destination, and the settings can hold it.
+pub fn isHost(host: Str) bool {
+    // SSH would read `-` as an option, which can run a command here. The slash
+    // is from a URL, whose host is `ssh://…` as a whole.
+    if (host.len == 0 or host[0] == '-' or host[0] == '/') return false;
+    return for (host) |c| {
+        if (std.ascii.isWhitespace(c) or std.ascii.isControl(c)) break false;
+    } else true;
+}
+
+/// Whether the user trusts what `host` builds.
+pub fn trustsHost(io: std.Io, a: Allocator, host: Str) !bool {
+    const answered = answerFor(try readAnswers(io, a), try std.mem.concat(a, u8, &.{ ssh, host })) orelse return false;
+    return answered.answer == .trust;
 }
 
 /// Saves the user's answer for a place, in the place of an earlier one.
@@ -150,7 +173,7 @@ fn save(io: std.Io, a: Allocator, answer: Answer, place: Str, signer: Str) !void
     const cwd = std.Io.Dir.cwd();
     var text: std.ArrayList(u8) = .empty;
     for (try readAnswers(io, a)) |one| {
-        if (std.ascii.eqlIgnoreCase(one.place, place)) continue;
+        if (isSame(one.place, place)) continue;
         try text.print(a, "{s} {s}{s}{s}\n", .{ @tagName(one.answer), one.place, if (one.signer.len > 0) " " else "", one.signer });
     }
     try text.print(a, "{s} {s}{s}{s}\n", .{ @tagName(answer), place, if (signer.len > 0) " " else "", signer });
@@ -163,10 +186,18 @@ fn save(io: std.Io, a: Allocator, answer: Answer, place: Str, signer: Str) !void
 
 /// `six trust PLACE` and `six decline PLACE`.
 pub fn answerCommand(io: std.Io, a: Allocator, out: *std.Io.Writer, answer: Answer, given: Str) !void {
+    if (std.mem.cutPrefix(u8, given, ssh)) |host| {
+        if (!isHost(host)) {
+            try out.print("Write ssh:HOST, where HOST is what you give to --remote, such as ssh:builder@fast.example\n", .{});
+            return error.InvalidRemoteHost;
+        }
+        try save(io, a, answer, given, "");
+        return out.print("{s} --remote {s}\n", .{ if (answer == .trust) "Every repository here will reuse what six builds with" else "Builds here will not reuse what six builds with", host });
+    }
     const place = std.mem.trimEnd(u8, std.mem.cutPrefix(u8, given, "https://") orelse given, "/");
     const name = std.mem.cutPrefix(u8, place, "github.com/") orelse "";
     if (!isPlace(name)) {
-        try out.print("{s} is not a repository or an organization, such as github.com/acme/tools or github.com/acme\n", .{given});
+        try out.print("{s} is not a repository or an organization, such as github.com/acme/tools or github.com/acme. For a machine, write ssh:HOST.\n", .{given});
         return error.InvalidPublisher;
     }
     try save(io, a, answer, place, "");
