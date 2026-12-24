@@ -21,18 +21,17 @@ generate = Build.task(
 	}),
 )
 
-demo = |name, group, features| generate.and_then(
-	|message| Build.task(
-		name,
-		group,
-		Cargo.binary({
+demo = |name, group, features| Build.target(
+	{ name, group, outputs: ["six-demo"] },
+	generate.and_then(
+		|message| Cargo.binary({
 			root: "demo",
 			binary: "six-demo",
 			sources: ["build.rs", "src/main.rs"],
 			inputs: [Build.artifact(message, "message", "generated/message.txt")],
 			env: [{ name: "SIX_GENERATED_MESSAGE", value: Build.input_path("generated/message.txt") }],
 			features,
-		}),
+		}).and_then(|action| Build.task("${name}/cargo", "demo", action)),
 	),
 )
 
@@ -93,7 +92,6 @@ pnpm_report = Pnpm.install({
 	group: "pnpm",
 	root: "examples/pnpm",
 	node: Build.ready("node.lock"),
-	pins: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
 	scripts: ["build"],

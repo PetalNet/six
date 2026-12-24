@@ -268,7 +268,7 @@ no_attw = Pnpm.command("no-attw", ["run", "build", "--no-attw"], { writes: ["dis
 `only: ["apps/slide"]` runs the scripts in `each_package` just for those packages and
 the ones they use, and `six build slide` builds that one.
 `source: Fetched(archive)` builds a workspace from another repository, where `archive` is
-a `Build.fetch` that unpacks it. `pins` and the plan itself stay in this one.
+a `Build.fetch` that unpacks it. The plan and `six.lock` stay in this one.
 [`Pnpm.workspace`](platform/Pnpm.roc) has a few more settings with defaults.
 `Pnpm.install` is the lower level, for a plan that joins pnpm to other builds itself.
 
@@ -331,7 +331,7 @@ keys as Linux; `native` is the default.
 
 ### Roc plans run on Windows too
 
-`six build` and `six pin` read a repository's `plan.roc` on Windows, with the
+`six build` and `six lock` read a repository's `plan.roc` on Windows, with the
 [platform that Six writes](#any-repository-can-have-a-plan) to `.out/platform`. The
 whole plan runs in one place:
 
@@ -345,9 +345,9 @@ whole plan runs in one place:
   each action runs in bubblewrap with the key it has on Linux, apart from the choices.
 
 A task runs a program among its inputs by its full name, such as
-`/tmp/work/tool.exe`. `Zig.roc` builds for Linux in both modes, while `Package.resolve`
-takes a `target`, such as `X64Windows`. This checkout's own plan builds only
-on Linux.
+`/tmp/work/tool.exe`. A native build is [for Windows](#a-build-is-for-this-machine-or-another)
+unless `--target` says otherwise, and one in WSL2 is for Linux. This checkout's own plan
+builds only on Linux.
 
 `Pnpm.roc` works in WSL2. A `node_modules` needs Linux links and execute bits, so the
 store on Windows keeps one as a tar archive, whose digest is the one that the
@@ -588,6 +588,38 @@ These rules keep chosen graphs small and predictable:
   the workspace. Treat the data that `next` reads as untrusted, and put only
   checked values into source paths.
 
+### A build is for this machine or another
+
+`six build` builds for the machine it runs on. `--target` names another: `x64-linux`,
+`arm64-linux`, `x64-windows` or `arm64-windows`. A plan says nothing about it:
+
+```sh
+six build --target arm64-linux
+```
+
+What follows the target depends on the library:
+
+- `Zig.executable` and `Zig.library` build for all four.
+- `Cargo.unit_graph`, `library_graph`, `build` and `binary` build for x64 and ARM64 Linux,
+  and fail for Windows. Macros, build scripts, `Cargo.run`, `test` and `clippy` stay on the
+  machine that builds. `Cargo.android` names its own CPU.
+- Pnpm, Elm and Dart tasks run on the machine that builds, and `node_modules` holds the
+  native packages for its Node, whatever the target.
+- A plain `Build.task` does what its command says.
+
+A plan that runs a compiler itself reads the target with
+[`Build.targeted`](platform/Build.roc):
+
+```roc
+hello = Build.targeted.and_then(|target| Build.task("//hello", "runtime", Run({
+	toolchain: "bootstrap.lock",
+	argv: ["/zig", "cc", "-target", Zig.triple(target), "hello.c", "-o", Build.output_path("hello")],
+	...
+})))
+```
+
+Under WSL2 on Windows, the machine is Linux.
+
 ### A plan can fetch pinned files
 
 Actions have no network. `Build.fetch` downloads one file on the host instead,
@@ -603,8 +635,8 @@ itoa = Build.fetch({
 })
 ```
 
-The digest is `Sha256` or `Sha512` in hexadecimal, or `Integrity` in npm's
-`sha512-` form. It is the same download that package manifests declare, with the same cache in
+The digest is `Sha256` or `Sha512` in hexadecimal, `Integrity` in npm's
+`sha512-` form, or `Locked` for one in [`six.lock`](#six-locks-what-nothing-else-hashes). It is the same download that package manifests declare, with the same cache in
 `sources` in the user cache and the same unpacking rules. A cached file is checked again on
 each build and needs no network, even when the action store is empty. Actions
 mount it read-only and key on its digest, not its URL. It does not count toward
@@ -725,7 +757,6 @@ report = Pnpm.install({
 	group: "pnpm",
 	root: "examples/pnpm",
 	node: Build.ready("node.lock"),
-	pins: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
 	scripts: ["build"],
@@ -780,9 +811,8 @@ needs the workspace's permission, as it does for pnpm itself, and the script has
 network to install `devDependencies` from.
 
 The lockfile holds no hash for these packages. pnpm 9 and 10 record none for GitHub
-archives either, and `packageManager` may lack pnpm's own. For all of them, name a
-file such as `pnpm.pins` in `pins`, run `six pin pnpm.pins`, and
-[commit it](#a-plan-can-pin-what-no-lockfile-hashes).
+archives either, and `packageManager` may lack pnpm's own. For all of them, run
+[`six lock`](#six-locks-what-nothing-else-hashes).
 
 pnpm runs the install scripts of the packages that the workspace lists in
 `onlyBuiltDependencies` or `allowBuilds`, and of no others, even if it sets
@@ -813,7 +843,7 @@ others that `supportedArchitectures` in `pnpm-workspace.yaml` lists.
 pnpm 11 needs Node 22.13 or later. The x86-64 `node.lock` that Six carries is
 older, so name a release with `Node.release` or `Node.file`. pnpm 12 is a native
 executable, and Six takes its hash from the lockfile, where `pnpm install`
-records it, or from `pins` if the workspace sets `pmOnFail: ignore`. Packages always go in `node_modules`, even if the project sets
+records it, or from `six.lock` if the workspace sets `pmOnFail: ignore`. Packages always go in `node_modules`, even if the project sets
 `enableGlobalVirtualStore`. pnpm 11 and 12 also check each locked package's age and
 publisher against the registry. Six turns those checks off, because the sandbox
 has no network, so run `pnpm install` with them on when the lockfile changes.
@@ -914,9 +944,10 @@ plan : Plan
 plan = { outputs: [lua] }
 ```
 
-`six pin` records the hash of the repository's archive in `six.pins`, which you commit.
-After that, `six build` builds the package, and so does `six build lua`. To update, change
-the commit and run `six pin` again.
+`six lock` records the hash of the repository's archive in
+[`six.lock`](#six-locks-what-nothing-else-hashes), which you commit. After that,
+`six build` builds the package, and so does `six build lua`. To update, change the commit
+and run `six lock` again.
 
 `lua` is a build like any other, so your own can read what it supplies, as in
 `lua.and_then(|built| ... Build.artifact(built, "lua", "bin/lua") ...)`.
@@ -924,8 +955,6 @@ the commit and run `six pin` again.
 
 - `version: "^5.4.0"` chooses among several releases in the commit. The newest is the
   default.
-- `target: Arm64Linux` builds for another system. The default is `X64Linux`, on every
-  machine.
 - `directory` says where the repository's `plan.roc` is, if not at its root.
 - `origins` lists other servers that its builds download from.
 
@@ -935,8 +964,8 @@ others can use in its plan's `exports`:
 ```roc
 core = Cargo.unit_graph({ name: "//core", root: "", sources: ["src"], member: "core", binary: "core", features: [] })
 
-exports : Package.Target -> List(Package)
-exports = |_| [
+exports : List(Package)
+exports = [
 	Package.new({ name: "core", version: "1.2.0", outputs: ["core"], build: |_| core.and_then(|graph| Cargo.compile(graph.root)) }),
 ]
 
@@ -979,7 +1008,8 @@ import modules that lie beside it. Six then holds its builds to that project:
 - They read the project's files where yours would read the workspace's. They cannot
   name your files or your plan's tasks.
 - They use toolchains that Six carries, and not locks of their own.
-- They download only with pins that the project has, from the servers of `sources`, or
+- They download only with hashes that the project has, such as those in the `six.lock`
+  beside its plan, from the servers of `sources`, or
   from the registries of Cargo, npm and Pub. Your plan lists other servers in the
   `origins` of `Package.use`, or `with_origins` after `Package.resolve`.
 
@@ -997,14 +1027,13 @@ The library keeps four things apart:
 - A package URL says which release was chosen, such as
   `pkg:six/acme/tools/parser@2.1.4`. `releases` lists them. Six defines this
   type, which the package URL standard does not have yet.
-- A source says where files come from. `six pin` records the SHA-256 of each archive in
-  `six.pins`.
+- A source says where files come from. `six lock` records the SHA-256 of each archive.
 - An action's key says whether a result can be reused. It covers the package's own
   files and not the archive that they came in, so a new commit rebuilds only the
   packages that it changed.
 
-The choice depends only on the plan and on pinned or local files, so there is no
-lockfile. Changing a commit in the plan is how to update.
+The choice depends only on the plan and on locked or local files, so `six.lock` holds no
+versions. Changing a commit in the plan is how to update.
 
 [`PubGrub.solve`](platform/PubGrub.roc) makes the choice. It picks one release of each package for the whole plan, the newest that fit together.
 If none do, it says why:
@@ -1029,10 +1058,8 @@ notice:
   compiling packages:acme/tools/core@1.2.0 from github.com/acme/tools
 ```
 
-`target` is `X64Linux`, `Arm64Linux`, `X64Windows` or `Arm64Windows`, so a Linux host can
-build a Windows program. `exports` gets it as an argument, and
-[`Zig.triple`](platform/Zig.roc) turns it into what `zig cc -target` takes. A package that
-ignores it is built once for every target.
+Packages are built for [the build's target](#a-build-is-for-this-machine-or-another), like
+everything else.
 
 #### Download prebuilt results instead
 
@@ -1106,7 +1133,7 @@ One job builds the group `runtime`, and another, which runs none of the reposito
 code, signs and uploads the results. GitHub makes a new package private, so make it
 public once by hand. Until then, readers find nothing.
 
-Readers get what the plan's packages make for its `target`, on x86-64 Linux. They must
+Readers get what the plan's packages make for x86-64 Linux. They must
 use the same version of Six, or one that gives the same action keys. Each run starts
 from the last results, and a commit keeps its first ones. Six keeps the record of those
 in the repository's `.out`, so they never stand in for another repository's own. If several pushes wait, GitHub
@@ -1165,15 +1192,17 @@ example](https://fzakaria.com/2026/12/12/poor-mans-dynamic-derivations), discove
 runs as a cached, network-isolated action, whose inputs can come from the same
 build.
 
-### A plan can pin what no lockfile hashes
+### Six locks what nothing else hashes
 
-An `elm.json` names exact versions without hashes. `six pin FILE [GROUP]` builds
-the group, and adds to FILE, or to `six.pins` if you name none, the SHA-256 of each download that it lacks, trusting
-what the URL serves that once. Commit the file. `six build` refuses a download
-without a hash there, and neither command replaces one. To trust a URL again,
-delete its line. A library asks for this with
-[`Build.pinned`](platform/Build.roc), and the plan's origins still limit where it
-may download from.
+Some downloads have a hash nowhere: an `elm.json` names exact versions and no more, and a
+plan names only the commit of another repository. `six lock [GROUP]` builds the group, and
+adds the SHA-256 of each such download to `six.lock` beside the plan, trusting what the URL
+serves that once. Commit the file. `six build` refuses a download without a hash there, and
+neither command replaces one. To trust a URL again, delete its line.
+
+A library asks for this with the digest [`Locked`](platform/Build.roc), and the plan's
+origins still limit where it may download from. Hashes that a `pnpm-lock.yaml` or
+`Cargo.lock` has stay there.
 
 [`Elm.home`](platform/Elm.roc) uses it to lay out the package cache that `elm`,
 `lamdera` and `elm-review` expect, from GitHub, where Elm's own registry sends
@@ -1244,7 +1273,7 @@ one-shot build waits for it, and `six serve` refuses to start while it is held.
 The kernel releases the lock when its holder dies, so after a crash the next
 `six build` can proceed. `six serve` replaces any stale socket.
 
-The server creates the Unix socket with mode 0600 and checks the `SXR8`
+The server creates the Unix socket with mode 0600 and checks the `SXR9`
 protocol version. Each incoming request and each outgoing frame has a two-second
 transfer deadline. Groups are limited to 4 KiB and plans to 16 MiB. The server
 handles one request at a time. A running compiler or action has no wall-clock

@@ -23,9 +23,9 @@ Host := [].{
 		workspace : Build.Workspace,
 	}
 
-	## The choices on the way to the graph being chosen, and all the data they
-	## read, in order.
-	Trail : { names : List(Str), data : List(Str) }
+	## What the build is for, the choices on the way to the graph being chosen,
+	## and all the data they read, in order.
+	Trail : { target : Str, names : List(Str), data : List(Str) }
 
 	## `result` is empty when nothing uses the graph's outputs.
 	Graph : { tasks : List(Task), result : Str }
@@ -39,13 +39,13 @@ Host := [].{
 	## functions on that path run, each with the data it read before.
 	graph : List(Build(Build.Built)), Trail -> Try(Graph, Str)
 	graph = |plan, trail| {
-		whole = Build.all(plan)
+		whole = Build.supply(Build.all(plan), trail.target)
 		start = match whole.state {
 			Ready(_) => { tasks: whole.work, result: "", path: [], data: trail.data, seen: Dict.empty() }
 			Failed(message) => {
 				return Err(message)
 			}
-			Waiting(_) => {
+			_ => {
 				return Err("the plan has a build that waits for data; name it with Build.target")
 			}
 		}
@@ -54,29 +54,33 @@ Host := [].{
 			|{ tasks, path, data, seen, .. }, name| match tasks.find_first(|task| task.name == name) {
 				Ok({ action: Choose({ reads, .. }), later: Later(choice, step), .. }) => {
 					count = reads.len()
-					chosen = resume(choice, step, data.take_first(count))?
+					chosen = resume(choice, step, data.take_first(count), trail.target)?
 					Ok({ tasks: chosen.tasks, result: chosen.result, path: path.append({ name, reads }), data: data.drop_first(count), seen: remember(seen, tasks, path) })
 				}
 				_ => Err("${name} does not choose tasks")
 			},
 		)?
 		paths = remember(end.seen, end.tasks, end.path)
-		Ok({ tasks: end.tasks.map(|task| lower(paths.get(task.name) ?? end.path, task)), result: end.result })
+		Ok({ tasks: end.tasks.map(|task| lower(trail.target, paths.get(task.name) ?? end.path, task)), result: end.result })
 	}
 }
 
 ## The graph that a step leads to, given the data it waits for. More reads
 ## become another choice, which stands for the rest.
-resume : Build.Choice, Build.Step, List(Str) -> Try({ tasks : List(Build.Task), result : Str }, Str)
-resume = |choice, step, data| {
-	after = match step.state {
-		Waiting(wait) => (wait.next)(data)
-		_ => step
-	}
+resume : Build.Choice, Build.Step, List(Str), Str -> Try({ tasks : List(Build.Task), result : Str }, Str)
+resume = |choice, step, data, target| {
+	after = Build.supply_step(
+		match step.state {
+			Waiting(wait) => (wait.next)(data)
+			# Its tasks stand beside the choice.
+			state => { work: [], state }
+		},
+		target,
+	)
 	match after.state {
 		Ready(result) => Ok({ tasks: after.work, result })
 		Failed(message) => Err(message)
-		Waiting(_) => {
+		_ => {
 			waiting = Build.choices({ ..choice, turn: choice.turn + 1 }, after)
 			result = waiting.last().map_ok(|task| task.name) ?? ""
 			Ok({ tasks: after.work.concat(waiting), result })
@@ -99,8 +103,8 @@ remember = |seen, tasks, path| tasks.fold(
 
 # Functions cannot leave this process, so a choice becomes an action that runs
 # this same program again on the data that led to it.
-lower : Path, Build.Task -> Host.Task
-lower = |path, task| {
+lower : Str, Path, Build.Task -> Host.Task
+lower = |target, path, task| {
 	run = |spec, stdout, directory| Run({ toolchain: spec.toolchain, argv: spec.argv, env: spec.env, inputs: spec.inputs, outputs: spec.outputs, stdout, directory })
 	here = { files: "", directory: "", plan: "", uses: [] }
 	plain = |action| { action, chooses: Bool.False, expands: [], origins: [], deps: task.deps, workspace: here }
@@ -109,7 +113,7 @@ lower = |path, task| {
 			toolchain: "bootstrap.lock",
 			argv: [Build.input_path("six-configure"), "--expand", Build.output_path("graph.json")],
 			env: [],
-			inputs,
+			inputs: inputs.append(Build.text(target, "target")),
 			outputs: [Build.output("graph.json", "graph.json")],
 		},
 		"",
@@ -127,7 +131,7 @@ lower = |path, task| {
 				Sha256(hex) => "sha256:${hex}"
 				Sha512(hex) => "sha512:${hex}"
 				Integrity(text) => text
-				Unpinned(file) => "unpinned:${file}"
+				Locked => "locked"
 			}
 			match unpack {
 				File => plain(Fetch({ url, digest, unpack: "", strip: 0 }))

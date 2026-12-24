@@ -26,7 +26,7 @@ const configurer_path = engine.configurer_path;
 const configure_log_path = ".out/configure.log";
 const plan_path = ".out/plan.json";
 const magic = "SXR";
-const version = "8";
+const version = "9";
 const max_group_bytes = 4096;
 const max_plan_bytes = 16 * 1024 * 1024;
 
@@ -36,8 +36,7 @@ const Kind = enum(u8) {
     build = 'B',
     status = 'S',
     stop = 'Q',
-    // Its group is the file of pins, a newline and the group to build.
-    pin = 'H',
+    lock = 'H',
     // Its group is the directory to write, a newline and the group to build.
     @"export" = 'X',
     list = 'T',
@@ -51,7 +50,8 @@ const Options = packed struct(u8) {
     fail_fast: bool = false,
     /// Leave `result` as it is.
     no_link: bool = false,
-    _: u5 = 0,
+    target: engine.Target = .@"x64-linux",
+    _: u3 = 0,
 };
 
 /// Shows events to whoever started the build.
@@ -399,7 +399,7 @@ const wsl_configure =
     \\    --clearenv --setenv ROC_CACHE_DIR /tmp/work/.out/roc-cache -- "$@" 9>&-
     \\}
     \\sandboxed /roc build plan.roc --opt=dev "--output=$2"
-    \\sandboxed "$2" "$3"
+    \\sandboxed "$2" "$3" "$4"
 ;
 
 /// Compiles plan.roc into the configurer, runs it, and decodes the plan it
@@ -407,7 +407,7 @@ const wsl_configure =
 /// to `.out`, since a Roc file import can follow `..` or a link anywhere. Roc's
 /// cache is the workspace's own, so no repository can fill another's. Windows
 /// itself has no sandbox.
-fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]engine.Task {
+fn configure(io: std.Io, allocator: std.mem.Allocator, target: engine.Target, log: *std.Io.Writer) ![]engine.Task {
     const cwd = std.Io.Dir.cwd();
     // Configuring runs the platform's host code, so only Six's own platform may
     // take part.
@@ -435,8 +435,8 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
     const commands: []const []const []const u8 = if (windows and use_wsl) &.{&.{
         try engine.systemTool(allocator, "wsl"), "--cd",          try std.process.currentPathAlloc(io, allocator), "--exec",
         "/bin/sh",                               "-c",            wsl_configure,                                   "six",
-        tools,                                   configurer_path, plan_path,
-    }} else if (windows) &.{ &(compile ++ .{"--target=x64mingw"}), &.{ configurer_path, plan_path } } else blk: {
+        tools,                                   configurer_path, plan_path,                                       @tagName(target),
+    }} else if (windows) &.{ &(compile ++ .{"--target=x64mingw"}), &.{ configurer_path, plan_path, @tagName(target) } } else blk: {
         const root = try std.process.currentPathAlloc(io, allocator);
         const sandbox = [_][]const u8{
             "bwrap",     "--die-with-parent", "--unshare-all", "--ro-bind", tools,                                               "/",
@@ -447,7 +447,7 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
         };
         break :blk try allocator.dupe([]const []const u8, &.{
             try std.mem.concat(allocator, []const u8, &.{ &sandbox, &compile }),
-            try std.mem.concat(allocator, []const u8, &.{ &sandbox, &.{ configurer_path, plan_path } }),
+            try std.mem.concat(allocator, []const u8, &.{ &sandbox, &.{ configurer_path, plan_path, @tagName(target) } }),
         });
     };
     {
@@ -475,13 +475,14 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
 
 /// Configures and validates a replacement plan before swapping it in; a
 /// rejected plan leaves the current generation untouched.
-fn replace(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, log: *std.Io.Writer) !void {
+fn replace(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, target: engine.Target, log: *std.Io.Writer) !void {
     var next = std.heap.ArenaAllocator.init(gpa);
     var keep = false;
     defer if (!keep) next.deinit();
     const allocator = next.allocator();
     const plan = blk: {
-        const tasks = configure(io, allocator, log) catch |err| break :blk err;
+        const tasks = configure(io, allocator, target, log) catch |err| break :blk err;
+        engine.unlock(io, allocator, tasks) catch |err| break :blk err;
         break :blk engine.analyze(io, allocator, log, tasks);
     } catch |err| {
         state.rejected += 1;
@@ -547,7 +548,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             state.downloads,
         }),
         .stop => return log.print("executor pid {d}: stopping\n", .{pid}),
-        .build, .ci, .pin, .list, .@"export" => {
+        .build, .ci, .lock, .list, .@"export" => {
             try engine.loadTracked(io, scratch);
             if (quiet) |q| {
                 var text: std.Io.Writer.Allocating = .init(scratch);
@@ -555,13 +556,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
                 try q.notice(scratch, text.written());
                 try claimed;
             } else try engine.claimOutput(io, scratch, log);
-            // Plans read their pins, so even a first run needs the file.
-            if (kind == .pin) {
-                const file = group[0 .. std.mem.findScalar(u8, group, '\n') orelse return error.BadRequest];
-                try engine.checkPath(file);
-                if (!try exists(io, file)) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "" });
-            }
-            try replace(io, gpa, scratch, state, log);
+            try replace(io, gpa, scratch, state, options.target, log);
             if (quiet) |q| {
                 // Roc's warnings matter to whoever wrote the plan.
                 const roc = std.Io.Dir.cwd().readFileAlloc(io, configure_log_path, scratch, .limited(1024 * 1024)) catch "";
@@ -608,8 +603,12 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
         for (done.links) |link| try log.print("linked {s}\n", .{link.path});
         return;
     }
+    if (kind == .lock) {
+        _ = try engine.build(io, scratch, log, &stats, &state.plan.?, first, null, .{ .jobs = state.jobs, .downloads = state.downloads, .locking = true });
+        return;
+    }
     if (rest.len == 0) return error.BadRequest;
-    _ = try engine.build(io, scratch, log, &stats, &state.plan.?, rest, null, .{ .jobs = state.jobs, .downloads = state.downloads, .pins = if (kind == .pin) first else null, .snapshot = if (kind == .@"export") first else null });
+    _ = try engine.build(io, scratch, log, &stats, &state.plan.?, rest, null, .{ .jobs = state.jobs, .downloads = state.downloads, .snapshot = first });
 }
 
 /// The status of a build that stopped until the user answers an offer.
@@ -858,11 +857,13 @@ const usage =
     \\                                        push BRANCH, pull_request or schedule CRON
     \\       six trust | decline PUBLISHER    answer an offer of prebuilt results
     \\       six trust | decline ssh:HOST     reuse all that --remote HOST builds, or not
-    \\       six pin [FILE [GROUP]]           record the hashes that FILE lacks, or six.pins
+    \\       six lock [GROUP]                 record in six.lock the hashes that a build lacks
     \\       six export DIR [GROUP]           write prebuilt results to publish
     \\       six serve | status | stop
     \\
     \\options: -v                  print everything
+    \\         --target TARGET     build for x64-linux, arm64-linux, x64-windows or
+    \\                             arm64-windows, and not for this machine
     \\         --json              print events for other programs
     \\         --fail-fast         start nothing more after a failure
     \\         --no-link           leave the link `result` as it is
@@ -893,11 +894,11 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         return 0;
     };
     var kind: Kind = .list;
-    var options: Options = .{};
+    var options: Options = .{ .target = .default(use_wsl) };
     var json = false;
     var host: ?[]const u8 = null;
     var group: std.ArrayList(u8) = .empty;
-    if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "ci")) {
+    if (std.mem.eql(u8, name, "build") or std.mem.eql(u8, name, "ci") or std.mem.eql(u8, name, "lock")) {
         kind = std.meta.stringToEnum(Kind, name).?;
         var words: std.ArrayList([:0]const u8) = .empty;
         var compile: std.ArrayList(u8) = .empty;
@@ -907,6 +908,9 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
                 options.verbose = true;
             } else if (std.mem.eql(u8, args[i], "--fail-fast")) {
                 options.fail_fast = true;
+            } else if (std.mem.eql(u8, args[i], "--target") and i + 1 < args.len) {
+                i += 1;
+                options.target = std.meta.stringToEnum(engine.Target, args[i]) orelse return misuse();
             } else if (std.mem.eql(u8, args[i], "--no-link") and kind == .build) {
                 options.no_link = true;
             } else if (std.mem.eql(u8, args[i], "--json")) {
@@ -921,8 +925,8 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
                 return misuse();
             } else try words.append(a, args[i]);
         }
-        if (json) options.verbose = false;
-        if (kind == .build) {
+        if (kind == .lock) options.verbose = true else if (json) options.verbose = false;
+        if (kind != .ci) {
             if (words.items.len > 1) return misuse();
             try group.appendSlice(a, if (words.items.len == 1) words.items[0] else "runtime");
         } else {
@@ -931,10 +935,9 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
             if (words.items.len == 2) try group.print(a, " {s}", .{words.items[1]});
         }
         try group.appendSlice(a, compile.items);
-    } else if ((std.mem.eql(u8, name, "pin") and args.len == 2) or ((std.mem.eql(u8, name, "pin") or std.mem.eql(u8, name, "export")) and (args.len == 3 or args.len == 4))) {
-        kind = std.meta.stringToEnum(Kind, name).?;
-        // The user's directory counts for `export`, while pins are in the plan's.
-        const file = if (kind == .@"export") try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), args[2] }) else if (args.len > 2) args[2] else "six.pins";
+    } else if (std.mem.eql(u8, name, "export") and (args.len == 3 or args.len == 4)) {
+        kind = .@"export";
+        const file = try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), args[2] });
         try group.print(a, "{s}\n{s}", .{ file, if (args.len == 4) args[3] else "runtime" });
         options.verbose = true;
     } else if ((std.mem.eql(u8, name, "status") or std.mem.eql(u8, name, "stop")) and args.len == 2) {
@@ -976,7 +979,7 @@ fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, jso
     if (host) |machine| {
         try prebuilt.openSettings(std.heap.page_allocator, env);
         try engine.openCache(io, std.heap.page_allocator, env);
-        return remote.build(io, arena.allocator(), .{ .host = machine, .group = group, .verbose = options.verbose, .fail_fast = options.fail_fast, .no_link = options.no_link }, &stdout.interface, sink);
+        return remote.build(io, arena.allocator(), .{ .host = machine, .group = group, .verbose = options.verbose, .fail_fast = options.fail_fast, .no_link = options.no_link, .target = options.target }, &stdout.interface, sink);
     }
     // A starting server holds the lock before it listens, and won't release
     // it until shutdown. Retry both paths instead of blocking on the lock.

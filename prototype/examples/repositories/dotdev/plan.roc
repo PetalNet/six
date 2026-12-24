@@ -1,5 +1,5 @@
 # Builds and checks https://github.com/lishaduck/dotdev at 60f0f7d. Copy this
-# and elm.pins to its root. After an elm.json changes, run `six pin elm.pins`.
+# and six.lock to its root. After an elm.json changes, run `six lock`.
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
@@ -16,7 +16,6 @@ elm_packages = Build.target(
 		name: "//dotdev:elm",
 		group: "dotdev",
 		projects: ["elm.json", "review/elm.json", "script/elm.json"],
-		pins: "elm.pins",
 		node,
 
 		# elm-pages compiles projects of its own that need these.

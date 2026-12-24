@@ -77,6 +77,7 @@ pub const Request = struct {
     fail_fast: bool,
     /// Leave `result` as it is.
     no_link: bool,
+    target: engine.Target,
 };
 
 /// Builds a group of the workspace in the current directory on `request.host`, then
@@ -216,6 +217,7 @@ fn transfer(io: std.Io, a: std.mem.Allocator, request: Request, log_out: *std.Io
     }
     if (request.verbose) try w.writeAll(" -v");
     if (request.fail_fast) try w.writeAll(" --fail-fast");
+    try w.print(" --target {s}", .{@tagName(request.target)});
     if (relay != null) try w.writeAll(" --json");
     // Without events, the log arrives as the error output of `ssh`, and goes where a
     // build here prints. That takes a second descriptor, since the results replace

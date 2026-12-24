@@ -15,12 +15,6 @@ Pnpm := [].{
 		## lock such as `Build.ready("node.lock")`.
 		node : Build(Str),
 
-		## A file with the hashes that package.json and the lockfile lack, which
-		## `six pin FILE` writes, or empty. They are pnpm's own, if
-		## `packageManager` has none, those of GitHub archives, if pnpm 9 or 10
-		## wrote the lockfile, and those of git repositories elsewhere.
-		pins : Str,
-
 		## Files besides package.json that pnpm reads to install, such as
 		## `pnpm-workspace.yaml`, `.npmrc` and patches.
 		config : List(Str),
@@ -91,7 +85,7 @@ Pnpm := [].{
 		node : Build(Str),
 
 		## Where the workspace is: this checkout, or an archive of another
-		## repository that `Build.fetch` unpacks. `pins` stays in this checkout.
+		## repository that `Build.fetch` unpacks.
 		source : [Checkout, Fetched(Build(Build.Built))] ?? Checkout,
 
 		## The scripts of the root package.
@@ -108,9 +102,8 @@ Pnpm := [].{
 		## Files outside the packages that every script sees.
 		reads : List(Str) ?? [],
 
-		## These four are as in `Spec`.
+		## These two are as in `Spec`.
 		config : List(Str) ?? ["pnpm-workspace.yaml"],
-		pins : Str ?? "",
 		env : List(Build.Env) ?? [],
 
 		## What the packages' own install scripts can use. For one that would
@@ -158,14 +151,13 @@ fetch_and_describe = |spec, given, planned, toolchain| writable(spec, planned.so
 			read("pnpm-lock.yaml"),
 			read("package.json"),
 			Build.all(spec.config.keep_if(|path| path == ".npmrc" or path == "pnpm-workspace.yaml").map(read)).map(|texts| Str.join_with(texts, "\n")),
-			if (spec.pins == "") Build.ready("") else Build.read_source(spec.pins, |text| Ok(text)),
 			Build.task("${spec.name}:node", "pnpm", Capture({ toolchain, argv: [node_path, "-p", "process.arch + ' ' + (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl') + '\\n' + process.versions.node"], env: [], inputs: [], output: "platform" })).and_then(
 				|built| Build.read(built, "platform", |text| Ok(text.trim())),
 			),
 		]).and_then(
 			|texts| match texts {
-				[lock, manifest, settings, pins, probed] => {
-					sources = { registries: registries(settings), pins: { file: spec.pins, text: pins } }
+				[lock, manifest, settings, probed] => {
+					sources = { registries: registries(settings) }
 					(platform_name, version) = match probed.split_first("\n") {
 						Ok({ before, after }) => (before, after)
 						Err(_) => (probed, "")
@@ -220,7 +212,6 @@ scripts_of = |config| {
 		group: "pnpm",
 		root: "",
 		node: config.node,
-		pins: config.pins,
 		config: config.config,
 		sources: config.reads,
 		scripts: [],
@@ -279,7 +270,7 @@ under = |root, path| if (root == "" or root == ".") path else if (path == "." or
 Tarball : { id : Str, url : Str, path : Str, digest : Build.Digest }
 
 ## Each registry with its scope, which is empty for the default one.
-Sources : { registries : List({ scope : Str, url : Str }), pins : { file : Str, text : Str } }
+Sources : { registries : List({ scope : Str, url : Str }) }
 
 ## The registries that `.npmrc` and pnpm-workspace.yaml set.
 registries : Str -> List({ scope : Str, url : Str })
@@ -516,12 +507,12 @@ locate = |id, lines, sources| if id.starts_with("node@runtime:") {
 		_ if field("type") == Ok("git") => {
 			commit = field("commit") ?? ""
 			match archive(field("repo") ?? "", commit) {
-				Ok(url) => remote(id, url, "git/${commit}", "", sources).map_ok(|tarball| Remote(tarball))
+				Ok(url) => Ok(Remote(remote(id, url, "git/${commit}", "")))
 				Err(message) => Err("pnpm-lock.yaml: ${id} ${message}")
 			}
 		}
-		(_, Ok(url), _) if url.starts_with("https://") => remote(id, url, "hosts/${url.drop_prefix("https://")}", field("integrity") ?? "", sources).map_ok(|tarball| Remote(tarball))
-		(_, Err(_), Ok({ before: package_name, after: version })) => in_registry(package_name, version, field("integrity") ?? "", sources).map_ok(|tarball| Remote(tarball))
+		(_, Ok(url), _) if url.starts_with("https://") => Ok(Remote(remote(id, url, "hosts/${url.drop_prefix("https://")}", field("integrity") ?? "")))
+		(_, Err(_), Ok({ before: package_name, after: version })) => Ok(Remote(in_registry(package_name, version, field("integrity") ?? "", sources)))
 		_ => Err("pnpm-lock.yaml: ${id} is not a local path or a tarball with an https URL")
 	}
 }
@@ -557,22 +548,17 @@ archive = |repo, commit| {
 	}
 }
 
-remote : Str, Str, Str, Str, Sources -> Try(Tarball, Str)
-remote = |id, url, path, integrity, { pins, .. }| if integrity.starts_with("sha512-") {
-	Ok({ id, url, path, digest: Integrity(integrity) })
-} else if pins.file != "" {
-	Ok({ id, url, path, digest: Build.pinned(pins, url) })
-} else {
-	Err("${id} has no SHA-512 integrity. Name a file in the plan's `pins`, such as pnpm.pins, and run `six pin` with it.")
-}
+## The hashes that the project's own files lack are in Six's lock.
+remote : Str, Str, Str, Str -> Tarball
+remote = |id, url, path, integrity| { id, url, path, digest: if (integrity.starts_with("sha512-")) Integrity(integrity) else Locked }
 
-in_registry : Str, Str, Str, Sources -> Try(Tarball, Str)
+in_registry : Str, Str, Str, Sources -> Tarball
 in_registry = |package_name, version, integrity, sources| {
 	path = tarball_path(package_name, version)
 	scope = package_name.split_first("/").map_ok(|{ before, .. }| before) ?? ""
 	url = sources.registries.keep_if(|registry| registry.scope == scope).last().map_ok(|registry| registry.url) ?? default_registry(sources)
 	id = "${package_name}@${version}"
-	if (url == "") remote(id, "${npm}/${path}", "registry/${path}", integrity, sources) else remote(id, "${url}/${path}", "hosts/${url.drop_prefix("https://")}/${path}", integrity, sources)
+	if (url == "") remote(id, "${npm}/${path}", "registry/${path}", integrity) else remote(id, "${url}/${path}", "hosts/${url.drop_prefix("https://")}/${path}", integrity)
 }
 
 local_path : Str, Str -> Try(Place, Str)
@@ -617,14 +603,8 @@ pinned_pnpm = |manifest, tools, platform_name, sources| {
 		# The pnpm package only finds a native executable, which has its own.
 		executable = "@pnpm/exe.linux-${platform_name.replace_each(" glibc", "").replace_each(" ", "-")}"
 		described = |tarball| { tarball, command: |directory| ["${directory}/pnpm"], flags: newer }
-		match locked(executable) {
-			Ok(tarball) => Ok(described(tarball))
-			# A lockfile lacks them if the workspace sets `pmOnFail: ignore`.
-			Err(_) => match in_registry(executable, version, "", sources) {
-				Ok(tarball) => Ok(described(tarball))
-				Err(_) => Err("pnpm-lock.yaml does not pin ${executable}@${version}. Run `pnpm install` with pnpm ${version} and commit the lockfile. If the workspace sets `pmOnFail: ignore`, name a file in the plan's `pins` instead, such as pnpm.pins, and run `six pin` with it.")
-			}
-		}
+		# A lockfile lacks them if the workspace sets `pmOnFail: ignore`.
+		Ok(described(locked(executable) ?? in_registry(executable, version, "", sources)))
 	} else {
 		described = |tarball| {
 			tarball,
@@ -635,14 +615,7 @@ pinned_pnpm = |manifest, tools, platform_name, sources| {
 				_ => newer
 			},
 		}
-		match locked("pnpm") {
-			Ok(tarball) if hash == "" => Ok(described(tarball))
-			_ => match in_registry("pnpm", version, if (hash == "") "" else "sha512-", sources) {
-				Ok(tarball) if hash != "" => Ok(described({ ..tarball, digest: Sha512(hash) }))
-				Ok(tarball) => Ok(described(tarball))
-				Err(_) => Err("package.json pins ${pin} without a hash. Run `corepack use ${pin}`, or name a file in the plan's `pins`, such as pnpm.pins, and run `six pin` with it.")
-			}
-		}
+		Ok(described(if (hash == "") locked("pnpm") ?? in_registry("pnpm", version, "", sources) else { ..in_registry("pnpm", version, "", sources), digest: Sha512(hash) }))
 	}
 }
 

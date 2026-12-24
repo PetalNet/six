@@ -1,5 +1,5 @@
 # Builds the web apps of https://github.com/PetalNet/monorepo at 9ea30d9. Copy
-# this and six.pins to its root.
+# this and six.lock to its root.
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Build
@@ -19,7 +19,6 @@ plan : Plan
 plan = {
 	outputs: Pnpm.workspace({
 		node,
-		pins: "six.pins",
 		config: ["pnpm-workspace.yaml", "patches"],
 		reads: ["tsconfig.json", "tools/verify-grove-production-boundary.ts"],
 		each_package: [prepare, build],

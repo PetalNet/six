@@ -1,13 +1,12 @@
 import Build
 import PubGrub
-import Zig
 
 ## One release of a package: any build, with a name and a version. A repository
 ## lists those that others can use in its plan's `exports`:
 ##
 ## ```roc
-## exports : Package.Target -> List(Package)
-## exports = |_| [
+## exports : List(Package)
+## exports = [
 ## 	Package.new({ name: "app", version: "1.2.0", outputs: ["app"], build: |_| Cargo.build(app) }),
 ## ]
 ## ```
@@ -35,10 +34,6 @@ Package := {
 	build : (Package.Needed -> Build(Build.Built)),
 }.{
 
-	## What a build is for: `X64Linux`, `Arm64Linux`, `X64Windows` or
-	## `Arm64Windows`.
-	Target : Zig.Target
-
 	## What a package's needs built, by the names that it has for them.
 	Needed : List({ name : Str, built : Build.Built })
 
@@ -57,7 +52,7 @@ Package := {
 	## of another's.
 	Source : [
 		## This repository's own, such as its plan's `exports`.
-		Here((Package.Target -> List(Package))),
+		Here(List(Package)),
 
 		## The `exports` of the `plan.roc` in `directory` of a `.tar.gz` with one
 		## directory at its top, such as
@@ -78,27 +73,26 @@ Package := {
 
 		## Where the repository's `plan.roc` is.
 		directory : Str ?? "",
-		target : Target ?? X64Linux,
 
 		## Servers besides the repository's own that its builds download from.
 		origins : List(Str) ?? [],
 	}
 
 	## Builds a package of another repository, with all the outputs that it has.
-	## `six build NAME` builds it too. `six pin` records the hash of the
-	## repository's archive in `six.pins` the first time.
+	## `six build NAME` builds it too. `six lock` records the hash of the
+	## repository's archive in `six.lock` the first time.
 	##
 	## ```roc
 	## lua = Package.use({ from: GitHub("acme/packages", "COMMIT"), name: "lua" })
 	## ```
 	use : Use -> Build(Build.Built)
-	use = |{ from, name, version, directory, target, origins: others }| {
+	use = |{ from, name, version, directory, origins: others }| {
 		(namespace, url) = match from {
 			GitHub(repository, commit) => (repository, "https://codeload.github.com/${repository}/tar.gz/${commit}")
 			Archive(repository, address) => (repository, address)
 		}
 		wanted = "${namespace}/${name}"
-		resolved = Package.resolve({ sources: [Project({ namespace, url, directory })], needs: [Package.require(wanted, version)], target })
+		resolved = Package.resolve({ sources: [Project({ namespace, url, directory })], needs: [Package.require(wanted, version)] })
 		Build.target({ name: "//${wanted}", group: name, outputs: ["*"] }, resolved.with_origins(others).and_then(|all| Package.build(all, wanted)))
 	}
 
@@ -109,13 +103,6 @@ Package := {
 		## If two offer the same release, the first one supplies it.
 		sources : List(Source),
 		needs : List(Requirement),
-
-		## The file that pins the archives in `sources`, which
-		## `six pin FILE` writes.
-		pins : Str ?? "six.pins",
-
-		## What packages build for.
-		target : Target ?? X64Linux,
 	}
 
 	Resolved : {
@@ -140,9 +127,7 @@ Package := {
 	## of Cargo, npm and Pub. Others need `with_origins`, such as
 	## `.with_origins(["https://www.lua.org"])`.
 	resolve : Spec -> Build(Resolved)
-	resolve = |spec| (if (spec.sources.map(origins).join().is_empty()) Build.ready("") else Build.read_source(spec.pins, |text| Ok(text))).and_then(
-		|text| Build.all(spec.sources.map_with_index(|source, i| load(spec, i, source, { file: spec.pins, text }))),
-	).and_then(
+	resolve = |spec| Build.all(spec.sources.map_with_index(|source, i| load(spec, i, source))).and_then(
 		|offered| match catalog(offered, spec.needs) {
 			Ok(known) => settle(spec, known, [])
 			Err(message) => Build.fail(message)
@@ -155,24 +140,17 @@ Package := {
 	build = |self, name| (self.build)(name)
 
 	# The rest is for the platform. Another project's plan asks this one's for
-	# `//export/TARGET`, which lists its packages. `//export/TARGET/NAME@VERSION`
-	# is a package's build, and `:discover` after that what it discovers. The
-	# names of what it needs follow, after spaces.
+	# `//export/`, which lists its packages. `//export/NAME@VERSION` is a
+	# package's build, and `:discover` after that what it discovers. The names of
+	# what it needs follow, after spaces.
 	entry_prefix : Str
 	entry_prefix = "//export/"
 
-	entries : (Package.Target -> List(Package)), Str -> List(Build(Build.Built))
-	entries = |exports, entry| {
+	entries : List(Package), Str -> List(Build(Build.Built))
+	entries = |offered, entry| {
 		words = entry.drop_prefix(entry_prefix).split_on(" ")
-		(triple, id) = match (words.first() ?? "").split_first("/") {
-			Ok({ before, after }) => (before, after)
-			Err(_) => (words.first() ?? "", "")
-		}
+		id = words.first() ?? ""
 		needed = words.drop_first(1).map(|name| { name, built: { producer: need_name(name) } })
-		offered = match Zig.from_triple(triple) {
-			Ok(target) => exports(target)
-			Err(_) => return [Build.fail("this version of Six does not know the target ${triple}")]
-		}
 		if id == "" {
 			return [Build.target({ name: entry, group: "package", outputs: [listing] }, Build.later(file(listing, Json.to_str(offered.map(listed)))))]
 		}
@@ -279,16 +257,15 @@ read_needs = |path, text| {
 }
 
 ## The releases that a source offers.
-load : Package.Spec, U64, Package.Source, { file : Str, text : Str } -> Build(List(Release))
-load = |spec, i, source, pins| match source {
-	Here(exports) => from_try(exports(spec.target).map_try(|one| release("", listed(one), Own(one))))
-	Project({ namespace, url, directory }) => Build.fetch({ name: "${spec.name}:source-${i.to_str()}", group: "package", url, digest: Build.pinned(pins, url), unpack: TarGz({ strip: 1 }) }).and_then(
+load : Package.Spec, U64, Package.Source -> Build(List(Release))
+load = |spec, i, source| match source {
+	Here(exports) => from_try(exports.map_try(|one| release("", listed(one), Own(one))))
+	Project({ namespace, url, directory }) => Build.fetch({ name: "${spec.name}:source-${i.to_str()}", group: "package", url, digest: Locked, unpack: TarGz({ strip: 1 }) }).and_then(
 		|archive| compile("${spec.name}:plan-${i.to_str()}", Build.artifact(archive, under("source", directory), "project")).and_then(
 			|compiled| {
 				project = { files: archive.producer, directory, plan: compiled.producer }
-				all = "${Package.entry_prefix}${Zig.triple(spec.target)}"
-				enter(project, { name: "${spec.name}:exports-${i.to_str()}", outputs: [listing], entry: all, uses: [] }).and_then(|built| Build.read(built, listing, |text| read_listing("the packages of ${url}", text))).and_then(
-					|offered| from_try(offered.map_try(|one| release(namespace, one, Other({ project, entry: "${all}/${one.name}@${one.version}" })))),
+				enter(project, { name: "${spec.name}:exports-${i.to_str()}", outputs: [listing], entry: Package.entry_prefix, uses: [] }).and_then(|built| Build.read(built, listing, |text| read_listing("the packages of ${url}", text))).and_then(
+					|offered| from_try(offered.map_try(|one| release(namespace, one, Other({ project, entry: "${Package.entry_prefix}${one.name}@${one.version}" })))),
 				)
 			},
 		),

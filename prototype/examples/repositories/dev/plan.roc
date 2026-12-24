@@ -1,5 +1,5 @@
 # Builds the two images that https://github.com/PetalNet/lishaduck-dev deploys,
-# for 6e4920f. Copy this, Caddyfile, images.lock and six.pins to its root.
+# for 6e4920f. Copy this, Caddyfile, images.lock and six.lock to its root.
 # `docker load` takes each image.tar.
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
@@ -9,12 +9,12 @@ import pf.Plan
 import pf.Pnpm
 
 # The resume lives in a private repository, which Git's login can read. To take a
-# newer one, change the commit and the hash of its archive.
+# newer one, change the commit and run `six lock`.
 resume = Build.fetch({
 	name: "//resume",
 	group: "resume",
 	url: "https://codeload.github.com/PetalNet/lishaduck-resume/tar.gz/19f6fb396a80b8eb656c0e51242c6f29623fa99e",
-	digest: Sha256("39abc6e04aa1d938315195bc111427bc192a64ec64b3c52791b894283267cb73"),
+	digest: Locked,
 	unpack: TarGz({ strip: 1 }),
 })
 
@@ -28,7 +28,6 @@ site = Pnpm.command(
 pages = Pnpm.workspace({
 	source: Fetched(resume),
 	node: Node.release("26.13.1", Glibc),
-	pins: "six.pins",
 	config: ["pnpm-workspace.yaml", "patches"],
 	reads: ["astro.config.ts", "tsconfig.json", "src"],
 	root: [site],

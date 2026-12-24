@@ -12,23 +12,20 @@ Elm := [].{
 		## Others that a tool asks for, such as `elm/json@1.1.3`.
 		extra : List(Str),
 
-		## The file that pins every download. `six pin FILE` writes it.
-		pins : Str,
-
 		## A toolchain with Node and busybox, such as `Node.release` returns.
 		node : Build(Str),
 	}
 
 	## Elm's package cache for version 0.19.1, as the output `home`. Tasks take
 	## it as an input and name that directory in `ELM_HOME`. Nothing else is
-	## there, so Elm cannot use a package that no elm.json or plan names.
+	## there, so Elm cannot use a package that no elm.json or plan names. An
+	## elm.json has no hashes, so `six lock` records them.
 	home : Spec -> Build(Build.Built)
-	home = |spec| Build.all([Build.read_source(spec.pins, |text| Ok(text))].concat(spec.projects.map(|path| Build.read_source(path, |text| Ok(text))))).and_then(
+	home = |spec| Build.all(spec.projects.map(|path| Build.read_source(path, |text| Ok(text)))).and_then(
 		|texts| {
-			text = texts.first() ?? ""
-			wanted = texts.drop_first(1).map(named).join().concat(spec.extra).fold([], |kept, id| if (kept.contains(id)) kept else kept.append(id))
+			wanted = texts.map(named).join().concat(spec.extra).fold([], |kept, id| if (kept.contains(id)) kept else kept.append(id))
 			spec.node.and_then(
-				|toolchain| Build.all(wanted.map(|id| download(id, { file: spec.pins, text }))).and_then(
+				|toolchain| Build.all(wanted.map(download)).and_then(
 					|archives| Build.task(
 						spec.name,
 						spec.group,
@@ -60,12 +57,12 @@ named = |text| text.split_on("\"").fold(
 ).found
 
 ## Where Elm's own registry sends it for a package. Lamdera serves its own.
-download : Str, { file : Str, text : Str } -> Build(Build.Built)
-download = |id, pins| match id.split_first("@") {
+download : Str -> Build(Build.Built)
+download = |id| match id.split_first("@") {
 	Err(_) => Build.fail("${id} is not an Elm package such as elm/json@1.1.4")
 	Ok({ before, after }) => {
 		url = if (before.starts_with("lamdera/")) "https://static.lamdera.com/r/${before}/pack-${after}.zip" else "https://codeload.github.com/${before}/legacy.zip/refs/tags/${after}"
-		Build.fetch({ name: "//elm:${id}", group: "elm", url, digest: Build.pinned(pins, url), unpack: File })
+		Build.fetch({ name: "//elm:${id}", group: "elm", url, digest: Locked, unpack: File })
 	}
 }
 

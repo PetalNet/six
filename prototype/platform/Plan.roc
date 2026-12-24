@@ -15,16 +15,20 @@ Plan := {
 	## one of its triggers.
 	workflows : List(Ci.Workflow) ?? [],
 
-	## The packages that other repositories can use from this one, for the
-	## target that they build for. Its own outputs use them through
-	## `Package.resolve`.
-	exports : (Package.Target -> List(Package)) ?? |_| [],
+	## The packages that other repositories can use from this one. Its own
+	## outputs use them through `Package.resolve`.
+	exports : List(Package) ?? [],
 }.{
 
 	## What a request that starts with `name` is about: a package, for another
 	## project's plan, or this plan's own builds.
-	entries : Plan, Str -> List(Build(Build.Built))
-	entries = |self, name| if (name.starts_with(Package.entry_prefix)) Package.entries(self.exports, name) else builds(self)
+	entries : Plan, Str, Str -> List(Build(Build.Built))
+	entries = |{ outputs, workflows, exports }, name, target| if name.starts_with(Package.entry_prefix) {
+		Package.entries(exports, name)
+	} else {
+		known = |all| all.map(|build| Build.supply(build, target))
+		builds({ outputs: known(outputs), workflows: workflows.map(|workflow| { ..workflow, jobs: workflow.jobs.map(|job| { ..job, runs: known(job.runs) }) }), exports })
+	}
 
 	## Every build of a plan, for the platform.
 	builds : Plan -> List(Build(Build.Built))

@@ -7,11 +7,8 @@ import pf.Plan
 import Packages
 
 welcome = Package.resolve({
-	name: "//packages",
 	sources: [Here(Packages.all)],
 	needs: [Package.require("welcome", "^1.0.0")],
-	pins: "",
-	target: "x86_64-windows-gnu",
 }).and_then(|resolved| Package.build(resolved, "welcome"))
 
 plan : Plan

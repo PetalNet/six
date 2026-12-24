@@ -1,5 +1,5 @@
 # Builds, checks and tests https://github.com/PetalNet/lishaduck-resume at
-# 19f6fb3. Copy this and six.pins to its root.
+# 19f6fb3. Copy this and six.lock to its root.
 app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
 import pf.Node
@@ -21,7 +21,6 @@ plan : Plan
 plan = {
 	outputs: Pnpm.workspace({
 		node: Node.release("26.13.1", Glibc),
-		pins: "six.pins",
 		config: ["pnpm-workspace.yaml", "patches"],
 		reads: ["astro.config.ts", "tsconfig.json", "src"],
 		root: [site, check, test],

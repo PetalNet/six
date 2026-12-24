@@ -5,21 +5,14 @@ import "libc.zig" as libc_source : Str
 Zig := [].{
 	Optimize : [Debug, Safe, Fast, Small]
 
-	## What a program runs on.
-	Target : [X64Linux, Arm64Linux, X64Windows, Arm64Windows]
-
 	## What Zig calls a target, for `zig cc -target`.
-	triple : Target -> Str
+	triple : Build.Target -> Str
 	triple = |target| match target {
 		X64Linux => "x86_64-linux-musl"
 		Arm64Linux => "aarch64-linux-musl"
 		X64Windows => "x86_64-windows-gnu"
 		Arm64Windows => "aarch64-windows-gnu"
 	}
-
-	## The target that Zig calls that.
-	from_triple : Str -> Try(Target, [UnknownTarget])
-	from_triple = |name| [X64Linux, Arm64Linux, X64Windows, Arm64Windows].find_first(|one| Zig.triple(one) == name).map_err(|_| UnknownTarget)
 
 	## A static library or object that some task built, in any language.
 	Linked : { built : Build.Built, output : Str }
@@ -71,9 +64,10 @@ Zig := [].{
 	}
 
 	## Runs the project's own `zig build` in `root` and keeps files that it
-	## installs. An output's `path` is relative to the install prefix. Pass
-	## `portable` in `options` when build.zig offers the standard target options,
-	## or the result depends on this machine's CPU. The project cannot download
+	## installs. An output's `path` is relative to the install prefix. When
+	## build.zig offers the standard target options, pass
+	## `portable(target)` in `options`, with the target from `Build.targeted`, or
+	## the result is for this machine's CPU. The project cannot download
 	## packages.
 	project : {
 		name : Str,
@@ -118,8 +112,8 @@ Zig := [].{
 		}
 	}
 
-	portable : List(Str)
-	portable = ["-Dtarget=x86_64-linux-musl", "-Dcpu=baseline"]
+	portable : Build.Target -> List(Str)
+	portable = |target| ["-Dtarget=${Zig.triple(target)}", "-Dcpu=baseline"]
 }
 
 shared_cache = "zig-global-cache"
@@ -176,27 +170,31 @@ compile = |name, command, spec, output, flags| {
 		Small => "small"
 	}
 	linked = if (command == "build-obj") [] else spec.link
-	action = Run({
-		toolchain,
-		argv: [zig, command, spec.main].concat(spec.extra).concat(linked.map(|{ output: file, .. }| "link/${file}")).concat(spec.system.map(|library| "-l${library}")).concat(flags).concat([
-			"-target",
-			"x86_64-linux-musl",
-			"-mcpu=baseline",
-			"-O",
-			mode,
+	Build.targeted.and_then(
+		|target| {
+			action = Run({
+				toolchain,
+				argv: [zig, command, spec.main].concat(spec.extra).concat(linked.map(|{ output: file, .. }| "link/${file}")).concat(spec.system.map(|library| "-l${library}")).concat(flags).concat([
+					"-target",
+					Zig.triple(target),
+					"-mcpu=baseline",
+					"-O",
+					mode,
 
-			# Zig numbers constants as its threads reach them, so more than one
-			# gives a different file each time.
-			"-j1",
-			"--cache-dir",
-			"/tmp/cache",
-			"-femit-bin=${Build.output_path(output)}",
-		]),
-		env,
-		inputs: [spec.main].concat(spec.sources).map(|path| Build.source("${spec.root}/${path}", path)).concat(spec.inputs).concat(linked.map(|{ built, output: file }| Build.artifact(built, file, "link/${file}"))),
-		outputs: [Build.output(output, output)],
-	})
-	needs_libc = command == "build-exe" and spec.system.contains("c")
-	libc_flags = ["-target", "x86_64-linux-musl"].concat(if (spec.optimize == Small) ["-Os"] else []).concat(spec.system.drop_if(|library| library == "c").map(|library| "-l${library}"))
-	(if (needs_libc) Zig.with_libc(action, libc_flags) else Build.ready(action)).and_then(|chosen| Build.task(name, spec.group, chosen))
+					# Zig numbers constants as its threads reach them, so more than one
+					# gives a different file each time.
+					"-j1",
+					"--cache-dir",
+					"/tmp/cache",
+					"-femit-bin=${Build.output_path(output)}",
+				]),
+				env,
+				inputs: [spec.main].concat(spec.sources).map(|path| Build.source("${spec.root}/${path}", path)).concat(spec.inputs).concat(linked.map(|{ built, output: file }| Build.artifact(built, file, "link/${file}"))),
+				outputs: [Build.output(output, output)],
+			})
+			needs_libc = command == "build-exe" and spec.system.contains("c")
+			libc_flags = ["-target", Zig.triple(target)].concat(if (spec.optimize == Small) ["-Os"] else []).concat(spec.system.drop_if(|library| library == "c").map(|library| "-l${library}"))
+			(if (needs_libc) Zig.with_libc(action, libc_flags) else Build.ready(action)).and_then(|chosen| Build.task(name, spec.group, chosen))
+		},
+	)
 }

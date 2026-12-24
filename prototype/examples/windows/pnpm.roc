@@ -10,7 +10,6 @@ pnpm_report = Pnpm.install({
 	group: "pnpm",
 	root: "pnpm",
 	node: Build.ready("node.lock"),
-	pins: "",
 	config: ["pnpm-workspace.yaml"],
 	sources: [],
 	scripts: ["build"],

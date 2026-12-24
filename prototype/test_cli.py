@@ -115,6 +115,12 @@ class Six(unittest.TestCase):
         self.assertEqual(result.returncode, code, result.stdout)
         return result.stdout
 
+    def machine(self, path):
+        """What CPU an ELF program is for: 62 is x86-64, and 183 is ARM64."""
+        data = (self.work / path).read_bytes()
+        self.assertEqual(data[:4], b'\x7fELF')
+        return int.from_bytes(data[18:20], 'little')
+
     def arm64(self):
         """Cross-compiles an executor that runs under qemu-user."""
         flags = ['-target', 'aarch64-linux-musl', '-O', 'ReleaseSafe', '-fstrip']
@@ -204,7 +210,7 @@ class Six(unittest.TestCase):
         self.assertIn('WorkspaceNotFound', self.cli('build', cwd=nested, code=1))
         self.assertFalse((nested / '.out').exists())
 
-    def write_packages(self, sources, name, versions, pins='six.pins', target='X64Linux', outputs='["result"]', after=''):
+    def write_packages(self, sources, name, versions, outputs='["result"]', after=''):
         """A plan that chooses a package and builds it."""
         self.plan.write_text(textwrap.dedent(f"""\
             app [plan] {{ pf: platform "platform/main.roc", roc: "0.1.0" }}
@@ -213,7 +219,7 @@ class Six(unittest.TestCase):
             import pf.Package
             import pf.Plan
             IMPORT
-            resolved = Package.resolve({{ name: "//p", sources: [{sources}], needs: [Package.require("{name}", "{versions}")], pins: "{pins}", target: {target} }})
+            resolved = Package.resolve({{ name: "//p", sources: [{sources}], needs: [Package.require("{name}", "{versions}")] }})
 
             plan : Plan
             plan = {{ outputs: [Build.target({{ name: "//built", group: "runtime", outputs: {outputs} }}, resolved.and_then(|all| Package.build(all, "{name}")){after})] }}
@@ -237,8 +243,8 @@ class Six(unittest.TestCase):
         self.reuse_libc()
         write = self.write_packages
 
-        def build(code=0, env=None):
-            log = self.cli('build', code=code, env=env)
+        def build(code=0, env=None, target=None):
+            log = self.cli('build', *(['--target', target] if target else []), code=code, env=env)
             return log, re.findall(r'^building //(?!p:|built|package:)(\S+)', log, re.M)
 
         def result(log, name):
@@ -251,15 +257,17 @@ class Six(unittest.TestCase):
         self.assertEqual(subprocess.check_output([result(log, 'welcome')], text=True), 'Hello, world!\n')
         self.assertEqual(build()[1], [])
         # Another target builds the same graph, and reuses what does not depend on it.
-        for target, magic, at, machine in [('X64Windows', b'MZ', None, 0x8664), ('Arm64Linux', b'\x7fELF', 18, 183)]:
-            write('Here(Packages.all)', 'welcome', '^1.0.0', target=target)
-            log, ran = build()
+        for target, magic, at, machine in [('x64-windows', b'MZ', None, 0x8664), ('arm64-linux', b'\x7fELF', 18, 183)]:
+            log, ran = build(target=target)
             self.assertEqual(ran, ['welcome'])
             data = result(log, 'welcome').read_bytes()
             self.assertEqual(data[:len(magic)], magic)
             at = at or int.from_bytes(data[60:64], 'little') + 4
             self.assertEqual(int.from_bytes(data[at:at + 2], 'little'), machine)
-        write('Here(Packages.all)', 'welcome', '^1.0.0')
+        # Without one, it is this machine.
+        self.assertEqual(build()[1], [])
+        self.assertEqual(build(target='x64-linux')[1], [])
+        self.assertIn('usage', self.cli('build', '--target', 'riscv64-linux', code=2))
         # Another build's result makes `welcome` need `goodbye` instead.
         config = self.work / 'packages/config/config.c'
         config.write_text(config.read_text().replace('ARRIVING 1', 'ARRIVING 0'))
@@ -306,7 +314,7 @@ class Six(unittest.TestCase):
         def workspace(*members, root='', head=''):
             listed = ', '.join(f'Package.new({{ {fields} }})'.replace('DIR', f'{root}m{i}') for i, (fields, _) in enumerate(members))
             return {'plan.roc': self.exporting,
-                    'Packages.roc': f'{head}import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Package.Target -> List(Package)\n\tall = |_| [{listed}]\n}}\n\n{library}'} | {
+                    'Packages.roc': f'{head}import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : List(Package)\n\tall = [{listed}]\n}}\n\n{library}'} | {
                 f'm{i}/{f}': text for i, (_, files) in enumerate(members) for f, text in files.items()}
 
         # Another project at two revisions. Its names are its own: this checkout
@@ -333,21 +341,20 @@ class Six(unittest.TestCase):
         source = lambda path: f'Project({{ namespace: "acme/tools", url: "{origin}{path}", directory: "sub" }})'
 
         def use(path, name='hello', code=0, versions='^1.0.0', **options):
-            write(source(path), f'acme/tools/{name}', versions, 'six.pins', **options)
-            pinned = self.cli('pin', 'six.pins', env=env, code=code)
-            return pinned if code else self.cli('build', env=env)
+            write(source(path), f'acme/tools/{name}', versions, **options)
+            locked = self.cli('lock', env=env, code=code)
+            return locked if code else self.cli('build', env=env)
 
         for sources, world in [([source('/old')], '0.2.1'), ([source('/old'), source('/new')], '0.2.2')]:
-            write(', '.join(['Here(Packages.all)', *sources]), 'acme/tools/hello', '^1.0.0', 'six.pins')
+            write(', '.join(['Here(Packages.all)', *sources]), 'acme/tools/hello', '^1.0.0')
             if world == '0.2.1':
-                (self.work / 'six.pins').write_text('')
-                self.assertIn('run `six pin six.pins`', self.cli('build', code=1, env=env))
-            self.cli('pin', 'six.pins', env=env)
+                self.assertIn('six.lock has no hash for it; run `six lock`', self.cli('build', code=1, env=env))
+            self.cli('lock', env=env)
             log, _ = build(env=env)
             self.assertEqual(result(log, 'hello@1.0.0').read_text(), f'hello 1.0.0\nworld {world}\n')
         # A new archive reruns nothing if the package's own files are the same.
-        write(', '.join(['Here(Packages.all)', source('/old'), source('/next')]), 'acme/tools/hello', '^1.0.0', 'six.pins')
-        self.assertIn('/next in six.pins', self.cli('pin', 'six.pins', env=env))
+        write(', '.join(['Here(Packages.all)', source('/old'), source('/next')]), 'acme/tools/hello', '^1.0.0')
+        self.assertIn('/next in six.lock', self.cli('lock', env=env))
         self.assertEqual(build(env=env)[1], [])
         # Six names another project's packages before it compiles them, and only then.
         told = lambda **options: re.findall(r'^  compiling (.*)$', self.cli('build', env=env, **options), re.M)
@@ -361,8 +368,8 @@ class Six(unittest.TestCase):
         github = 'https://codeload.github.com/acme/tools/tar.gz/0123456789abcdef0123456789abcdef01234567'
         digest = hashlib.sha256(files['/old']).hexdigest()
         (self.shared / 'sources' / digest).write_bytes(files['/old'])
-        (self.work / 'github.pins').write_text(f'{digest} {github}\n')
-        write(f'Project({{ namespace: "acme/tools", url: "{github}", directory: "sub" }})', 'acme/tools/world', '^0.2.0', 'github.pins')
+        (self.work / 'six.lock').write_text(f'{digest} {github}\n')
+        write(f'Project({{ namespace: "acme/tools", url: "{github}", directory: "sub" }})', 'acme/tools/world', '^0.2.0')
         self.assertEqual(told(brief=True), ['p:acme/tools/world@0.2.1 from github.com/acme/tools'])
         # What another project's package discovers is its own too.
         self.assertEqual(result(use('/found'), 'hello@1.0.0').read_text(), 'hello 1.0.0\nworld 0.2.1\n')
@@ -411,7 +418,7 @@ class Six(unittest.TestCase):
         # All that a plan says about a package of another repository.
         show = lambda name, version, output, text: f'Package.new({{ name: "{name}", version: "{version}", outputs: ["{output}"], build: |_| Build.task("//{name}@{version}", "package", Capture({{ toolchain: "node.lock", argv: ["/bin/cat", "text"], env: [], inputs: [Build.text("{text}", "text")], output: "{output}" }})) }})'
         shown = ', '.join([show('hello', '1.9.0', 'greeting', 'old'), show('hello', '1.10.0', 'greeting', 'new'), show('other', '1.0.0', 'result', 'other')])
-        packages = f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Package.Target -> List(Package)\n\tall = |_| [{shown}]\n}}\n'
+        packages = f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : List(Package)\n\tall = [{shown}]\n}}\n'
         archive = self.archive({'plan.roc': self.exporting, 'Packages.roc': packages}, top='top/')
         _, env, origin, _ = self.https({'/tools': archive})
         head = 'app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Package\nimport pf.Plan\n\n'
@@ -421,9 +428,10 @@ class Six(unittest.TestCase):
 
         result = self.work / 'result'
         write('hello, other')
-        self.assertIn('run `six pin six.pins`', self.cli('build', env=env, code=1))
-        self.cli('pin', env=env)
-        self.assertEqual((self.work / 'six.pins').read_text(), f'{hashlib.sha256(archive).hexdigest()} {origin}/tools\n')
+        self.assertIn('run `six lock`', self.cli('build', env=env, code=1))
+        self.assertIn('run `six lock hello`', self.cli('build', 'hello', env=env, code=1))
+        self.cli('lock', env=env)
+        self.assertEqual((self.work / 'six.lock').read_text(), f'{hashlib.sha256(archive).hexdigest()} {origin}/tools\n')
         # With no group `runtime`, that is every output, and each has its own too.
         self.cli('build', env=env)
         self.assertEqual({path.name: path.read_text() for path in result.iterdir()}, {'greeting': 'new', 'result': 'other'})
@@ -443,7 +451,7 @@ class Six(unittest.TestCase):
 
         # GitHub's archives need only a commit. This one is already cached.
         commit = '0123456789abcdef0123456789abcdef01234567'
-        (self.work / 'six.pins').write_text(f'{hashlib.sha256(archive).hexdigest()} https://codeload.github.com/acme/tools/tar.gz/{commit}\n')
+        (self.work / 'six.lock').write_text(f'{hashlib.sha256(archive).hexdigest()} https://codeload.github.com/acme/tools/tar.gz/{commit}\n')
         write('hello', f'GitHub("acme/tools", "{commit}")')
         self.cli('build', env=env)
         self.assertEqual((result / 'greeting').read_text(), 'new')
@@ -454,7 +462,7 @@ class Six(unittest.TestCase):
         files = {}
         _, env, origin, _ = self.https(files)
         crates = {str(path.relative_to(ROOT / 'examples')): path.read_text() for path in (ROOT / 'examples/cargo').rglob('*') if path.is_file() and 'target' not in path.parts}
-        head = 'import pf.Build\nimport pf.Cargo\nimport pf.Package\nimport pf.Pnpm\n\nPackages := [].{\n\tall : Package.Target -> List(Package)\n\tall = |_| ['
+        head = 'import pf.Build\nimport pf.Cargo\nimport pf.Package\nimport pf.Pnpm\n\nPackages := [].{\n\tall : List(Package)\n\tall = ['
         task = lambda toolchain, inputs, argv='["/bin/cat", "text"]': f'Build.task("//stolen", "package", Capture({{ toolchain: "{toolchain}", argv: {argv}, env: [], inputs: [{inputs}], output: "result" }}))'
 
         def project(path, *packages, extra=None):
@@ -468,21 +476,20 @@ class Six(unittest.TestCase):
         project('/out', reads('.out/six'))
         project('/named', f'name: "app", version: "1.0.0", build: |_| {task("node.lock", """Build.artifact({ producer: "//private" }, "result", "text")""")}')
         project('/lock', f'name: "app", version: "1.0.0", build: |_| {task("theirs.lock", """Build.text("x", "text")""")}')
-        project('/unpinned', 'name: "app", version: "1.0.0", build: |_| Build.fetch({ name: "//file", group: "package", url: "https://static.crates.io/x", digest: Unpinned("six.pins"), unpack: File })')
+        project('/unpinned', 'name: "app", version: "1.0.0", build: |_| Build.fetch({ name: "//file", group: "package", url: "https://static.crates.io/x", digest: Locked, unpack: File })')
         project('/elsewhere', f'name: "app", version: "1.0.0", build: |_| Build.fetch({{ name: "//file", group: "package", url: "https://example.com/x", digest: Sha256("{"0" * 64}"), unpack: File }})')
         # This one takes its package from a third project.
-        nested = f'name: "app", version: "1.0.0", outputs: ["app"], build: |_| Package.resolve({{ name: "//q", sources: [Project({{ namespace: "deep", url: "{origin}/crates", directory: "sub" }})], needs: [Package.require("deep/app", "1.0.0")], pins: "nested.pins" }}).and_then(|chosen| Package.build(chosen, "deep/app"))'
-        project('/nested', nested, extra={'nested.pins': f'{hashlib.sha256(files["/crates"]).hexdigest()} {origin}/crates\n'})
+        nested = f'name: "app", version: "1.0.0", outputs: ["app"], build: |_| Package.resolve({{ name: "//q", sources: [Project({{ namespace: "deep", url: "{origin}/crates", directory: "sub" }})], needs: [Package.require("deep/app", "1.0.0")] }}).and_then(|chosen| Package.build(chosen, "deep/app"))'
+        project('/nested', nested, extra={'six.lock': f'{hashlib.sha256(files["/crates"]).hexdigest()} {origin}/crates\n'})
         (self.work / 'secret.txt').write_text('host secret')
         shutil.copy(ROOT / 'node.lock', self.work / 'theirs.lock')
-        (self.work / 'six.pins').write_text('')
 
         def use(path, code=0, outputs='["result"]', after=''):
-            self.write_packages(f'Project({{ namespace: "acme", url: "{origin}{path}", directory: "sub" }})', 'acme/app', '1.0.0', 'six.pins', outputs=outputs, after=after)
+            self.write_packages(f'Project({{ namespace: "acme", url: "{origin}{path}", directory: "sub" }})', 'acme/app', '1.0.0', outputs=outputs, after=after)
             text = self.plan.read_text()
             private = 'Build.task("//private", "runtime", Capture({ toolchain: "node.lock", argv: ["/bin/cat", "text"], env: [], inputs: [Build.source("secret.txt", "text")], output: "result" })), '
             self.plan.write_text(text.replace('outputs: [Build.target', f'outputs: [{private}Build.target'))
-            log = self.cli('pin', 'six.pins', env=env, code=code)
+            log = self.cli('lock', env=env, code=code)
             return log if code else self.cli('build', env=env)
 
         run = lambda log: subprocess.check_output([self.work / log.split('artifact //cargo:app@0.1.0/app/app: ')[1].splitlines()[0]], text=True)
@@ -502,7 +509,7 @@ class Six(unittest.TestCase):
         self.assertEqual(told, [f'p:acme/app@1.0.0 from {origin}/nested', f'q:deep/app@1.0.0 from {origin}/crates'])
         # pnpm installs the project's workspace and runs its scripts.
         pnpm = {str(path.relative_to(ROOT / 'examples')): path.read_text() for path in (ROOT / 'examples/pnpm').rglob('*') if path.is_file() and not {'node_modules', 'dist'} & set(path.parts)}
-        installed = 'Pnpm.install({ name: "//pnpm", group: "pnpm", root: "pnpm", node: Build.ready("node.lock"), pins: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: ["build"], outputs: ["dist"], env: [] })'
+        installed = 'Pnpm.install({ name: "//pnpm", group: "pnpm", root: "pnpm", node: Build.ready("node.lock"), config: ["pnpm-workspace.yaml"], sources: [], scripts: ["build"], outputs: ["dist"], env: [] })'
         project('/pnpm', f'name: "app", version: "1.0.0", outputs: ["log"], build: |_| {installed}.and_then(|workspace| Pnpm.run(workspace, {{ name: "//pnpm:start", group: "pnpm", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] }}))', extra=pnpm)
         log = use('/pnpm', outputs='["log"]')
         self.assertIn('Hello, pnpm!', (self.work / log.split('artifact //pnpm:start/log: ')[1].splitlines()[0]).read_text())
@@ -513,7 +520,7 @@ class Six(unittest.TestCase):
                 log = use(path, code=1)
                 self.assertIn(reason, log)
                 self.assertNotIn('building //stolen', log)
-        self.assertNotIn('static.crates.io', (self.work / 'six.pins').read_text())
+        self.assertNotIn('static.crates.io', (self.work / 'six.lock').read_text())
 
     def authority(self):
         """Stands in for sigstore: an executor that trusts its keys, and what signs attestations."""
@@ -615,7 +622,7 @@ class Six(unittest.TestCase):
             import pf.Package
             import pf.Plan
 
-            resolved = Package.resolve({ name: "//p", sources: [SOURCE], needs: [Package.require("NAME", "^1.0.0")], pins: "PINS" })
+            resolved = Package.resolve({ name: "//p", sources: [SOURCE], needs: [Package.require("NAME", "^1.0.0")] })
 
             plan : Plan
             plan = {
@@ -633,10 +640,10 @@ class Six(unittest.TestCase):
 
         # The publisher also has a directory of links, which an archive must keep.
         links = '	Build.task("//tree", "runtime", Run({ toolchain: "node.lock", argv: ["/bin/sh", "-c", "mkdir -p t/d/e; cat /proc/sys/kernel/random/uuid >t/d/f; ln -s d/f t/l"], env: [], inputs: [Build.text("x", "x")], outputs: [Build.tree("t", "t")] })),\n\t],'
-        exported = plan.replace('\n\t],', '\n' + links).replace('PLATFORM', '.out/platform/main.roc').replace('SOURCE', 'Here(Packages.all)').replace('NAME', 'app').replace('PINS', '').replace('SALT', 'x').replace('import pf.Plan\n', 'import pf.Plan\nimport Packages\n').replace('plan = {\n', 'plan = {\n\texports: Packages.all,\n')
+        exported = plan.replace('\n\t],', '\n' + links).replace('PLATFORM', '.out/platform/main.roc').replace('SOURCE', 'Here(Packages.all)').replace('NAME', 'app').replace('SALT', 'x').replace('import pf.Plan\n', 'import pf.Plan\nimport Packages\n').replace('plan = {\n', 'plan = {\n\texports: Packages.all,\n')
 
         def tools(**changes):
-            files = {'plan.roc': exported, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Package.Target -> List(Package)\n\tall = |_| [{package("app", "lib")}, {package("lib")}]\n}}\n',
+            files = {'plan.roc': exported, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : List(Package)\n\tall = [{package("app", "lib")}, {package("lib")}]\n}}\n',
                      'six.cache': json.dumps(offer | changes), 'app/text': 'app\n', 'lib/text': 'lib\n'}
             for name, text in files.items():
                 (theirs / name).parent.mkdir(parents=True, exist_ok=True)
@@ -660,8 +667,8 @@ class Six(unittest.TestCase):
             digest = hashlib.sha256(data.getvalue()).hexdigest()
             (self.shared / 'sources').mkdir(exist_ok=True)
             (self.shared / 'sources' / digest).write_bytes(data.getvalue())
-            (self.work / 'six.pins').write_text(f'{digest} {url}\n')
-            self.plan.write_text(plan.replace('PLATFORM', 'platform/main.roc').replace('SOURCE', f'Project({{ namespace: "acme", url: "{url}", directory: "" }})').replace('NAME', 'acme/app').replace('PINS', 'six.pins').replace('SALT', salt))
+            (self.work / 'six.lock').write_text(f'{digest} {url}\n')
+            self.plan.write_text(plan.replace('PLATFORM', 'platform/main.roc').replace('SOURCE', f'Project({{ namespace: "acme", url: "{url}", directory: "" }})').replace('NAME', 'acme/app').replace('SALT', salt))
 
         def fresh():
             for place in (self.shared / 'actions', self.shared / 'store', self.out / 'published'):
@@ -1674,7 +1681,7 @@ fi
         data = io.BytesIO()
         packed = 'Package.new({ name: "app", version: "1.0.0", build: |_| Build.task("//made", "package", Run({ toolchain: "node.lock", argv: ["/bin/true"], env: [], inputs: [Build.source("text", "text")], outputs: [Build.output("result", "result")] })) })'
         with tarfile.open(fileobj=data, mode='w:gz') as tar:
-            for name, text in {'text': '', 'plan.roc': self.exporting, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Package.Target -> List(Package)\n\tall = |_| [{packed}]\n}}\n',
+            for name, text in {'text': '', 'plan.roc': self.exporting, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : List(Package)\n\tall = [{packed}]\n}}\n',
                                'six.cache': '{"from":"ghcr.io/acme/tools/six","github":7,"workflow":"acme/six/.github/workflows/publish.yml","ref":"refs/heads/main"}'}.items():
                 info = tarfile.TarInfo(f'top/{name}')
                 info.size = len(text)
@@ -1683,7 +1690,7 @@ fi
         digest = hashlib.sha256(data.getvalue()).hexdigest()
         (far / 'six/sources').mkdir(exist_ok=True)
         (far / 'six/sources' / digest).write_bytes(data.getvalue())
-        (repo / 'six.pins').write_text(f'{digest} {url}\n')
+        (repo / 'six.lock').write_text(f'{digest} {url}\n')
         (repo / 'plan.roc').write_text(textwrap.dedent(f"""\
             app [plan] {{ pf: platform ".out/platform/main.roc", roc: "0.1.0" }}
 
@@ -1691,7 +1698,7 @@ fi
             import pf.Package
             import pf.Plan
 
-            resolved = Package.resolve({{ name: "//p", sources: [Project({{ namespace: "acme", url: "{url}", directory: "" }})], needs: [Package.require("acme/app", "^1.0.0")], pins: "six.pins" }})
+            resolved = Package.resolve({{ name: "//p", sources: [Project({{ namespace: "acme", url: "{url}", directory: "" }})], needs: [Package.require("acme/app", "^1.0.0")] }})
 
             plan : Plan
             plan = {{ outputs: [Build.target({{ name: "//app", group: "runtime", outputs: ["result"] }}, resolved.and_then(|all| Package.build(all, "acme/app")))] }}
@@ -1704,12 +1711,12 @@ fi
 
     def test_artifact_bytes(self):
         self.serve()
-        self.assertEqual(self.cli('build').count('building //app:'), 2)
+        self.assertEqual(self.cli('build').count('building //app:'), 3)
         source = self.work / 'demo/src/message.txt'
         source.write_text('changed bytes\n')
         log = self.cli('build')
         self.assertEqual(log.count('building //app:'), 2, log)
-        binary = self.work / log.split('artifact //app:server/six-demo: ')[1].splitlines()[0]
+        binary = self.work / log.split('artifact //app:server/cargo/six-demo: ')[1].splitlines()[0]
         self.assertEqual(subprocess.check_output([binary]), b'CHANGED BYTES\n')
         source.write_text('CHANGED bytes\n')
         log = self.cli('build')
@@ -1726,9 +1733,9 @@ fi
                 self.serve()
                 shutil.rmtree(self.shared / 'actions')
             log = build()
-            self.assertRegex(log, r'\A  app:generate  \d+\.\d s\n  app:server  \d+\.\d s\n✓ app:server\n    result/six-demo\n2 run, 0 cached, \d+\.\d s\n\Z')
+            self.assertRegex(log, r'\A  app:generate  \d+\.\d s\n  app:server/cargo  \d+\.\d s\n✓ app:server\n    result/six-demo\n3 run, 0 cached, \d+\.\d s\n\Z')
             self.assertTrue((self.work / log.splitlines()[3].strip()).is_file())
-            self.assertRegex(build(), r'\A✓ app:server\n    result/six-demo\n0 run, 2 cached, \d+\.\d s\n\Z')
+            self.assertRegex(build(), r'\A✓ app:server\n    result/six-demo\n0 run, 3 cached, \d+\.\d s\n\Z')
             # A failure shows the log of the step that failed, and no other.
             log = build('probe', code=1)
             self.assertIn('undeclared input was unavailable', log)
@@ -2600,11 +2607,12 @@ fi
                 fs::create_dir(format!("{out}/include")).unwrap();
                 fs::write(format!("{out}/include/note.txt"), "shared").unwrap();
                 let library = format!("{out}/libtriple.a");
-                let rustc = Command::new(env::var("RUSTC").unwrap()).args(["--crate-type=rlib", "triple.rs", "-o", &library]).status();
+                let target = format!("--target={}", env::var("TARGET").unwrap());
+                let rustc = Command::new(env::var("RUSTC").unwrap()).args([&target, "--crate-type=rlib", "triple.rs", "-o", &library]).status();
                 assert!(rustc.unwrap().success());
                 let run = |tool: &str, args: &[&str]| assert!(Command::new(env::var(tool).unwrap()).args(args).status().unwrap().success());
-                run("CC", &["--target=x86_64-unknown-linux-musl", "-c", "twice.c", "-o", &format!("{out}/twice.o")]);
-                run("CXX", &["--target=x86_64-unknown-linux-musl", "-c", "loud.cc", "-o", &format!("{out}/loud.o")]);
+                run("CC", &[&target, "-c", "twice.c", "-o", &format!("{out}/twice.o")]);
+                run("CXX", &[&target, "-c", "loud.cc", "-o", &format!("{out}/loud.o")]);
                 run("AR", &["crs", &format!("{out}/libloud.a"), &format!("{out}/twice.o"), &format!("{out}/loud.o")]);
                 println!("cargo:rustc-link-search=native={out}\\ncargo:rustc-link-lib=static=triple\\ncargo:include-dir={out}/include");
                 println!("cargo:rustc-link-lib=static=loud\\ncargo:rustc-link-lib={}", env::var("CXXSTDLIB").unwrap());
@@ -2651,6 +2659,13 @@ fi
         log = self.cli('build', 'app')
         built = self.work / log.split(f'artifact {binary}/app: ')[1].splitlines()[0]
         self.assertEqual(subprocess.check_output([built], text=True), '3 macro 0 424 shared musl true\n')
+        self.assertNotIn('building //', self.cli('build', 'app'))
+
+        # For another target, what runs during the build is still for this machine.
+        log = self.cli('build', 'app', '--target', 'arm64-linux')
+        self.assertEqual(self.machine(re.search(r'^artifact .*/app: (.*/app)$', log, re.M)[1]), 183)
+        self.assertNotIn('host:level@0.1.0:chosen (', log)
+        self.assertIn('Six cannot build Rust for Windows', self.cli('build', 'app', '--target', 'x64-windows', code=1))
         self.assertNotIn('building //', self.cli('build', 'app'))
 
         # Only what a script says and writes reaches the crates that depend on it.
@@ -2821,6 +2836,9 @@ fi
 
         self.assertEqual(build(), (['//app', '//half', '//half:object'], 'hello 42 7\n'))
         self.assertEqual(build(), ([], 'hello 42 7\n'))
+        # Everything that links together follows the target.
+        log = self.cli('build', 'app', '--target', 'arm64-linux')
+        self.assertEqual(self.machine(log.split('artifact //app/app: ')[1].splitlines()[0]), 183)
         (self.work / 'zig/words/words.zig').write_text('pub const hello = "bye";')
         self.assertEqual(build(), (['//app'], 'bye 42 7\n'))
         # A comment leaves the object's bytes alone, so nothing after it runs.
@@ -3174,23 +3192,25 @@ fi
             import pf.Plan
             import pf.Pnpm
 
-            app_ = Pnpm.install({ name: "//app", group: "app", root: "", node: Node.release("24.24.0", Musl), pins: "pnpm.pins", config: [".npmrc", "pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] }).with_origins(["https://npm.jsr.io", "https://codeload.github.com", "https://registry.yarnpkg.com"])
+            app_ = Pnpm.install({ name: "//app", group: "app", root: "", node: Node.release("24.24.0", Musl), config: [".npmrc", "pnpm-workspace.yaml"], sources: [], scripts: [], outputs: [], env: [] }).with_origins(["https://npm.jsr.io", "https://codeload.github.com", "https://registry.yarnpkg.com"])
 
             plan : Plan
             plan = { outputs: [Build.target({ name: "//ran", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:ran", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))] }
             """)
         (repo / 'plan.roc').write_text(plan)
-        log = self.cli('pin', 'pnpm.pins', cwd=repo)
+        log = self.cli('lock', cwd=repo)
         self.assertEqual((repo / log.split('artifact //app:ran/log: ')[1].splitlines()[0]).read_text(), '1m,true,true\n')
-        # Only what neither package.json nor the lockfile hashes needs a pin.
-        self.assertEqual([line.split(' ')[1] for line in (repo / 'pnpm.pins').read_text().splitlines()],
+        # Only what neither package.json nor the lockfile hashes is in Six's lock.
+        self.assertEqual([line.split(' ')[1] for line in (repo / 'six.lock').read_text().splitlines()],
                          [archive, f"https://registry.yarnpkg.com/pnpm/-/pnpm-{ten.split('@')[1].split('+')[0]}.tgz"])
         self.assertNotIn('building //app', self.cli('build', cwd=repo))
         (repo / 'plan.roc').write_text(plan.replace('"https://npm.jsr.io", ', ''))
         self.assertIn('fetches from an undeclared origin', self.cli('build', cwd=repo, code=1))
-        (repo / 'plan.roc').write_text(plan.replace('"pnpm.pins"', '""'))
-        self.assertIn('has no SHA-512 integrity', self.cli('build', cwd=repo, code=1))
         (repo / 'plan.roc').write_text(plan)
+        lock = (repo / 'six.lock').read_text()
+        (repo / 'six.lock').unlink()
+        self.assertIn('six.lock has no hash for it; run `six lock`', self.cli('build', cwd=repo, code=1))
+        (repo / 'six.lock').write_text(lock)
 
         # pnpm clones what other hosts keep in git, so it gets their archives of
         # the commit instead. Two packages here share one.
@@ -3212,7 +3232,7 @@ fi
             f'\n  {part}@git+{origin}/me/repo.git#{commit}&path:/{part}: {{}}\n' for part in ('one', 'two'))
         (repo / 'pnpm-lock.yaml').write_text(locked)
         (repo / 'plan.roc').write_text(plan.replace('https://npm.jsr.io', origin))
-        log = self.cli('pin', 'pnpm.pins', cwd=repo, env=env)
+        log = self.cli('lock', cwd=repo, env=env)
         self.assertEqual((repo / log.split('artifact //app:ran/log: ')[1].splitlines()[0]).read_text(), 'onetwo\n')
         self.assertEqual(len(requests), 1)
         (repo / 'pnpm-lock.yaml').write_text(locked.replace(f'repo: {origin}', 'repo: file:///srv'))
@@ -3284,15 +3304,13 @@ fi
                 (repo / 'package.json').write_text(json.dumps(manifest | {'packageManager': f'pnpm@{version}{newer[version]}'}))
                 (repo / 'plan.roc').write_text(plan.replace('Build.ready("node.lock")', f'Node.release("24", {libc})'))
                 if version == '12.30.1' and libc == 'Musl':
-                    self.assertIn(f'pnpm-lock.yaml does not pin @pnpm/exe.linux-{cpu}-musl@12.30.1', build(six, 1))
-                    # `pmOnFail: ignore` leaves pnpm out of the lockfile, so a file of pins has it.
-                    unpinned = (repo / 'plan.roc').read_text()
-                    (repo / 'plan.roc').write_text(unpinned.replace('pins: ""', 'pins: "pnpm.pins"'))
+                    # `pmOnFail: ignore` leaves pnpm out of the lockfile, so Six's lock has it.
                     workspace = (repo / 'pnpm-workspace.yaml').read_text()
                     (repo / 'pnpm-workspace.yaml').write_text(workspace + 'pmOnFail: ignore\n')
-                    subprocess.run([six, 'pin', 'pnpm.pins'], cwd=repo, check=True, capture_output=True, timeout=900)
-                    self.assertIn(f'/@pnpm/exe.linux-{cpu}-musl/-/', (repo / 'pnpm.pins').read_text())
-                    (repo / 'plan.roc').write_text(unpinned)
+                    self.assertIn('run `six lock`', build(six, 1))
+                    subprocess.run([six, 'lock'], cwd=repo, check=True, capture_output=True, timeout=900)
+                    self.assertIn(f'/@pnpm/exe.linux-{cpu}-musl/-/', (repo / 'six.lock').read_text())
+                    (repo / 'six.lock').unlink()
                     (repo / 'pnpm-workspace.yaml').write_text(workspace)
                     (repo / 'pnpm-lock.yaml').write_text(PNPM_12_PIN + locked)
                 path = build(six).split('artifact //pnpm:start/log: ')[1].splitlines()[0]
@@ -3317,7 +3335,7 @@ fi
             import pf.Plan
             import pf.Pnpm
 
-            app_ = Pnpm.install({ name: "//app", group: "app", root: "", node: NODE, pins: "", config: [], sources: [], scripts: [], outputs: [], env: [] })
+            app_ = Pnpm.install({ name: "//app", group: "app", root: "", node: NODE, config: [], sources: [], scripts: [], outputs: [], env: [] })
 
             plan : Plan
             plan = { outputs: [Build.target({ name: "//version", group: "runtime", outputs: ["log"] }, app_.and_then(|workspace| Pnpm.run(workspace, { name: "//app:version", group: "app", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] })))] }
@@ -3562,8 +3580,8 @@ fi
             else:
                 self.assertEqual((repo / log.split('artifact //workspace/.:run:ran/log: ')[1].splitlines()[0]).read_text(), expected)
 
-    def test_elm_pins(self):
-        # `six pin` records what the plan downloads, and other builds refuse to.
+    def test_elm_lock(self):
+        # `six lock` records what the plan downloads, and other builds refuse to.
         repo = self.work / 'elm'
         repo.mkdir()
         versions = {'elm/json': '1.1.4', 'elm/core': '1.0.5'}
@@ -3576,15 +3594,13 @@ fi
             import pf.Plan
 
             plan : Plan
-            plan = { outputs: [Build.target({ name: "//elm", group: "runtime", outputs: ["home"] }, Elm.home({ name: "//elm:home", group: "elm", projects: ["elm.json"], extra: ["elm/json@1.1.3"], pins: "elm.pins", node: Build.ready("node.lock") }))] }
+            plan = { outputs: [Build.target({ name: "//elm", group: "runtime", outputs: ["home"] }, Elm.home({ name: "//elm:home", group: "elm", projects: ["elm.json"], extra: ["elm/json@1.1.3"], node: Build.ready("node.lock") }))] }
             """))
-        pins = repo / 'elm.pins'
-        pins.write_text('')
-        self.assertIn('elm.pins has no hash for it; run `six pin elm.pins`', self.cli('build', cwd=repo, code=1))
-        self.assertEqual(pins.read_text(), '')
-        pins.unlink()
-        self.cli('pin', 'elm.pins', cwd=repo)
-        text = pins.read_text()
+        lock = repo / 'six.lock'
+        self.assertIn('six.lock has no hash for it; run `six lock`', self.cli('build', cwd=repo, code=1))
+        self.assertFalse(lock.exists())
+        self.cli('lock', cwd=repo)
+        text = lock.read_text()
         self.assertEqual([line.split(' ')[1] for line in text.splitlines()], [
             f'https://codeload.github.com/elm/{name}/legacy.zip/refs/tags/{version}' for name, version in [('core', '1.0.5'), ('json', '1.1.3'), ('json', '1.1.4')]])
         log = self.cli('build', cwd=repo)
@@ -3594,15 +3610,15 @@ fi
         # Elm reads names by length, then the newest version before the others.
         self.assertEqual((packages / 'registry.dat').read_bytes(),
                          (3).to_bytes(8) + (2).to_bytes(8) + b'\x03elm\x04core\x01\x00\x05' + bytes(8) + b'\x03elm\x04json\x01\x01\x04' + (1).to_bytes(8) + b'\x01\x01\x03')
-        # A later pin adds what is missing, and never replaces a hash.
+        # A later run adds what is missing, and never replaces a hash.
         lines = text.splitlines(True)
-        pins.write_text(lines[0])
-        self.cli('pin', 'elm.pins', cwd=repo)
-        self.assertEqual(pins.read_text(), text)
+        lock.write_text(lines[0])
+        self.cli('lock', cwd=repo)
+        self.assertEqual(lock.read_text(), text)
         wrong = ('0' if text[0] != '0' else '1') + text[1:]
-        pins.write_text(wrong)
-        self.assertIn('SourceChecksumMismatch', self.cli('pin', 'elm.pins', cwd=repo, code=1))
-        self.assertEqual(pins.read_text(), wrong)
+        lock.write_text(wrong)
+        self.assertIn('SourceChecksumMismatch', self.cli('lock', cwd=repo, code=1))
+        self.assertEqual(lock.read_text(), wrong)
 
     def test_pub(self):
         # A workspace member, a `path:` package, and hosted packages.
@@ -3912,7 +3928,6 @@ fi
                 group: "x",
                 root: "",
                 node: Build.ready("node.lock"),
-                pins: "",
                 config: ["pnpm-workspace.yaml", "patches/n.patch"],
                 sources: [],
                 scripts: ["build"],
@@ -4381,19 +4396,19 @@ exec {shutil.which('bwrap')} "$@"
         log = subprocess.check_output(['bash', 'run.sh', '-v'], cwd=self.work, text=True, timeout=30)
         self.assertIn(f'executor pid {server.pid}: building generation 2', log)
         self.assertIn('cache hit //app:generate', log)
-        self.assertIn('building //app:server', log)
+        self.assertIn('building //app:server/cargo', log)
         for invalid, reason in [(original.replace('[Build.artifact(message, ', '[Build.artifact({ producer: "//missing" }, "x", "x"), Build.artifact(message, '), 'UnknownDependency'),
                                 (original + '\nbroken = 1 + "x"\n', 'ConfigureFailed')]:
             self.plan.write_text(invalid)
             self.assertIn(reason, self.cli('build', code=1))
             self.assertIn(f'executor pid {server.pid}: generation 2,', self.cli('status'))
         self.plan.write_text(original)
-        self.assertEqual(self.cli('build').count('cache hit //app:'), 2)
+        self.assertEqual(self.cli('build').count('cache hit //app:'), 3)
         self.assertIn('undeclared input was unavailable', self.cli('build', 'probe', code=1))
         self.assertIn('cache hit //app:server', self.cli('build'))
         server.kill()
         server.wait(timeout=5)
-        self.assertEqual(self.cli('build').count('cache hit //app:'), 2)
+        self.assertEqual(self.cli('build').count('cache hit //app:'), 3)
         restarted = self.serve()
         self.assertIn(f'executor pid {restarted.pid}: building generation 1', self.cli('build'))
         self.cli('stop')
@@ -4422,7 +4437,7 @@ exec {shutil.which('bwrap')} "$@"
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(6)
             client.connect(str(self.sock))
-            client.sendall(b'SXR9')
+            client.sendall(b'SXR0')
             self.assertIn(b'unsupported protocol version', client.makefile('rb').read())
         self.assertIn('generation 0,', self.cli('status'))
 

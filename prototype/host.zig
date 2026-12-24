@@ -6,8 +6,8 @@ const builtin = @import("builtin");
 const abi = @import(".out/roc_platform_abi.zig");
 const engine = @import("engine.zig");
 
-/// The choices to replay, and all the data they read, in order.
-const Trail = struct { names: []const []const u8 = &.{}, data: []const []const u8 = &.{} };
+/// What the build is for, the choices to replay, and all the data they read, in order.
+const Trail = struct { target: []const u8, names: []const []const u8 = &.{}, data: []const []const u8 = &.{} };
 const Context = struct { io: std.Io, allocator: std.mem.Allocator, out: std.Io.File, trail: Trail };
 var context: *Context = undefined;
 var roc_host: *abi.RocHost = undefined;
@@ -41,13 +41,13 @@ fn copyFetch(value: abi.AggregateOrFetchOrRun) !@FieldType(engine.Task, "fetch")
     const unpack = try copyString(spec.unpack);
     const digest = try copyString(spec.digest);
     const sha256 = std.mem.startsWith(u8, digest, "sha256:");
-    const unpinned = std.mem.startsWith(u8, digest, "unpinned:");
+    const unlocked = std.mem.eql(u8, digest, "locked");
     return .{
         .path = "source",
         .url = try copyString(spec.url),
         .sha256 = if (sha256) digest["sha256:".len..] else null,
-        .integrity = if (sha256 or unpinned) null else try integrity(digest),
-        .unpinned = if (unpinned) digest["unpinned:".len..] else null,
+        .integrity = if (sha256 or unlocked) null else try integrity(digest),
+        .unlocked = unlocked,
         .unpack = if (unpack.len > 0) unpack else null,
         .strip = if (unpack.len > 0) spec.strip else null,
     };
@@ -114,7 +114,7 @@ fn copyWorkspace(value: anytype) !?engine.Workspace {
     return .{ .files = files, .directory = try copyString(value.directory), .plan = try copyString(value.plan), .uses = uses };
 }
 
-fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]const engine.Task {
+fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]engine.Task {
     const tasks = try context.allocator.alloc(engine.Task, values.length);
     for (values.items(), tasks) |value, *task| task.* = .{
         .name = try copyString(value.name),
@@ -157,7 +157,7 @@ fn rocStrings(values: []const []const u8) abi.RocList(abi.RocStr) {
 
 /// Empty when the executor wants the plan.
 export fn roc_trail() callconv(.c) abi.HostTrail {
-    return .{ .names = rocStrings(context.trail.names), .data = rocStrings(context.trail.data) };
+    return .{ .target = .fromSlice(context.trail.target, roc_host), .names = rocStrings(context.trail.names), .data = rocStrings(context.trail.data) };
 }
 
 export fn roc_fail(message: abi.RocStr) callconv(.c) i32 {
@@ -211,9 +211,10 @@ fn readTexts(io: std.Io, allocator: std.mem.Allocator, kind: []const u8) ![]cons
     }
 }
 
-/// `six-configure FILE` writes the plan to FILE. An action runs
-/// `six-configure --expand FILE` for the graph that choices lead to: `names`
-/// holds their names, and `data` all that they read. `--copy FROM TO` turns a
+/// `six-configure FILE [TARGET]` writes the plan to FILE. An action runs
+/// `six-configure --expand FILE` for the graph that choices lead to: `target`
+/// says what the build is for, `names` holds the choices' names, and `data` all
+/// that they read. `--copy FROM TO` turns a
 /// text of the plan into an output, for which not every toolchain has a tool.
 fn run(process_args: std.process.Args) !c_int {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -222,7 +223,7 @@ fn run(process_args: std.process.Args) !c_int {
     const args = try process_args.toSlice(allocator);
     const copy = args.len == 4 and std.mem.eql(u8, args[1], "--copy");
     const expand = args.len == 3 and std.mem.eql(u8, args[1], "--expand");
-    if (args.len != 2 and !expand and !copy) {
+    if (args.len != 2 and args.len != 3 and !copy) {
         std.debug.print("six-configure is run by the executor; use `.out/six build [GROUP]`\n", .{});
         return 2;
     }
@@ -233,11 +234,15 @@ fn run(process_args: std.process.Args) !c_int {
         try std.Io.Dir.cwd().copyFile(args[2], std.Io.Dir.cwd(), args[3], io, .{});
         return 0;
     }
-    const trail: Trail = if (expand) .{ .names = try readTexts(io, allocator, "names"), .data = try readTexts(io, allocator, "data") } else .{};
+    const trail: Trail = if (expand) .{
+        .target = try std.Io.Dir.cwd().readFileAlloc(io, "target", allocator, .limited(64)),
+        .names = try readTexts(io, allocator, "names"),
+        .data = try readTexts(io, allocator, "data"),
+    } else .{ .target = if (args.len == 3) args[2] else @tagName(engine.Target.default(false)) };
     var ctx = Context{
         .io = io,
         .allocator = allocator,
-        .out = try std.Io.Dir.cwd().createFile(io, args[args.len - 1], .{}),
+        .out = try std.Io.Dir.cwd().createFile(io, args[if (expand) 2 else 1], .{}),
         .trail = trail,
     };
     defer ctx.out.close(io);

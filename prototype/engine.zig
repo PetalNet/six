@@ -9,6 +9,19 @@ const cleanup = @import("cleanup.zig");
 
 const windows = builtin.os.tag == .windows;
 pub const native = "linux-" ++ @tagName(builtin.cpu.arch);
+/// What a build is for. Its names are those of Build.roc's `Target`.
+pub const Target = enum(u2) {
+    @"x64-linux",
+    @"arm64-linux",
+    @"x64-windows",
+    @"arm64-windows",
+
+    /// This machine, or rather what runs its actions.
+    pub fn default(wsl: bool) Target {
+        const arm = builtin.cpu.arch == .aarch64;
+        return if (windows and !wsl) (if (arm) .@"arm64-windows" else .@"x64-windows") else if (arm) .@"arm64-linux" else .@"x64-linux";
+    }
+};
 pub const default_target = std.meta.stringToEnum(Platform, @tagName(builtin.os.tag) ++ "-" ++ @tagName(builtin.cpu.arch)).?;
 pub const Platform = enum {
     @"linux-x86_64",
@@ -189,7 +202,7 @@ pub const Workspace = struct {
 /// A graph chosen by an action at build time. All its tasks run. They may
 /// depend on each other and on any task their chooser can see. `result` names
 /// one of those, unless nothing uses the graph's outputs.
-pub const Fragment = struct { tasks: []const Task, result: ?[]const u8 };
+pub const Fragment = struct { tasks: []Task, result: ?[]const u8 };
 /// Limits on chosen graphs, which could otherwise grow without end.
 const max_tasks = 16384;
 const max_depth = 64;
@@ -1684,9 +1697,6 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         };
         const tree = Tree.list(io, allocator, path, input.exclude) catch |err| {
             try log.print("cannot read input {s} of {s}\n", .{ path, task.name });
-            // Someone who just cloned a repository, or has just added a package.
-            if (err == error.FileNotFound and input.source != null and std.mem.endsWith(u8, path, ".pins"))
-                try log.print("run `six pin {s}` to write it\n", .{path});
             return err;
         };
         trees[i] = tree;
@@ -2337,8 +2347,8 @@ pub const Options = struct {
     downloads: usize,
     /// Start nothing more after a failure.
     fail_fast: bool = false,
-    /// The file that gains the pins it lacks.
-    pins: ?[]const u8 = null,
+    /// Whether the lock gains the pins that it lacks.
+    locking: bool = false,
     /// Packages to compile although their repository publishes results.
     compile: []const []const u8 = &.{},
     /// Where to write what the build made, for others to download.
@@ -2357,8 +2367,7 @@ pub const Outcome = struct {
 };
 
 /// Builds the selected group from an analyzed plan. Downloads without a pin
-/// fail, unless they lack one in the file `pins`, which then gains it. After a
-/// failure, tasks that do not need the failed one still run.
+/// fail, unless `locking` adds them to the lock. After a failure, tasks that do not need the failed one still run.
 pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, plan: *const Plan, group: []const u8, report: ?Report, options: Options) !Outcome {
     const dynamic = for (plan.tasks) |task| {
         if (task.chooses) break true;
@@ -2371,7 +2380,8 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     defer scheduler.times.save(io) catch |err| log.print("cannot write {s}: {s}\n", .{ times.path, @errorName(err) }) catch {};
     scheduler.report = report;
     for (scheduler.jobs) |*job| {
-        job.pins = options.pins;
+        job.locking = options.locking;
+        job.group = group;
         job.prebuilt = &published;
         job.notices = &scheduler.workers.queue;
         if (report != null) job.messages = &scheduler.workers.queue;
@@ -2444,6 +2454,14 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     return outcome;
 }
 
+/// Gives downloads the pins that the workspace's lock has for them.
+pub fn unlock(io: std.Io, a: std.mem.Allocator, tasks: []Task) !void {
+    const text = for (tasks) |task| {
+        if (task.fetch) |source| if (source.unlocked) break try download.readLock(io, a, download.lock_path);
+    } else return;
+    for (tasks) |*task| if (task.fetch) |*source| source.unlock(text);
+}
+
 /// Whether a task is a part of another's choice or of a CI job, which
 /// `Build.choices` and Plan.roc name after it with a number.
 fn isPart(tasks: []const Task, task: Task) bool {
@@ -2481,7 +2499,7 @@ pub fn list(allocator: std.mem.Allocator, out: *std.Io.Writer, plan: *const Plan
 const Graph = struct {
     const Scope = struct { names: std.StringHashMapUnmanaged(u32) = .empty, parent: ?*const Scope, depth: usize, origins: []const []const u8 = &.{}, project: ?*const Project = null };
     /// The other project that a scope belongs to.
-    const Project = struct { package: []const u8, url: []const u8, directory: []const u8 };
+    const Project = struct { package: []const u8, url: []const u8, directory: []const u8, lock: []const u8 };
     /// What the archive and the compiled plan are called in a project's scopes.
     const project_files = "//project:files";
     const project_plan = "//project:plan";
@@ -2527,7 +2545,7 @@ const Graph = struct {
             const adopted = try self.a.alloc(Task, fragment.tasks.len);
             for (fragment.tasks, adopted) |chosen, *own| own.* = try self.adopt(chosen, project);
             fragment.tasks = adopted;
-        }
+        } else try unlock(scheduler.io, self.a, fragment.tasks);
         var local: std.StringHashMapUnmanaged(usize) = .empty;
         for (fragment.tasks, 0..) |chosen, i| {
             if (try local.fetchPut(self.a, chosen.name, i) != null) return error.DuplicateTaskName;
@@ -2595,11 +2613,14 @@ const Graph = struct {
         for (workspace.uses) |use| {
             if ((try scope.names.fetchPut(self.a, use.name, try self.dependency(chooser, use.task))) != null) return error.DuplicateTaskName;
         }
+        const archive = self.tasks.items[files].fetch orelse return error.InvalidInput;
+        if (workspace.directory.len > 0) try checkPath(workspace.directory);
         const project = try self.a.create(Project);
         project.* = .{
             .package = task.name,
-            .url = (self.tasks.items[files].fetch orelse return error.InvalidInput).url,
+            .url = archive.url,
             .directory = workspace.directory,
+            .lock = try download.readLock(self.scheduler.io, self.a, try std.fs.path.join(self.a, &.{ self.scheduler.results[files].?.path, workspace.directory, download.lock_path })),
         };
         scope.project = project;
         return scope;
@@ -2616,10 +2637,13 @@ const Graph = struct {
         const log = self.scheduler.log;
         for (chosen.name) |c| if (std.ascii.isControl(c)) return error.InvalidTaskName;
         var task = chosen;
-        if (task.fetch) |source| if (source.unpinned != null) {
-            try log.print("{s} of {s} has no pin for {s}, which only that project can add\n", .{ task.name, project.url, source.url });
-            return error.UnpinnedDownload;
-        };
+        if (task.fetch) |*source| {
+            source.unlock(project.lock);
+            if (source.unlocked) {
+                try log.print("the " ++ download.lock_path ++ " of {s} has no hash for {s}, which only that project can add\n", .{ project.url, source.url });
+                return error.NotLocked;
+            }
+        }
         var deps: std.ArrayList([]const u8) = .empty;
         try deps.appendSlice(self.a, task.deps);
         try deps.append(self.a, project_files);
@@ -2944,7 +2968,7 @@ pub const Scheduler = struct {
         const items = try self.allocator.alloc(download.Batch.Item, waiting.len);
         for (items, waiting) |*item, i| item.* = .{ .source = tasks[i].fetch.? };
         const batch = try self.allocator.create(download.Batch);
-        batch.* = .{ .items = items, .pins = lane.jobs[0].pins };
+        batch.* = .{ .items = items, .locking = lane.jobs[0].locking };
         try self.batches.ensureUnusedCapacity(self.allocator, 1);
         try batch.start(self.io, lane.jobs.len);
         self.batches.appendAssumeCapacity(batch);
@@ -3147,7 +3171,9 @@ pub const Job = struct {
     stats: Stats = .{},
     output: std.Io.Writer.Allocating = undefined,
     result: anyerror!Built = undefined,
-    pins: ?[]const u8 = null,
+    locking: bool = false,
+    /// What the build is of.
+    group: []const u8 = "",
     /// For a download, the request that a batch makes for it.
     shared: ?*download.Batch.Item = null,
     /// Set if anyone wants events.
@@ -3210,10 +3236,12 @@ pub const Job = struct {
     /// Runs on the host, outside the sandbox, because it needs the network.
     fn runFetch(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, job: *Job, name: []const u8, wanted: download.Download) !Built {
         errdefer log.print("cannot fetch {s} from {s}\n", .{ name, wanted.url }) catch {};
-        const source = if (wanted.unpinned) |file| pinned: {
-            if (job.pins) |target| if (std.mem.eql(u8, target, file)) break :pinned try wanted.record(io, a, log, job);
-            try log.print("{s} has no hash for it; run `six pin {s}`\n", .{ file, file });
-            return error.MissingPin;
+        const source = if (wanted.unlocked) locked: {
+            if (job.locking) break :locked try wanted.record(io, a, log, job);
+            // `six lock` takes what `six build` does, and no event.
+            const group = if (std.mem.eql(u8, job.group, "runtime")) "" else if (std.mem.startsWith(u8, job.group, event_prefix)) " WORKFLOW" else try std.fmt.allocPrint(a, " {s}", .{job.group});
+            try log.print(download.lock_path ++ " has no hash for it; run `six lock{s}`\n", .{group});
+            return error.NotLocked;
         } else wanted;
         const fetched = try source.fetch(io, a, log, job);
         const path = try source.sourcePath(a);

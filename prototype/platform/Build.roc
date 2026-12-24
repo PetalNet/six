@@ -6,6 +6,21 @@
 Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	Env : { name : Str, value : Str }
 
+	## What a build is for.
+	Target : [X64Linux, Arm64Linux, X64Windows, Arm64Windows]
+
+	## The target of this build: the machine it runs on, or what `--target` says.
+	targeted : Build(Target)
+	targeted = {
+		work: [],
+		state: Asking(
+			|name| match known_targets.find_first(|(known, _)| known == name) {
+				Ok((_, one)) => ready(one)
+				Err(_) => fail("Six does not know the target ${name}")
+			},
+		),
+	}
+
 	## `mount` is empty, or a directory under the inputs where the tool writes
 	## this output, so that later actions can mount it at the same path.
 	## `tree` keeps a directory as it is, with its relative links. Actions get
@@ -33,9 +48,9 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	Unpack : [File, TarGz({ strip : U8 })]
 
 	## The expected digest of a download: hexadecimal, or npm's `sha512-` form.
-	## `Unpinned` names a file of the workspace that lacks one. Then the build
-	## fails, but `six pin FILE` trusts what the URL serves and adds it there.
-	Digest : [Sha256(Str), Sha512(Str), Integrity(Str), Unpinned(Str)]
+	## With `Locked`, it is in `six.lock`, beside the plan. If it is not there
+	## yet, the build fails, but `six lock` trusts what the URL serves and adds it.
+	Digest : [Sha256(Str), Sha512(Str), Integrity(Str), Locked]
 
 	## A task whose outputs other tasks can use.
 	Built : { producer : Str }
@@ -71,13 +86,6 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	fetch : { name : Str, group : Str, url : Str, digest : Digest, unpack : Unpack } -> Build(Built)
 	fetch = |{ name, group: group_name, url, digest, unpack }| single(name, group_name, [], Fetch({ url, digest, unpack }))
 
-	## The digest of a URL in the text of `file`, which `six pin` writes.
-	pinned : { file : Str, text : Str }, Str -> Digest
-	pinned = |{ file, text: pins }, url| match pins.split_on("\n").find_first(|line| line.trim().ends_with(" ${url}")) {
-		Ok(line) => Sha256(line.split_on(" ").first() ?? "")
-		Err(_) => Unpinned(file)
-	}
-
 	## Names several tasks as one.
 	group : Str, Str, List(Built) -> Build(Built)
 	group = |name, group_name, members| single(name, group_name, members.map(|built| built.producer), Aggregate)
@@ -100,6 +108,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 			{ work: merge([build.work, chosen.work]), state: chosen.state }
 		}
 		Failed(message) => fail(message)
+		Asking(ask) => { work: build.work, state: Asking(|name| ask(name).and_then(next)) }
 		Waiting(wait) => {
 			work: build.work,
 			state: Waiting({ reads: wait.reads, origins: wait.origins, chooses: Bool.True, parts: wait.parts, next: |texts| (wait.next)(texts).and_then(next) }),
@@ -117,6 +126,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	## `https://static.crates.io`. What they choose in turn cannot add others.
 	with_origins : Build(a), List(Str) -> Build(a)
 	with_origins = |build, origins| match build.state {
+		Asking(ask) => { work: build.work, state: Asking(|name| ask(name).with_origins(origins)) }
 		Waiting(wait) => {
 			work: build.work,
 			state: Waiting({ reads: wait.reads, chooses: wait.chooses, parts: wait.parts, origins: wait.origins.concat(origins), next: |texts| (wait.next)(texts).with_origins(origins) }),
@@ -221,6 +231,9 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		Ready(value),
 		Failed(Str),
 
+		## Needs the name of the target, which the platform knows from the start.
+		Asking((Str -> build)),
+
 		## `next` takes the contents of `reads`. Each of `parts` can proceed on
 		## its own data, while `next` needs all of it. Without `chooses`, the
 		## data only decides the value.
@@ -247,6 +260,26 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		from : List(Str),
 	}
 
+	## Answers what a build asks about its target, and what its named builds ask.
+	supply : Build(a), Str -> Build(a)
+	supply = |build, name| match build.state {
+		Asking(next) => {
+			told = next(name)
+			Build.supply({ work: merge([build.work, told.work]), state: told.state }, name)
+		}
+		_ => { work: answer(build.work, name), state: build.state }
+	}
+
+	## `supply`, for a step.
+	supply_step : Step, Str -> Step
+	supply_step = |step, name| match step.state {
+		Asking(next) => {
+			told = next(name)
+			Build.supply_step({ work: merge([step.work, told.work]), state: told.state }, name)
+		}
+		_ => { work: answer(step.work, name), state: step.state }
+	}
+
 	## The task that waits for a step's data, after one for each part.
 	choices : Choice, Step -> List(Task)
 	choices = |choice, step| {
@@ -267,6 +300,27 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		})
 	}
 }
+
+## The names that `--target` takes.
+known_targets : List((Str, Build.Target))
+known_targets = [("x64-linux", X64Linux), ("arm64-linux", Arm64Linux), ("x64-windows", X64Windows), ("arm64-windows", Arm64Windows)]
+
+## A named build that asks for the target is one task until it knows.
+answer : List(Build.Task), Str -> List(Build.Task)
+answer = |tasks, name| merge(
+	tasks.map(
+		|task| match task.later {
+			Later(choice, step) => match step.state {
+				Asking(_) => {
+					told = Build.supply_step(step, name)
+					told.work.concat(Build.choices(choice, told))
+				}
+				_ => [task]
+			}
+			Never => [task]
+		},
+	),
+)
 
 single : Str, Str, List(Str), _ -> Build(Build.Built)
 single = |name, group, deps, action| { work: [{ name, group, deps, action, later: Never, from: [] }], state: Ready({ producer: name }) }
@@ -292,6 +346,7 @@ erase = |build, name| {
 	state = match build.state {
 		Ready(value) => Ready(name(value))
 		Failed(message) => Failed(message)
+		Asking(ask) => Asking(|told| erase(ask(told), name))
 		Waiting(wait) => Waiting({ reads: wait.reads, origins: wait.origins, chooses: wait.chooses, parts: wait.parts, next: |texts| erase((wait.next)(texts), name) })
 	}
 	{ work: build.work, state }
@@ -326,8 +381,15 @@ gather = |builds, split| {
 			_ => []
 		},
 	).join()
+	asking = builds.any(
+		|build| match build.state {
+			Asking(_) => Bool.True
+			_ => Bool.False
+		},
+	)
 	state = match failures {
 		[message, ..] => Failed(message)
+		[] if asking => Asking(|name| gather(builds.map(|build| Build.supply(build, name)), split))
 		[] if waits.is_empty() => Ready(values)
 		[] if waits.fold(0, |count, { wait, .. }| count + wait.reads.len()) > max_reads => Failed("a build waits for more than ${max_reads.to_str()} reads; name the builds it repeats with Build.target")
 		_ => Waiting({

@@ -15,8 +15,20 @@ pub fn within(origin: Str, url: Str) bool {
     return url.len > origin.len and std.mem.startsWith(u8, url, origin) and url[origin.len] == '/';
 }
 
-/// `six pin` records one download at a time.
-var pinning: std.Io.Mutex = .init;
+/// The file at the root of a workspace that holds the hashes which nothing else has.
+/// Its lines are `<sha256> <url>`, and `six lock` writes it.
+pub const lock_path = "six.lock";
+
+/// `six lock` records one download at a time.
+var locking: std.Io.Mutex = .init;
+
+/// The text of a lock, which is empty if there is none.
+pub fn readLock(io: std.Io, a: Allocator, path: Str) !Str {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => "",
+        else => err,
+    };
+}
 
 /// Android's NDK is 689 MiB.
 const max_bytes = 1024 * 1024 * 1024;
@@ -27,8 +39,8 @@ pub const Download = struct {
     /// Exactly one pin: lowercase hex SHA-256, or npm's `sha512-<base64>` integrity.
     sha256: ?Str = null,
     integrity: ?Str = null,
-    /// Instead of a pin, the file of the workspace that lacks one for this URL.
-    unpinned: ?Str = null,
+    /// Instead of a pin, whether `lock_path` should have one for this URL.
+    unlocked: bool = false,
     /// "tar.gz": after verifying the archive, mount its files as a tree.
     unpack: ?Str = null,
     /// Leading path components to drop from each archive entry.
@@ -261,14 +273,24 @@ pub const Download = struct {
         return true;
     }
 
-    /// Trusts what the URL serves now, and records its SHA-256 in the file of
-    /// pins at `unpinned`, whose lines are `<sha256> <url>`.
+    /// Takes the pin that a lock with this text has for the URL.
+    pub fn unlock(self: *Download, text: Str) void {
+        if (!self.unlocked) return;
+        var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+        while (lines.next()) |line| {
+            const hash, const url = std.mem.cutScalar(u8, line, ' ') orelse continue;
+            if (!std.mem.eql(u8, url, self.url)) continue;
+            self.sha256 = hash;
+            self.unlocked = false;
+            return;
+        }
+    }
+
+    /// Trusts what the URL serves now, and records its SHA-256 in the lock.
     pub fn record(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer, job: *engine.Job) !Download {
-        const file = self.unpinned.?;
         const cwd = std.Io.Dir.cwd();
-        try engine.checkPath(file);
         if (!std.mem.startsWith(u8, self.url, "https://") or std.mem.findAny(u8, self.url, "\x00\n ") != null) return error.InvalidSourceUrl;
-        const id = try std.fmt.allocPrint(a, "pinning-{x}", .{std.hash.Wyhash.hash(0, self.url)});
+        const id = try std.fmt.allocPrint(a, "locking-{x}", .{std.hash.Wyhash.hash(0, self.url)});
         const lock = try engine.lockCache(io, a, id);
         defer lock.close(io);
         const tmp = try engine.inCache(a, "sources/{s}", .{id});
@@ -277,28 +299,28 @@ pub const Download = struct {
         try self.transfer(io, a, log, tmp, job.shared);
         const digest = try hashFile(std.crypto.hash.sha2.Sha256, io, tmp);
         var pinned = self;
-        pinned.unpinned = null;
+        pinned.unlocked = false;
         pinned.sha256 = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
         const dest = try pinned.cachePath(a);
         try cwd.rename(tmp, cwd, dest, io);
 
-        pinning.lockUncancelable(io);
-        defer pinning.unlock(io);
+        locking.lockUncancelable(io);
+        defer locking.unlock(io);
         var lines: std.ArrayList(Str) = .empty;
         const line = try std.fmt.allocPrint(a, "{s} {s}", .{ pinned.sha256.?, self.url });
         try lines.append(a, line);
-        var old = std.mem.tokenizeAny(u8, try cwd.readFileAlloc(io, file, a, .limited(16 * 1024 * 1024)), "\r\n");
+        var old = std.mem.tokenizeAny(u8, try readLock(io, a, lock_path), "\r\n");
         while (old.next()) |other| if (!std.mem.eql(u8, other, line)) try lines.append(a, other);
         std.mem.sort(Str, lines.items, {}, struct {
             fn lessThan(_: void, l: Str, r: Str) bool {
                 return std.mem.lessThan(u8, l[@min(l.len, 65)..], r[@min(r.len, 65)..]);
             }
         }.lessThan);
-        var staged = try cwd.createFileAtomic(io, file, .{ .replace = true });
+        var staged = try cwd.createFileAtomic(io, lock_path, .{ .replace = true });
         defer staged.deinit(io);
         try staged.file.writeStreamingAll(io, try std.mem.concat(a, u8, &.{ try std.mem.join(a, "\n", lines.items), "\n" }));
         try staged.replace(io);
-        try log.print("pinned {s} in {s}: {s}\n", .{ self.url, file, pinned.sha256.? });
+        try log.print("locked {s} in " ++ lock_path ++ ": {s}\n", .{ self.url, pinned.sha256.? });
         return pinned;
     }
 
@@ -400,8 +422,8 @@ pub const Batch = struct {
 
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     items: []Item,
-    /// The file that gains the pins it lacks.
-    pins: ?Str,
+    /// Whether the lock gains the pins that it lacks.
+    locking: bool,
     future: std.Io.Future(void) = undefined,
 
     /// Fetches up to `limit` of `items` at once.
@@ -424,7 +446,7 @@ pub const Batch = struct {
     /// Whether to download this, as far as is known without reading files.
     fn wants(batch: Batch, io: std.Io, a: Allocator, source: Download) !bool {
         if (!std.mem.startsWith(u8, source.url, "https://") or std.mem.findScalar(u8, source.url, 0) != null) return false;
-        if (source.unpinned) |file| return std.mem.eql(u8, file, batch.pins orelse return false);
+        if (source.unlocked) return batch.locking;
         std.Io.Dir.cwd().access(io, source.cachePath(a) catch return false, .{}) catch |err| return err == error.FileNotFound;
         return false;
     }

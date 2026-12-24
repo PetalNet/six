@@ -4,8 +4,8 @@ import pf.Package
 import pf.Zig
 
 Packages := [].{
-	all : Package.Target -> List(Package)
-	all = |target| [
+	all : List(Package)
+	all = [
 		text("config", "1.0.0", "config.c"),
 		text("goodbye", "1.0.0", "message.c"),
 		text("world", "0.2.3", "message.c"),
@@ -20,7 +20,7 @@ Packages := [].{
 			version: "1.0.0",
 			needs: [Package.require("config", "1.0.0")],
 			discover: With(|needed| scan("welcome", "main.c", needed)),
-			build: |needed| zig("welcome", ["-target", Zig.triple(target)], "main.c", needed),
+			build: |needed| Build.targeted.and_then(|target| zig("welcome", ["-target", Zig.triple(target)], "main.c", needed)),
 		}),
 	]
 }
