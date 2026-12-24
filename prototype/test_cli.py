@@ -1193,6 +1193,58 @@ fi
         self.assertIn('building //t', build(repo, store, 0))
         self.assertFalse(marker.exists())
 
+    def test_zig_mirrors(self):
+        name = 'zig-x86_64-linux-0.0.0.tar.xz'
+        official = f'https://ziglang.org/download/0.0.0/{name}'
+        good, asked, tools = self.work / 'good', self.work / 'asked', self.work / 'bin'
+        (self.work / 'zig-0').mkdir()
+        (self.work / 'zig-0/zig').write_text('zig')
+        subprocess.run(['tar', '-cJf', good, 'zig-0'], cwd=self.work, check=True)
+        lock = self.work / 'own.lock'
+        lock.write_text(f'{hashlib.sha256(good.read_bytes()).hexdigest()} {official}\n')
+        tools.mkdir()
+        # When ziglang.org is down, only the last bundled mirror that Six asks works.
+        bundled = len(re.findall('^https://', (ROOT / 'provision.sh').read_text(), re.M))
+        (tools / 'curl').write_text(textwrap.dedent(f"""\
+            #!/bin/bash
+            for arg; do
+              [[ $arg != https://* ]] || url=$arg
+              [[ $last != -o ]] || out=$arg
+              last=$arg
+            done
+            echo "$url" >> {asked}
+            case $url in
+              */community-mirrors.txt) [[ $LIST ]] && printf '%s\\n' $LIST ;;
+              {official}) [[ $LIST ]] && cp {good} "$out" ;;
+              https://forged/*) echo forged > "$out" ;;
+              https://slow/*) echo partial > "$out"; exit 28 ;;
+              https://good/*) cp {good} "$out" ;;
+              *) (( $(wc -l < {asked}) > {bundled} )) && cp {good} "$out" ;;
+            esac
+            """))
+        (tools / 'curl').chmod(0o755)
+        copy = lambda mirror: f'https://{mirror}/{name}?source=six'
+        for case, (mirrors, expected) in enumerate([
+            (['good'], [copy('good')]),
+            (['forged', 'slow'], [copy('forged'), copy('slow'), official]),
+            ([], None),  # ziglang.org is down.
+        ]):
+            with self.subTest(mirrors=mirrors):
+                asked.write_text('')
+                cache = self.work / f'mirrors-{case}'
+                env = dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}", XDG_CACHE_HOME=str(cache),
+                           LIST=' '.join(f'https://{mirror}' for mirror in mirrors))
+                subprocess.run(['bash', ROOT / 'provision.sh', lock], env=env, check=True)
+                _, *archives = asked.read_text().splitlines()
+                # Six shuffles the mirrors, and asks ziglang.org last.
+                if expected:
+                    self.assertEqual(sorted(archives[:-1]) + archives[-1:], expected)
+                else:
+                    self.assertEqual(len(set(archives)), bundled)
+                    self.assertNotIn(official, archives)
+                digest = hashlib.sha256(lock.read_bytes()).hexdigest()
+                self.assertEqual((cache / 'six/.out/toolchains' / digest / 'root/zig').read_text(), 'zig')
+
     def test_untrusted_output_directory(self):
         # Nothing runs a toolchain that a repository brings in its own .out.
         digest = hashlib.sha256((ROOT / 'bootstrap.lock').read_bytes()).hexdigest()

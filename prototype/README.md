@@ -306,7 +306,8 @@ of Windows tools:
 b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip
 ```
 
-`six.exe` downloads it with Windows curl, checks the hash and unpacks it into
+`six.exe` downloads it with Windows curl, taking Zig from its
+[community mirrors](https://ziglang.org/download/community-mirrors/) first, checks the hash and unpacks it into
 `%LOCALAPPDATA%\six\.out\toolchains\DIGEST\root` without its top-level directory. Its actions run
 on Windows itself, with no WSL2, and build for that host. Paths in a plan keep
 their Linux spelling: `/tmp/work` names the action's input copies, `/tmp/out`
@@ -399,7 +400,12 @@ Linux do not see each other's lock on `.out`, and each has a store of its own.
 ## The seed builds a sandboxed copy of six
 
 [`provision.sh`](provision.sh) verifies each download against a SHA-256 pin
-before extraction, and unpacks it in a sandbox. [`bootstrap.lock`](bootstrap.lock) supplies [Zig 0.17.1](https://github.com/roc-lang/roc/blob/0.1.0/build.zig.zon#L4),
+before extraction, and unpacks it in a sandbox. It gets Zig from
+up to four random [community mirrors](https://ziglang.org/download/community-mirrors/),
+leaving any that sends less than 500 KB/s for 10 seconds, and then from ziglang.org.
+If ziglang.org does not send its list of mirrors within 10 seconds, the script tries every mirror in the copy it carries.
+A download from anywhere else that stalls for 30 seconds starts again, up to three times.
+[`bootstrap.lock`](bootstrap.lock) supplies [Zig 0.17.1](https://github.com/roc-lang/roc/blob/0.1.0/build.zig.zon#L4),
 Roc 0.1.0, its glue generator, and the platform's musl CRT
 and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, Clippy, rustfmt,
 the Rust standard library, Alpine musl, libgcc, BusyBox and CA certificates, and

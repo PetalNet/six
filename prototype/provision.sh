@@ -133,6 +133,49 @@ sandboxed_unpack() {
   rm -rf "$staging/scratch"
 }
 
+# A copy of https://ziglang.org/download/community-mirrors.txt for when that is
+# down. Six reads these lines for Windows downloads too.
+zig_mirrors='
+https://pkg.hexops.org/zig
+https://zigmirror.hryx.net/zig
+https://zig.linus.dev/zig
+https://zig.squirl.dev
+https://zig.mirror.mschae23.de/zig
+https://ziglang.freetls.fastly.net
+https://zig.tilok.dev
+https://zig-mirror.tsimnet.eu/zig
+https://pkg.earth/zig
+https://fs.liujiacai.net/zigbuilds
+https://zigmirror.com
+https://zig.chainsafe.dev
+https://zig.savalione.com
+https://zig.bcr.ist
+https://zig.vortan.dev/zig
+https://pkg.alexrp.com/zig
+'
+
+# Downloads $2, whose digest is $1, to $staging/archive. Zig asks automated
+# downloads to use its community's mirrors, because ziglang.org is one slow
+# machine. The digest makes any mirror safe. The mirrors' speed limit is high so
+# that a slow one gives way to the next, and ziglang.org's is only for stalls.
+# When ziglang.org is down there is nothing to fall back to, so try every mirror.
+fetch() {
+  local checksum=$1 url=$2 mirror mirrors
+  if [[ $url == https://ziglang.org/download/* ]]; then
+    mirrors=$(curl --proto '=https' -fsSL --max-time 10 https://ziglang.org/download/community-mirrors.txt | shuf -n 4) ||
+      mirrors=$(shuf <<< "$zig_mirrors")
+    while read -r mirror; do
+      if curl --proto '=https' -fsSL --connect-timeout 5 --speed-limit 500000 --speed-time 10 --max-time 180 \
+        "$mirror/${url##*/}?source=six" -o "$staging/archive" && verify "$checksum"; then return; fi
+      echo "Zig mirror $mirror failed" >&2
+    done < <(grep '^https://' <<< "$mirrors")
+  fi
+  curl --compressed --retry 3 --proto '=https' -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 30 "$url" -o "$staging/archive"
+  verify "$checksum"
+}
+
+verify() { echo "$1  $staging/archive" | sha256sum -c --quiet; }
+
 assemble() (
   staging=$(mktemp -d .out/toolchains/.stage.XXXXXX)
   trap 'rm -rf "$staging"' EXIT
@@ -143,8 +186,7 @@ assemble() (
   mkdir -p "$staging"/root/{proc,dev,tmp}
   while read -r checksum url || [[ -n $checksum ]]; do
     [[ $checksum =~ ^[0-9a-f]{64}$ && $url == https://* ]] || exit 1
-    curl --compressed --retry 3 --proto '=https' -fsSL "$url" -o "$staging/archive"
-    echo "$checksum  $staging/archive" | sha256sum -c --quiet
+    fetch "$checksum" "$url"
     sandboxed_unpack "${url##*/}"
     rm "$staging/archive"
   done < "$staging/lock"

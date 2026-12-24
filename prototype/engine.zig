@@ -1346,6 +1346,43 @@ fn junction(io: std.Io, a: std.mem.Allocator, target: []const u8) !void {
     if (DeviceIoControl(handle, 0x900A4, data.items.ptr, @intCast(data.items.len), null, 0, &returned, null) == 0) return error.JunctionFailed;
 }
 
+/// Downloads a Windows toolchain's archive, from the same places and with the
+/// same limits as `fetch` in provision.sh.
+fn fetchNative(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, archive: []const u8, sha256: []const u8, url: []const u8) !void {
+    const curl = &[_][]const u8{ try systemTool(a, "curl"), "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https" };
+    const official = "https://ziglang.org/download/";
+    if (std.mem.startsWith(u8, url, official)) mirrors: {
+        const answer = try download.output(io, a, curl ++ .{ "--max-time", "10", "--", official ++ "community-mirrors.txt" }, "") orelse break :mirrors;
+        var mirrors: std.ArrayList([]const u8) = .empty;
+        var lines = std.mem.tokenizeAny(u8, if (answer.ok) answer.text else provisioner, "\r\n");
+        while (lines.next()) |mirror| if (std.mem.startsWith(u8, mirror, "https://")) try mirrors.append(a, mirror);
+        var seed: [8]u8 = undefined;
+        try io.randomSecure(&seed);
+        var random: std.Random.DefaultPrng = .init(@bitCast(seed));
+        random.random().shuffle([]const u8, mirrors.items);
+        const tries = if (answer.ok) @min(4, mirrors.items.len) else mirrors.items.len;
+        for (mirrors.items[0..tries]) |mirror| {
+            const copy = try std.fmt.allocPrint(a, "{s}/{s}?source=six", .{ mirror, std.fs.path.basenamePosix(url) });
+            if (try run(io, curl ++ .{ "--connect-timeout", "5", "--speed-limit", "500000", "--speed-time", "10", "--max-time", "180", "-o", archive, "--", copy }) and
+                try hasDigest(io, archive, sha256)) return;
+            try log.print("Zig mirror {s} failed\n", .{mirror});
+            try log.flush();
+        }
+    }
+    if (!try run(io, curl ++ .{ "--retry", "3", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "30", "--max-time", "900", "-o", archive, "--", url })) return error.ToolchainUnavailable;
+    if (!try hasDigest(io, archive, sha256)) return error.SourceChecksumMismatch;
+}
+
+fn run(io: std.Io, argv: []const []const u8) !bool {
+    var child = try spawn(io, .{ .argv = argv, .stdin = .ignore });
+    const term = try child.wait(io);
+    return term == .exited and term.exited == 0;
+}
+
+fn hasDigest(io: std.Io, path: []const u8, sha256: []const u8) !bool {
+    return std.mem.eql(u8, &std.fmt.bytesToHex(try download.hashFile(std.crypto.hash.sha2.Sha256, io, path), .lower), sha256);
+}
+
 /// Downloads and unpacks a Windows host lock's archive into `base/root`, without
 /// its top-level directory. Nothing in the archive runs here.
 fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, text: []const u8, base: []const u8) !void {
@@ -1374,31 +1411,12 @@ fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer
     const archive = try std.fmt.allocPrint(allocator, "{s}/archive.zip", .{staging});
     try log.print("Provisioning {s} in {s}\n", .{ lock, base });
     try log.flush();
-    var child = try spawn(io, .{
-        .argv = &.{ try systemTool(allocator, "curl"), "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", "900", "-o", archive, "--", url },
-        .stdin = .ignore,
-    });
-    const term = try child.wait(io);
-    if (term != .exited or term.exited != 0) return error.ToolchainUnavailable;
+    try fetchNative(io, allocator, log, archive, sha256, url);
 
     const file = try cwd.openFile(io, archive, .{});
     defer file.close(io);
     var buffer: [64 * 1024]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    while (true) {
-        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        hash.update(chunk);
-        reader.interface.toss(chunk.len);
-    }
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), sha256)) return error.SourceChecksumMismatch;
-
-    try reader.seekTo(0);
     var unpacked = try cwd.openDir(io, try std.fmt.allocPrint(allocator, "{s}/unpacked", .{staging}), .{});
     defer unpacked.close(io);
     // On Windows a name such as `C:/file` leads outside the directory, which
