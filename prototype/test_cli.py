@@ -3910,6 +3910,66 @@ fi
         for failure in failures:
             self.assertRegex(failure['detail'], r'(?m)^curl: \(22\) .*404')
 
+    def test_shared_downloads(self):
+        # Downloads that are ready together share a curl process. Each still has
+        # its own login, retries and result.
+        basic = 'Basic ' + base64.b64encode(b'me:hunter2').decode()
+        first = ['/0']  # A redirect, which fails.
+        files = {f'/{i}': f'file {i}'.encode() for i in range(20)}
+        served = files | {'/flaky': lambda: first.pop() if first else b'flaky', '/private/data': b'private', '/moved': '/0', '/wrong': b'other bytes'}
+        wanted = files | {'/flaky': b'flaky', '/private/data': b'private', '/moved': b'moved', '/wrong': b'right bytes', '/missing': b'missing'}
+        _, env, base, requests = self.https(served, basic)
+        helper, config, runs = self.work / 'helper', self.work / 'gitconfig', self.work / 'runs'
+        helper.write_text("#!/bin/sh\nprintf 'username=me\\npassword=hunter2\\n'\n")
+        config.write_text(f'[credential "{base}"]\n\thelper = {helper}\n')
+        curl = self.work / 'bin/curl'
+        curl.parent.mkdir()
+        curl.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >>{runs}\nexec {shutil.which("curl")} "$@"\n')
+        for script in (helper, curl):
+            script.chmod(0o755)
+        env |= {'GIT_CONFIG_GLOBAL': str(config), 'GIT_CONFIG_NOSYSTEM': '1', 'PATH': f"{curl.parent}:{os.environ['PATH']}"}
+
+        def build(paths, code=0):
+            self.plan.write_text(textwrap.dedent("""\
+                app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+                import pf.Build
+                import pf.Plan
+
+                plan : Plan
+                plan = { outputs: [FETCHES] }
+                """).replace('FETCHES', ', '.join(
+                f'Build.fetch({{ name: "//file{path}", group: "file", url: "{base}{path}", digest: Sha256("{hashlib.sha256(wanted[path]).hexdigest()}"), unpack: File }})' for path in paths)))
+            requests.clear()
+            runs.write_text('')
+            events = [json.loads(line) for line in self.cli('build', 'file', '--json', env=env, code=code, brief=True).splitlines()]
+            names = {e['id']: e['name'].removeprefix('//file') for e in events if e['event'] == 'task'}
+            return {names[e['id']]: e for e in events if e['event'] == 'finished'}, runs.read_text().splitlines()
+
+        done, ran = build([*files, '/private/data'])
+        self.assertEqual(len(done), 21)
+        self.assertEqual((len(ran), len(requests)), (1, 21), ran)
+        self.assertNotIn('hunter2', ran[0])
+        for path in files:
+            self.assertEqual((self.work / done[path]['outputs'][0]['path']).read_bytes(), files[path])
+
+        # One bad file does not harm the others, and only it is asked for again.
+        shutil.rmtree(self.shared / 'sources')
+        done, ran = build([*files, '/flaky', '/private/data', '/moved', '/wrong', '/missing'], code=1)
+        self.assertEqual({path: e['error'] for path, e in done.items() if 'error' in e},
+                         {'/moved': 'SourceFetchFailed', '/wrong': 'SourceChecksumMismatch', '/missing': 'SourceFetchFailed'})
+        self.assertRegex(done['/moved']['detail'], r'(?m)^curl: \(47\) ')
+        self.assertRegex(done['/missing']['detail'], r'(?m)^curl: \(22\) .*404')
+        self.assertEqual({path: requests.count(path) for path in ('/1', '/flaky', '/wrong', '/missing', '/moved')},
+                         {'/1': 1, '/flaky': 2, '/wrong': 1, '/missing': 2, '/moved': 4})
+        self.assertFalse(list((self.shared / 'work').iterdir()))
+
+        # A curl that cannot report each file still works, one process per file.
+        shutil.rmtree(self.shared / 'sources')
+        curl.write_text(curl.read_text().replace('exec', 'case "$*" in *--parallel*) exit 2;; esac\nexec'))
+        done, ran = build(files)
+        self.assertEqual((len(done), len(ran), len(requests)), (20, 21, 20))
+
     def test_windows_lock(self):
         # Linux refuses a Windows host's lock before downloading anything.
         self.plan.write_text(self.plan.read_text().replace('toolchain: "bootstrap.lock"', 'toolchain: "windows-x86_64.lock"'))

@@ -2759,6 +2759,9 @@ pub const Scheduler = struct {
     jobs: []Job,
     actions: Lane,
     downloads: Lane,
+    batches: std.ArrayList(*download.Batch) = .empty,
+    /// The place in `downloads.ready` of the last batch's first item.
+    batch_start: usize = 0,
     running: usize = 0,
     fail_fast: bool,
     failed: bool = false,
@@ -2797,6 +2800,7 @@ pub const Scheduler = struct {
             .notice => |text| message_allocator.free(text),
         };
         self.workers.group.await(self.io) catch unreachable;
+        for (self.batches.items) |batch| batch.deinit(self.io);
         for (self.jobs) |*job| job.arena.deinit();
     }
 
@@ -2921,6 +2925,30 @@ pub const Scheduler = struct {
         }
     }
 
+    /// Starts one curl process for all downloads that wait, once those of the last
+    /// batch have slots. A slot then takes over each file. curl goes through them
+    /// in the same order, so it stays about as far as the slots.
+    fn shareDownloads(self: *Scheduler, tasks: []const Task) !void {
+        const lane = &self.downloads;
+        const waiting = lane.ready.items[lane.head..];
+        if (waiting.len < 2) return;
+        if (self.batches.getLastOrNull()) |last| if (lane.head < self.batch_start + last.items.len) return;
+        const items = try self.allocator.alloc(download.Batch.Item, waiting.len);
+        for (items, waiting) |*item, i| item.* = .{ .source = tasks[i].fetch.? };
+        const batch = try self.allocator.create(download.Batch);
+        batch.* = .{ .items = items, .pins = lane.jobs[0].pins };
+        try self.batches.ensureUnusedCapacity(self.allocator, 1);
+        try batch.start(self.io, lane.jobs.len);
+        self.batches.appendAssumeCapacity(batch);
+        self.batch_start = lane.head;
+    }
+
+    /// The part of the last batch that is for a place in `downloads.ready`.
+    fn sharedItem(self: *Scheduler, place: usize) ?*download.Batch.Item {
+        const batch = self.batches.getLastOrNull() orelse return null;
+        return if (place - self.batch_start < batch.items.len) &batch.items[place - self.batch_start] else null;
+    }
+
     pub fn next(self: *Scheduler, tasks: []const Task) !?usize {
         try self.log.flush();
         while (true) {
@@ -2938,7 +2966,9 @@ pub const Scheduler = struct {
                     const job = for (lane.jobs) |*slot| {
                         if (!slot.busy) break slot;
                     } else break;
+                    if (lane == &self.downloads) try self.shareDownloads(tasks);
                     const i = lane.ready.items[lane.head];
+                    job.shared = if (lane == &self.downloads) self.sharedItem(lane.head) else null;
                     lane.head += 1;
                     job.index = i;
                     try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, self.nodes[i].deps, self.results });
@@ -3110,6 +3140,8 @@ pub const Job = struct {
     output: std.Io.Writer.Allocating = undefined,
     result: anyerror!Built = undefined,
     pins: ?[]const u8 = null,
+    /// For a download, the request that a batch makes for it.
+    shared: ?*download.Batch.Item = null,
     /// Set if anyone wants events.
     messages: ?*std.Io.Queue(Scheduler.Message) = null,
     /// Takes what the user must see at once, with events or without.

@@ -621,6 +621,11 @@ crates = choosing.with_origins(["https://static.crates.io"])
 
 Any other URL fails with `UndeclaredOrigin` before a request is made.
 
+Downloads that become ready together share one `curl` process, and so its
+connections. A file that this process fails to get, unless the server refused it, gets
+up to three more tries, each in a process of its own. With a `curl` older than 7.75, every
+file gets its own process.
+
 Six has no notion of a registry here. `Cargo.unit_graph` reads `Cargo.lock` with
 `Build.read_source`, which is `Build.read` for a workspace file, and turns each
 crates.io entry's name, version and checksum into a fetch. It mounts the crates,
@@ -1272,7 +1277,8 @@ analysis cache, not an action result. The selected group and its prerequisites
 determine which actions run. Six runs one action per available CPU, up to
 eight by default. Set `SIX_JOBS` to a number from 1 through 256 to override
 that limit. Downloads have a limit of their own, 16 or `SIX_DOWNLOADS`, so a slow one
-does not hold up a compiler. For a persistent executor, set both when starting `six serve` and
+does not hold up a compiler. Retries, and downloads that become ready later, can briefly
+exceed it. For a persistent executor, set both when starting `six serve` and
 check them with `six status`. Each action has separate input snapshots
 and logs. The executor prints each log on completion. For each action, bubblewrap mounts the pinned toolchain tree
 read-only as the root, mounts only declared source files and dependency outputs
