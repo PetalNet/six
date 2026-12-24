@@ -71,6 +71,39 @@ class Six(unittest.TestCase):
         (place / 'six/.out/toolchains').symlink_to(TOOLCHAINS)
         return place / 'six'
 
+    def reuse_libc(self):
+        """Puts the C libraries that tests link in this test's user cache. Zig takes
+        a minute for each, so the user's own cache keeps them, like toolchains."""
+        repo, home = self.work / 'libc', TOOLCHAINS.parents[2]
+        repo.mkdir()
+        flags = [['-target', target] for target in ('x86_64-linux-musl', 'aarch64-linux-musl', 'x86_64-windows-gnu')]
+        tasks = ', '.join(f'link("//{i}", {json.dumps(each)})' for i, each in enumerate([*flags, [*flags[0], '-lunwind']]))
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+            import pf.Zig
+
+            link = |name, flags| Zig.with_libc(
+                Capture({ toolchain: "bootstrap.lock", argv: ["/zig", "version"], env: [{ name: "ZIG_LIB_DIR", value: "/lib" }], inputs: [], output: "version" }), flags,
+            ).and_then(|action| Build.task(name, "runtime", action))
+
+            plan : Plan
+            plan = { outputs: [TASKS] }
+            """).replace('TASKS', tasks))
+        built = subprocess.run([SIX, 'build', '-v', '--no-link'], cwd=repo, env=dict(os.environ, XDG_CACHE_HOME=str(home)),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+        self.assertEqual(built.returncode, 0, built.stdout)
+        entries = {Path(path).parent.name for path in re.findall(r'^artifact //zig:libc.*/libc: (.*)$', built.stdout, re.M)}
+        self.assertEqual(len(entries), 4, built.stdout)
+        (self.shared / 'actions').mkdir()
+        for entry in entries:
+            shutil.copytree(home / 'six/store' / entry, self.shared / 'store' / entry)
+        for receipt in (home / 'six/actions').iterdir():
+            if any(entry in receipt.read_text() for entry in entries):
+                shutil.copy(receipt, self.shared / 'actions')
+
     def cli(self, *args, code=0, env=None, cwd=None, brief=False):
         if args[:1] == ('build',) and not brief:
             args = (*args, '-v')
@@ -198,6 +231,7 @@ class Six(unittest.TestCase):
 
     def test_package_library(self):
         # The packages of this checkout, chosen and built by the Roc library.
+        self.reuse_libc()
         write = self.write_packages
 
         def build(code=0, env=None):
@@ -2654,7 +2688,52 @@ fi
         library.write_text(library.read_text() + '\n// A comment.\n')
         self.assertEqual(build(), (['//half:object'], 'bye 42 7\n'))
 
+    def test_zig_libc(self):
+        # Zig trusts what it compiled only while its own sources keep their inodes,
+        # which another copy of the toolchain does not.
+        self.reuse_libc()
+        (self.shared / '.out/toolchains').unlink()
+        digest = hashlib.sha256((ROOT / 'bootstrap.lock').read_bytes()).hexdigest()
+        (self.shared / '.out/toolchains').mkdir()
+        subprocess.run(['cp', '-r', '--reflink=auto', TOOLCHAINS / digest, self.shared / '.out/toolchains'], check=True)
+        (self.work / 'main.c').write_text('#include <stdio.h>\nint main(void) { puts("linked"); }\n')
+        (self.work / 'zig').mkdir()
+        (self.work / 'zig/main.zig').write_text('extern fn puts(text: [*:0]const u8) c_int;\npub fn main() void {\n    _ = puts("linked");\n}\n')
+        targets = ['x86_64-linux-musl', 'aarch64-linux-musl', 'x86_64-windows-gnu']
+        tasks = [f'link("//{target}{flag}", "{target}", "{flag}")' for target in targets for flag in ('-O0', '-O2')]
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+            import pf.Zig
+
+            link = |name, target, flag| Zig.with_libc(
+                Run({
+                    toolchain: "bootstrap.lock",
+                    argv: ["/zig", "cc", "-target", target, flag, "main.c", "-o", "/tmp/out/main"],
+                    env: [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }, { name: "ZIG_VERBOSE_CC", value: "1" }],
+                    inputs: [Build.source("main.c", "main.c")],
+                    outputs: [Build.output("main", "main")],
+                }),
+                ["-target", target],
+            ).and_then(|action| Build.task(name, "runtime", action))
+
+            program = Zig.executable({ name: "//program", group: "runtime", root: "zig", main: "main.zig", sources: [], inputs: [], extra: [], link: [], system: ["c"], optimize: Debug, output: "program" })
+
+            plan : Plan
+            plan = { outputs: [program, TASKS] }
+            """).replace('TASKS', ', '.join(tasks)))
+        log = self.cli('build')
+        self.assertEqual(re.findall(r'^building (//zig\S*)', log, re.M), [])
+        # Only the programs' own sources are left to compile.
+        self.assertEqual(re.findall(r'/zig clang (\S+)', log), ['main.c'] * len(tasks))
+        for name in ('//x86_64-linux-musl-O0/main', '//x86_64-linux-musl-O2/main', '//program/program'):
+            program = self.work / log.split(f'artifact {name}: ')[1].splitlines()[0]
+            self.assertEqual(subprocess.check_output([program], text=True), 'linked\n')
+
     def test_cargo_zig_interop(self):
+        self.reuse_libc()
         shutil.copytree(ROOT / 'examples/interop', self.work / 'examples/interop', ignore=shutil.ignore_patterns('target'))
         built = lambda log: sorted(re.findall('building (//.*?) ', log))
 

@@ -27,7 +27,7 @@ if [[ $(uname -m) == aarch64 ]]; then
 fi
 
 fingerprint() {
-  sha256sum *.zig platform/*.roc bootstrap*.lock toolchain.lock windows-*.lock node*.lock run.sh provision.sh | sha256sum
+  sha256sum *.zig platform/*.{roc,zig} bootstrap*.lock toolchain.lock windows-*.lock node*.lock run.sh provision.sh | sha256sum
 }
 
 link_receipt() {
@@ -44,7 +44,7 @@ bootstrap() (
   mkdir -p "$seed"/{.out,cache/six/.out,platform/targets/{x64musl,x64v1musl}}
   ln -s "$toolchains" "$seed/cache/six/.out/toolchains"
   cp *.zig plan.roc Packages.roc bootstrap*.lock toolchain.lock windows-*.lock node*.lock run.sh provision.sh "$seed/"
-  cp platform/*.roc "$seed/platform/"
+  cp platform/*.{roc,zig} "$seed/platform/"
   tools="$toolchains/$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)/root"
   (
     cd "$seed"

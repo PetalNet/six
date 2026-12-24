@@ -659,6 +659,32 @@ program = library.and_then(|built| Zig.executable({
 }))
 ```
 
+Zig compiles its C library for each target that a program links it for, which takes
+half a minute or more. So that is a task of its own, which every `Zig.executable` with
+`c` in `system` shares. `Zig.with_libc` does the same for an action of yours that runs
+`zig cc`, given the flags that choose the library:
+
+```roc
+program = Zig.with_libc(
+	Run({
+		toolchain: "bootstrap.lock",
+		argv: ["/zig", "cc", "-target", "aarch64-linux-musl", "-O2", "main.c", "-o", Build.output_path("program")],
+		env: [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }],
+		inputs: [Build.source("main.c", "main.c")],
+		outputs: [Build.output("program", "program")],
+	}),
+	["-target", "aarch64-linux-musl"],
+).and_then(|action| Build.task("//app:program", "app", action))
+```
+
+Name the target, and any of `-s`, `-Os`, `-pie`, `-shared` and `-lc++` that the command
+has. If they do not match, Zig compiles what is missing, which takes the time again and can
+give a different file each time.
+[`libc.zig`](platform/libc.zig) makes the library's files the same on every Linux
+machine, so the keys of the actions that link it are too. It compiles on all CPUs and
+leaves out what varies: how Zig's threads interleave, and the random file names in debug
+information for Windows. On a Windows host, threads still make the files differ.
+
 `Zig.project` runs a project's own `zig build` as one action and keeps the
 files it installs. Zig first compiles its build runner, which takes over a
 minute, so a task shared by every project does that once. The project cannot
@@ -1099,7 +1125,8 @@ what a package leaves out, so that one list can hold different ones. `outputs` n
 what the build's result supplies, which is `result` if a package does not say.
 
 `needs` lists other packages. `build` gets them built, and puts what it wants of them
-where it wants it:
+where it wants it. A build that links a C program is faster with
+[`Zig.with_libc`](#a-plan-can-build-zig-c-and-assembly):
 
 ```roc
 Package.new({

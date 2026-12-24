@@ -1,4 +1,5 @@
 import Build
+import "libc.zig" as libc_source : Str
 
 ## Builds Zig, C and assembly sources with the pinned Zig toolchain.
 Zig := [].{
@@ -97,6 +98,26 @@ Zig := [].{
 		),
 	)
 
+	## Lets an action's command, such as `/zig cc`, link the C library that Zig
+	## supplies without compiling it first, which takes half a minute. One task does
+	## that for every action with the same toolchain and `flags`.
+	##
+	## Those are the flags of `zig cc` that choose the library: `-target` with its
+	## value, and any of `-s`, `-Os`, `-pie`, `-shared` and `-lc++` that the
+	## command has too. Zig compiles what it does not find, so wrong flags cost
+	## time, and can give a different file each time.
+	with_libc : Build.Action, List(Str) -> Build(Build.Action)
+	with_libc = |action, flags| {
+		argv = |command| [Build.input_path("${libc_cache}/libc.exe"), "with", "/lib"].concat(command)
+		envs = |own| own.append({ name: "ZIG_GLOBAL_CACHE_DIR", value: Build.input_path(libc_cache) })
+		inputs = |own, built| own.append(Build.artifact(built, "libc", libc_cache))
+		match action {
+			Run(spec) => libc(spec.toolchain, flags).map(|built| Run({ ..spec, argv: argv(spec.argv), env: envs(spec.env), inputs: inputs(spec.inputs, built) }))
+			Capture(spec) => libc(spec.toolchain, flags).map(|built| Capture({ ..spec, argv: argv(spec.argv), env: envs(spec.env), inputs: inputs(spec.inputs, built) }))
+			RunIn(spec) => libc(spec.toolchain, flags).map(|built| RunIn({ ..spec, argv: argv(spec.argv), env: envs(spec.env), inputs: inputs(spec.inputs, built) }))
+		}
+	}
+
 	portable : List(Str)
 	portable = ["-Dtarget=x86_64-linux-musl", "-Dcpu=baseline"]
 }
@@ -121,6 +142,25 @@ build_runner = Build.task(
 	}),
 )
 
+libc_cache = "zig-libc"
+
+## `libc.zig` says why this takes a program of its own.
+libc : Str, List(Str) -> Build(Build.Built)
+libc = |lock, flags| {
+	named = if (lock == toolchain) "" else " of ${lock.replace_each("\n", " ")}"
+	Build.task(
+		"//zig:libc${named} ${Str.join_with(flags, " ")}",
+		"zig",
+		Run({
+			toolchain: lock,
+			argv: [zig, "run", "libc.zig", "--cache-dir", "/tmp/cache", "--global-cache-dir", "/tmp/cache", "--", "make", zig].concat(flags),
+			env: env.concat([{ name: "ZIG_LOCAL_CACHE_DIR", value: "/tmp/cache" }, { name: "ZIG_GLOBAL_CACHE_DIR", value: Build.input_path(libc_cache) }]),
+			inputs: [Build.text(libc_source, "libc.zig")],
+			outputs: [Build.mounted("libc", libc_cache)],
+		}),
+	)
+}
+
 toolchain = "bootstrap.lock"
 
 zig = "/zig"
@@ -136,30 +176,27 @@ compile = |name, command, spec, output, flags| {
 		Small => "small"
 	}
 	linked = if (command == "build-obj") [] else spec.link
-	Build.task(
-		name,
-		spec.group,
-		Run({
-			toolchain,
-			argv: [zig, command, spec.main].concat(spec.extra).concat(linked.map(|{ output: file, .. }| "link/${file}")).concat(spec.system.map(|library| "-l${library}")).concat(flags).concat([
-				"-target",
-				"x86_64-linux-musl",
-				"-mcpu=baseline",
-				"-O",
-				mode,
+	action = Run({
+		toolchain,
+		argv: [zig, command, spec.main].concat(spec.extra).concat(linked.map(|{ output: file, .. }| "link/${file}")).concat(spec.system.map(|library| "-l${library}")).concat(flags).concat([
+			"-target",
+			"x86_64-linux-musl",
+			"-mcpu=baseline",
+			"-O",
+			mode,
 
-				# Zig numbers constants as its threads reach them, so more than one
-				# gives a different file each time.
-				"-j1",
-				"--cache-dir",
-				"/tmp/cache",
-				"--global-cache-dir",
-				"/tmp/cache",
-				"-femit-bin=${Build.output_path(output)}",
-			]),
-			env,
-			inputs: [spec.main].concat(spec.sources).map(|path| Build.source("${spec.root}/${path}", path)).concat(spec.inputs).concat(linked.map(|{ built, output: file }| Build.artifact(built, file, "link/${file}"))),
-			outputs: [Build.output(output, output)],
-		}),
-	)
+			# Zig numbers constants as its threads reach them, so more than one
+			# gives a different file each time.
+			"-j1",
+			"--cache-dir",
+			"/tmp/cache",
+			"-femit-bin=${Build.output_path(output)}",
+		]),
+		env,
+		inputs: [spec.main].concat(spec.sources).map(|path| Build.source("${spec.root}/${path}", path)).concat(spec.inputs).concat(linked.map(|{ built, output: file }| Build.artifact(built, file, "link/${file}"))),
+		outputs: [Build.output(output, output)],
+	})
+	needs_libc = command == "build-exe" and spec.system.contains("c")
+	libc_flags = ["-target", "x86_64-linux-musl"].concat(if (spec.optimize == Small) ["-Os"] else []).concat(spec.system.drop_if(|library| library == "c").map(|library| "-l${library}"))
+	(if (needs_libc) Zig.with_libc(action, libc_flags) else Build.ready(action)).and_then(|chosen| Build.task(name, spec.group, chosen))
 }

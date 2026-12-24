@@ -34,7 +34,7 @@ stage=$(mktemp -d .out/windows.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage"/{.out,platform/targets/{$musl,x64mingw}}
 cp *.zig *.lock provision.sh "$stage/"
-cp platform/*.roc "$stage/platform/"
+cp platform/*.{roc,zig} "$stage/platform/"
 (
   cd "$stage"
   "$tools/roc" glue "$tools/ZigGlue.roc" .out platform/main.roc

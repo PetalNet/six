@@ -106,7 +106,7 @@ welcome = Package.resolve({ sources: [Here(Packages.all)], needs: [Package.requi
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Ci.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Package.roc", "platform/Plan.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/PubGrub.roc", "platform/Zig.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Ci.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Package.roc", "platform/Plan.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/PubGrub.roc", "platform/Zig.roc", "platform/libc.zig"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",

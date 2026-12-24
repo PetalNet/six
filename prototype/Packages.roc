@@ -44,14 +44,13 @@ scan = |name, file, needed| zig("${name}:scan", ["-E", "-P", "-DSCAN"], file, ne
 )
 
 zig : Str, List(Str), Str, Package.Needed -> Build(Build.Built)
-zig = |name, flags, file, needed| Build.task(
-	"//${name}",
-	"package",
-	Run({
+zig = |name, flags, file, needed| {
+	action = Run({
 		toolchain: "bootstrap.lock",
 		argv: ["/zig", "cc"].concat(flags).concat([file, "-o", Build.output_path("result")]),
 		env: [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }],
 		inputs: [Build.source("packages/${name.drop_suffix(":scan")}/${file}", file)].concat(needed.map(|one| Build.artifact(one.built, "result", "deps/${one.name}"))),
 		outputs: [Build.output("result", "result")],
-	}),
-)
+	})
+	(if (flags.contains("-E")) Build.ready(action) else Zig.with_libc(action, flags)).and_then(|chosen| Build.task("//${name}", "package", chosen))
+}
