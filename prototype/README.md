@@ -1396,6 +1396,29 @@ on the tree's digest and mount its entries read-only in place, so it does not
 count toward the 64 MiB limit. They can add entries beside them, such as
 `node_modules/.cache`. Six does not hash a stored tree again on later builds.
 
+#### A cache server shares results between CI runs
+
+`SIX_CACHE_SERVER=http://127.0.0.1:PORT/PATH` names a server on the same machine that
+keeps results for later machines, such as one that a CI action starts. Six asks it for
+each action that the store lacks, and gives it what each new action made:
+
+- `GET PATH/actions/KEY` answers 200 with an archive, or 404.
+- `PUT PATH/actions/KEY` takes that archive. Six waits for the answer, so a server should
+  answer before it sends the archive on.
+
+The archive is a `.tar.gz` that holds every output of the action in `outputs`, and their
+digests and the key in `record`. Six hashes what it unpacks, and runs the action itself if the
+archive is damaged. If the server stops answering, the build goes on without it.
+
+Six gives the server only what it built itself, and not what came from a
+[publisher](#download-prebuilt-results-instead), which that cache already holds. In Docker by
+default it gives nothing, since actions there see the container's host name.
+
+Nothing signs these results. Six trusts them as it does its own store, so the server must
+keep what untrusted builds send apart from the rest. A plan cannot set the variable,
+and Six does not support it on Windows. `six export` ignores the server, but would
+publish results that an earlier build took from it, so publish from an empty user cache.
+
 ## Trust and limits
 
 Six compiles `plan.roc` and runs the result in a bubblewrap sandbox. It has no network,

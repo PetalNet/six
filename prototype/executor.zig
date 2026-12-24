@@ -880,6 +880,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
         if (windows) return error.ServerUnavailableOnWindows;
         try enterWorkspace(io, gpa, false);
         try prebuilt.openSettings(std.heap.page_allocator, env);
+        try prebuilt.openServer(std.heap.page_allocator, env);
         try serve(io, gpa, env);
         return 0;
     }
@@ -944,6 +945,7 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
     try enterWorkspace(io, gpa, kind == .status or kind == .stop);
     if (kind == .status or kind == .stop or host != null) return perform(io, gpa, kind, options, json, group.items, host, env);
     try prebuilt.openSettings(std.heap.page_allocator, env);
+    try prebuilt.openServer(std.heap.page_allocator, env);
     while (true) {
         const code = try perform(io, gpa, kind, options, json, group.items, null, env);
         if (code != unanswered) return code;

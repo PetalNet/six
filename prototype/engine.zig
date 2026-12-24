@@ -1791,7 +1791,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             try writeReceipt(io, allocator, republished, made);
             break :published made;
         } else null,
-    } orelse try recall(io, allocator, republished) orelse try recall(io, allocator, receipt);
+    } orelse try recall(io, allocator, republished) orelse try recall(io, allocator, receipt) orelse shared: {
+        // A result from the server must not hide that the user has to answer.
+        if (publisher != .compile and !job.prebuilt.allows(task.package.?)) break :shared null;
+        const made = try prebuilt.receive(job.prebuilt, io, allocator, log, &key, action.outputs, work) orelse break :shared null;
+        try writeReceipt(io, allocator, receipt, made);
+        break :shared made;
+    };
     if (found) |made| {
         try log.print("cache hit {s}:\n", .{task.name});
         try logOutputs(allocator, log, task, made);
@@ -2059,7 +2065,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
     try runTool(io, allocator, log, job, task, action, work, command.items, "pinned toolchain, network off, declared workspace files only", null);
-    return .{ .outputs = try publishResults(io, allocator, log, task, action, work, receipt), .key = try allocator.dupe(u8, &key) };
+    return .{ .outputs = try publishResults(io, allocator, log, job, task, action, work, receipt), .key = try allocator.dupe(u8, &key) };
 }
 
 /// How a native Windows tool starts: in its input copies, with its own environment.
@@ -2178,9 +2184,11 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
     if (failed) return error.BuildFailed;
 }
 
-fn publishResults(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, task: Task, action: Action, work: []const u8, receipt: []const u8) ![]const Stored {
+fn publishResults(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *Job, task: Task, action: Action, work: []const u8, receipt: []const u8) ![]const Stored {
     const stored = try keep(io, allocator, work, action.outputs);
     try writeReceipt(io, allocator, receipt, stored);
+    // A tool could record the host name, as for a snapshot.
+    if (mayNameHost(io)) try prebuilt.send(job.prebuilt, io, allocator, log, std.fs.path.basename(receipt), stored, work);
     try logOutputs(allocator, log, task, stored);
     return stored;
 }
@@ -2294,7 +2302,7 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         if (std.fs.path.dirname(built)) |parent| try cwd.createDirPath(io, parent);
         try cwd.rename(try std.fmt.allocPrint(allocator, "{s}/{s}", .{ inputs, dir }), cwd, built, io);
     };
-    return publishResults(io, allocator, log, task, action, work, receipt);
+    return publishResults(io, allocator, log, job, task, action, work, receipt);
 }
 
 /// Validates a whole plan without running it: every dependency resolves, no
@@ -2356,7 +2364,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         if (task.chooses) break true;
     } else false;
     const capacity = if (dynamic) @max(plan.tasks.len, max_tasks) else plan.tasks.len;
-    var published: prebuilt.Session = .{ .allowed = options.compile, .remote_six = if (options.remote) try std.process.executablePathAlloc(io, allocator) else null };
+    var published: prebuilt.Session = .{ .allowed = options.compile, .publishing = options.snapshot != null, .remote_six = if (options.remote) try std.process.executablePathAlloc(io, allocator) else null };
     defer published.deinit();
     var scheduler = try Scheduler.init(io, allocator, log, stats, capacity, options);
     defer scheduler.deinit();

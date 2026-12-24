@@ -261,6 +261,11 @@ pub const Session = struct {
     told: std.StringHashMapUnmanaged(void) = .empty,
     /// While publishing, what was published before.
     base: ?struct { offer: Offer, snapshot: Snapshot } = null,
+    /// Whether this build is for others to download. Then nothing unsigned may
+    /// come into it.
+    publishing: bool = false,
+    /// Set once the cache server does not answer, so that the build asks it no more.
+    silent: std.atomic.Value(bool) = .init(false),
 
     pub fn deinit(self: *Session) void {
         self.arena.deinit();
@@ -631,7 +636,7 @@ pub fn obtain(io: std.Io, a: Allocator, log: *std.Io.Writer, offer: Offer, snaps
             .failed => return error.CacheUnreachable,
         }
         if (!std.mem.eql(u8, &std.fmt.bytesToHex(try download.hashFile(Sha256, io, archive), .lower), published.blob)) return untrusted(log, "it does not have the digest that its publisher signed");
-        try unpack(io, a, archive, work);
+        try unpack(io, a, archive, work, std.math.maxInt(u64));
         const kept = (try engine.keep(io, a, work, &.{.{ .name = output.name, .path = output.name, .tree = output.tree }}))[0];
         if (!std.mem.eql(u8, kept.entry, published.entry) or !std.mem.eql(u8, kept.tree orelse "", published.tree orelse "")) return untrusted(log, "its files do not have the digest that its publisher signed");
         try log.print("downloaded {s}: {s}\n", .{ output.name, try result.path(a) });
@@ -644,8 +649,9 @@ fn untrusted(log: *std.Io.Writer, reason: Str) error{ UntrustedResult, WriteFail
     return error.UntrustedResult;
 }
 
-/// Unpacks an output that `pack` wrote into `dest`.
-fn unpack(io: std.Io, a: Allocator, archive: Str, dest: Str) !void {
+/// Unpacks what `pack` wrote into `dest`, if its files have at most `limit` bytes.
+fn unpack(io: std.Io, a: Allocator, archive: Str, dest: Str, limit: u64) !void {
+    var budget = limit;
     var root = try std.Io.Dir.cwd().openDir(io, dest, .{});
     defer root.close(io);
     const file = try std.Io.Dir.cwd().openFile(io, archive, .{});
@@ -666,6 +672,8 @@ fn unpack(io: std.Io, a: Allocator, archive: Str, dest: Str) !void {
             .directory => try root.createDirPath(io, name),
             .sym_link => try links.append(a, .{ try a.dupe(u8, name), try a.dupe(u8, entry.link_name) }),
             .file => {
+                if (entry.size > budget) return error.ArchiveTooLarge;
+                budget -= entry.size;
                 engine.forking.lockSharedUncancelable(io);
                 defer engine.forking.unlockShared(io);
                 const out = try root.createFile(io, name, .{ .exclusive = true, .permissions = if (entry.mode & 0o100 != 0) .executable_file else .default_file });
@@ -680,37 +688,43 @@ fn unpack(io: std.Io, a: Allocator, archive: Str, dest: Str) !void {
     for (links.items) |link| try root.symLink(io, link[1], link[0], .{});
 }
 
-/// Writes one output from the store as an archive that `unpack` reads.
-fn pack(io: std.Io, a: Allocator, output: engine.Stored, dest: Str) !void {
+/// Writes outputs from the store as an archive that `unpack` reads. Their names
+/// there start with `prefix`. A `record` becomes a file of that name.
+fn pack(io: std.Io, a: Allocator, outputs: []const engine.Stored, prefix: Str, record: ?Str, dest: Str) !void {
     const cwd = std.Io.Dir.cwd();
-    const root = try output.path(a);
     const file = try cwd.createFile(io, dest, .{});
     defer file.close(io);
     var write_buffer: [64 * 1024]u8 = undefined;
     var writer = file.writerStreaming(io, &write_buffer);
-    var gzip = try std.compress.flate.Compress.init(&writer.interface, try a.alloc(u8, std.compress.flate.max_window_len), .gzip, .default);
+    var gzip = try std.compress.flate.Compress.init(&writer.interface, try a.alloc(u8, std.compress.flate.max_window_len), .gzip, if (record == null) .default else .fastest);
     var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
+    if (record) |text| try tar.writeFileBytes("record", text, .{ .mode = 0o644 });
+    for (outputs) |output| try packOutput(io, a, &tar, output, try std.mem.concat(a, u8, &.{ prefix, output.name }));
+    try tar.finishPedantically();
+    try gzip.finish();
+    try writer.interface.flush();
+}
+
+fn packOutput(io: std.Io, a: Allocator, tar: *std.tar.Writer, output: engine.Stored, place: Str) !void {
+    const root = try output.path(a);
     if (output.tree != null) {
-        try tar.writeDir(output.name, .{ .mode = 0o755 });
+        try tar.writeDir(place, .{ .mode = 0o755 });
         for (try engine.treeEntries(io, a, root)) |entry| {
-            const name = try std.fmt.allocPrint(a, "{s}/{s}", .{ output.name, entry.path });
+            const name = try std.fmt.allocPrint(a, "{s}/{s}", .{ place, entry.path });
             switch (entry.kind) {
                 .directory => try tar.writeDir(name, .{ .mode = 0o755 }),
                 .sym_link => try tar.writeLink(name, entry.link, .{ .mode = 0o777 }),
-                else => try packFile(io, &tar, name, try std.fs.path.join(a, &.{ root, entry.path }), entry.executable),
+                else => try packFile(io, tar, name, try std.fs.path.join(a, &.{ root, entry.path }), entry.executable),
             }
         }
     } else {
         const tree = try engine.Tree.list(io, a, root, &.{});
-        if (tree.directory) try tar.writeDir(output.name, .{ .mode = 0o755 });
+        if (tree.directory) try tar.writeDir(place, .{ .mode = 0o755 });
         for (tree.files) |entry| {
-            const name = if (tree.directory) try std.fmt.allocPrint(a, "{s}/{s}", .{ output.name, entry.path }) else output.name;
-            try packFile(io, &tar, name, try tree.join(a, root, entry), entry.executable);
+            const name = if (tree.directory) try std.fmt.allocPrint(a, "{s}/{s}", .{ place, entry.path }) else place;
+            try packFile(io, tar, name, try tree.join(a, root, entry), entry.executable);
         }
     }
-    try tar.finishPedantically();
-    try gzip.finish();
-    try writer.interface.flush();
 }
 
 fn packFile(io: std.Io, tar: *std.tar.Writer, name: Str, path: Str, executable: bool) !void {
@@ -719,6 +733,119 @@ fn packFile(io: std.Io, tar: *std.tar.Writer, name: Str, path: Str, executable: 
     var buffer: [64 * 1024]u8 = undefined;
     var reader = file.readerStreaming(io, &buffer);
     try tar.writeFileStream(name, (try file.stat(io)).size, &reader.interface, .{ .mode = if (executable) 0o755 else 0o644 });
+}
+
+// A cache server on this machine, such as one that a CI action starts to keep
+// each result in its host's cache. Whoever runs Six names it, never a plan, so
+// its results count as the user's own. Nothing signs them.
+
+/// What an archive on the server says that it holds.
+const Record = struct { version: u32 = 1, key: Str, outputs: []const engine.Stored };
+
+/// The most that Six unpacks for one action, since nobody vouches for the size.
+const max_unpacked = 16 * 1024 * 1024 * 1024;
+
+/// The server's URL, or empty if there is none. `openServer` sets it.
+var server: Str = "";
+
+pub fn openServer(a: Allocator, env: std.process.Environ) !void {
+    const url = env.getAlloc(a, "SIX_CACHE_SERVER") catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return,
+        else => return err,
+    };
+    if (url.len == 0) return;
+    const rest = std.mem.cutPrefix(u8, url, "http://127.0.0.1:") orelse return error.InvalidCacheServer;
+    const port, const path = std.mem.cutScalar(u8, rest, '/') orelse .{ rest, "" };
+    if ((std.fmt.parseInt(u16, port, 10) catch 0) == 0) return error.InvalidCacheServer;
+    for (path) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "_-/", c) == null) return error.InvalidCacheServer;
+    // A tree on Windows is one archive, which `pack` cannot read.
+    if (@import("builtin").os.tag == .windows) return error.CacheServerUnsupported;
+    server = std.mem.trimEnd(u8, url, "/");
+}
+
+/// Sends or receives the archive of the action `key`. The status is 0 if the
+/// server did not answer.
+fn exchange(io: std.Io, a: Allocator, key: Str, way: enum { get, put }, file: Str) !u16 {
+    const result = try download.output(io, a, &.{
+        try engine.systemTool(a, "curl"),                               "-q",                             "-s",
+        "--globoff",                                                    "--proto",                        "=http",
+        "--noproxy",                                                    "*",                              "--connect-timeout",
+        "5",                                                            "--speed-limit",                  "1000",
+        "--speed-time",                                                 "60",                             "--write-out",
+        "%{http_code}",                                                 "-o",                             if (way == .get) file else "/dev/null",
+        if (way == .get) "--request" else "-T",                         if (way == .get) "GET" else file, "--",
+        try std.fmt.allocPrint(a, "{s}/actions/{s}", .{ server, key }),
+    }, "") orelse return error.CurlUnavailable;
+    return if (result.ok) std.fmt.parseInt(u16, result.text, 10) catch 0 else 0;
+}
+
+fn unanswered(session: *Session, log: *std.Io.Writer) !void {
+    if (!session.silent.swap(true, .monotonic)) try log.print("The cache server at {s} does not answer, so Six goes on without it.\n", .{server});
+}
+
+/// Brings an action's outputs from the cache server into the store, or returns
+/// null if it has none that Six can use. `work` is scratch space.
+pub fn receive(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, key: Str, outputs: []const engine.Output, work: Str) !?[]const engine.Stored {
+    if (server.len == 0 or session.publishing or session.silent.load(.monotonic)) return null;
+    return unpackAction(session, io, a, log, key, outputs, work) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => {
+            try log.print("cannot use what the cache server has for {s}: {s}\n", .{ key, @errorName(err) });
+            return null;
+        },
+    };
+}
+
+fn unpackAction(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, key: Str, outputs: []const engine.Output, work: Str) !?[]const engine.Stored {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.deleteTree(io, work);
+    try cwd.createDirPath(io, work);
+    defer cwd.deleteTree(io, work) catch {};
+    const archive = try std.fmt.allocPrint(a, "{s}.blob", .{work});
+    defer cwd.deleteFile(io, archive) catch {};
+    switch (try exchange(io, a, key, .get, archive)) {
+        200 => {},
+        0 => {
+            try unanswered(session, log);
+            return null;
+        },
+        else => return null,
+    }
+    try unpack(io, a, archive, work, max_unpacked);
+    const text = try cwd.readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/record", .{work}), a, .limited(max_text));
+    const record = try std.json.parseFromSliceLeaky(Record, a, text, .{});
+    if (record.version != 1 or !std.mem.eql(u8, record.key, key)) return error.OtherResult;
+    const places = try a.alloc(engine.Output, outputs.len);
+    for (outputs, places) |output, *place| place.* = .{ .name = output.name, .path = try std.fmt.allocPrint(a, "outputs/{s}", .{output.name}), .tree = output.tree };
+    const kept = try engine.keep(io, a, work, places);
+    // The transfer may have damaged them.
+    if (record.outputs.len != kept.len) return error.DamagedResult;
+    for (record.outputs, kept) |sent, got| {
+        if (!std.mem.eql(u8, sent.name, got.name) or !std.mem.eql(u8, sent.entry, got.entry) or !std.mem.eql(u8, sent.tree orelse "", got.tree orelse "")) return error.DamagedResult;
+    }
+    return kept;
+}
+
+/// Gives the cache server what an action made. A failure costs only a later
+/// build's time.
+pub fn send(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, key: Str, made: []const engine.Stored, work: Str) !void {
+    if (server.len == 0 or session.publishing or session.silent.load(.monotonic)) return;
+    packAction(session, io, a, log, key, made, work) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => try log.print("cannot give the cache server {s}: {s}\n", .{ key, @errorName(err) }),
+    };
+}
+
+fn packAction(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, key: Str, made: []const engine.Stored, work: Str) !void {
+    const cwd = std.Io.Dir.cwd();
+    const archive = try std.fmt.allocPrint(a, "{s}.blob", .{work});
+    defer cwd.deleteFile(io, archive) catch {};
+    try pack(io, a, made, "outputs/", try std.json.Stringify.valueAlloc(a, Record{ .key = key, .outputs = made }, .{}), archive);
+    switch (try exchange(io, a, key, .put, archive)) {
+        200...299 => {},
+        0 => try unanswered(session, log),
+        else => |status| try log.print("the cache server refused {s} with status {d}\n", .{ key, status }),
+    }
 }
 
 pub const Made = struct { key: Str, name: Str, outputs: []const engine.Stored };
@@ -748,7 +875,7 @@ pub fn write(io: std.Io, a: Allocator, dir: Str, platform: Str, made: []Made) !v
                 var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
                 defer scratch.deinit();
                 const tmp = try std.fs.path.join(a, &.{ dir, ".part" });
-                try pack(io, scratch.allocator(), output, tmp);
+                try pack(io, scratch.allocator(), &.{output}, "", null, tmp);
                 const hex = std.fmt.bytesToHex(try download.hashFile(Sha256, io, tmp), .lower);
                 const size = (try cwd.statFile(io, tmp, .{})).size;
                 try cwd.rename(tmp, cwd, try std.fs.path.join(a, &.{ blobs, &hex }), io);

@@ -4,6 +4,7 @@ import base64
 import concurrent.futures
 import contextlib
 import fcntl
+import gzip
 import hashlib
 import http.server
 import io
@@ -681,6 +682,18 @@ class Six(unittest.TestCase):
         self.assertEqual(log.count('offers prebuilt results'), 1)
         self.assertFalse(settings.exists())
         self.cli('trust', 'acme', env=env, code=1)
+        # What others compiled, on a cache server, doesn't answer for the user.
+        env['SIX_CACHE_SERVER'], _, kept, *_ = self.cache_server()
+        self.cli('decline', 'github.com/acme/tools', env=env)
+        self.assertIn('compiling', self.cli('build', env=env))
+        self.assertTrue(kept)
+        fresh()
+        self.assertNotIn('compiling', self.cli('build', env=env))
+        fresh()
+        (settings / 'six/publishers').unlink()
+        refuses('github.com/acme/tools offers prebuilt results')
+        del env['SIX_CACHE_SERVER']
+        fresh()
         # Someone who compiled everything first gets the publisher's results
         # after a yes, although their own have the same keys.
         self.cli('decline', 'github.com/acme/tools', env=env)
@@ -742,6 +755,13 @@ class Six(unittest.TestCase):
         self.assertEqual(made(self.cli('build', env=env), 'app@1.0.0', self.work), original)
         self.assertEqual(requests, [])
         self.assertIn('trust github.com/acme/tools 7 ', (settings / 'six/publishers').read_text())
+
+        # What came from the publisher's cache isn't kept again on another.
+        fresh()
+        server, _, kept, *_ = self.cache_server()
+        self.assertIn('building //mine', self.cli('build', env=env | {'SIX_CACHE_SERVER': server}))
+        self.assertTrue(kept)
+        self.assertFalse({Path(path).name for path in kept} & published)
 
         # A new signer needs a new answer, once something would compile.
         fresh()
@@ -2023,6 +2043,124 @@ fi
                 env = dict(os.environ, XDG_CACHE_HOME=f'{place}/cache')
                 log = self.cli('build', cwd=self.workspace('across', many('across')), env=env)
                 self.assertEqual(len(ran(log)), 12)
+
+    def cache_server(self):
+        """A server that keeps results, whose archives `broken` can damage."""
+        kept, seen, broken = {}, [], []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self, status, payload=b''):
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                seen.append(('GET', self.path))
+                found = kept.get(self.path)
+                self.answer(200 if found else 404, broken[0](found) if found and broken else found or b'')
+
+            def do_PUT(self):
+                seen.append(('PUT', self.path))
+                if self.headers.get('Expect'):
+                    self.send_response_only(100)
+                    self.end_headers()
+                kept[self.path] = self.rfile.read(int(self.headers['Content-Length']))
+                self.answer(201)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f'http://127.0.0.1:{server.server_port}/s3cret', server, kept, seen, broken
+
+    def test_cache_server(self):
+        url, server, kept, seen, broken = self.cache_server()
+        ran = lambda log: re.findall(r'^building (\S+)', log, re.M)
+        tasks = [('//make', 'runtime', 'cat /proc/sys/kernel/random/uuid > text; echo run > tool; chmod +x tool; mkdir -p tree/d; echo x > tree/d/x; ln -s d/x tree/link',
+                  ['Build.output("text", "text")', 'Build.output("tool", "tool")', 'Build.tree("tree", "tree")'])]
+        machines = iter(range(100))
+
+        def build(code=0, args=('build',), tasks=tasks, **extra):
+            """Builds as a new machine, with a fresh checkout and user cache."""
+            name = f'machine{next(machines)}'
+            self.user_cache(self.work / 'caches' / name)
+            repo = self.workspace(name, tasks)
+            env = dict(os.environ, XDG_CACHE_HOME=str(self.work / 'caches' / name), SIX_CACHE_SERVER=url, **extra)
+            env['http_proxy'] = 'http://127.0.0.1:1'
+            return self.cli(*args, cwd=repo, env=env, code=code), repo
+
+        log, first = build()
+        self.assertEqual(ran(log), ['//make'])
+        (path, archive), = kept.items()
+        self.assertRegex(path, r'^/s3cret/actions/[0-9a-f]{64}$')
+        # Another machine gets the same bytes, modes and links without running it.
+        log, second = build()
+        self.assertEqual(ran(log), [])
+        self.assertEqual((second / 'result/text').read_text(), (first / 'result/text').read_text())
+        self.assertTrue(os.access(second / 'result/tool', os.X_OK))
+        self.assertFalse(os.access(second / 'result/text', os.X_OK))
+        self.assertEqual((second / 'result/tree/link').readlink(), Path('d/x'))
+        self.assertEqual([way for way, _ in seen], ['GET', 'PUT', 'GET'])
+        # The machine keeps it, and does not ask again.
+        env = dict(os.environ, XDG_CACHE_HOME=str(self.work / 'caches' / second.name), SIX_CACHE_SERVER=url)
+        self.assertEqual(ran(self.cli('build', cwd=second, env=env)), [])
+        self.assertEqual(len(seen), 3)
+
+        # A damaged result costs a run and does not fail the build.
+        def rewrite(data, name, change):
+            whole = tarfile.open(fileobj=io.BytesIO(data))
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode='w:gz') as tar:
+                for member in whole:
+                    body = whole.extractfile(member).read() if member.isreg() else b''
+                    if member.name == name:
+                        body = change(body)
+                        member.size = len(body)
+                    tar.addfile(member, io.BytesIO(body) if member.isreg() else None)
+            return out.getvalue()
+
+        def huge(data):
+            info = tarfile.TarInfo('outputs/text')
+            info.size = 1 << 40
+            return gzip.compress(info.tobuf())
+
+        for damage in (lambda data: data[:len(data) // 2], lambda data: b'not an archive', huge,
+                       lambda data: rewrite(data, 'outputs/text', lambda _: b'forged\n'),
+                       lambda data: rewrite(data, 'record', lambda body: re.sub(rb'"key":"[^"]*"', b'"key":"%s"' % (b'0' * 64), body)),
+                       lambda data: rewrite(data, 'record', lambda body: body.replace(b'"version":1', b'"version":2'))):
+            broken[:] = [damage]
+            log, repo = build()
+            self.assertEqual(ran(log), ['//make'], log)
+            self.assertIn('cannot use what the cache server has', log)
+            self.assertNotIn('forged', (repo / 'result/text').read_text())
+        broken.clear()
+        # A failed action is not kept.
+        before = len(kept)
+        build(code=1, tasks=[('//fails', 'runtime', 'echo x > text; exit 1', ['Build.output("text", "text")'])])
+        self.assertEqual(len(kept), before)
+
+        # Where actions see the machine's own name, as in Docker, others can't rely on them.
+        wrapper = self.work / 'bin/bwrap'
+        wrapper.parent.mkdir()
+        wrapper.write_text(f'#!/bin/bash\n[[ "$*" != *--hostname* ]] || exit 1\nexec {shutil.which("bwrap")} "$@"\n')
+        wrapper.chmod(0o755)
+        log, _ = build(tasks=[('//docker', 'runtime', 'echo x > text', ['Build.output("text", "text")'])], PATH=f'{wrapper.parent}:{os.environ["PATH"]}')
+        self.assertEqual(ran(log), ['//docker'])
+        self.assertEqual(len(kept), before)
+
+        # A server that is gone costs one notice.
+        server.shutdown()
+        server.server_close()
+        many = [(f'//t{i}', 'runtime', f'echo {i} > text{i}', [f'Build.output("text{i}", "text{i}")']) for i in range(4)]
+        log, _ = build(tasks=many, SIX_JOBS='1')
+        self.assertEqual(len(ran(log)), 4)
+        self.assertEqual(log.count('does not answer'), 1)
+        for wrong in ('https://127.0.0.1:1', 'http://example.com:80', 'http://127.0.0.1:0/', 'http://127.0.0.1:1/a?b', 'http://127.0.0.1:80@example.com/'):
+            log = self.cli('build', cwd=first, env=dict(os.environ, SIX_CACHE_SERVER=wrong), code=1)
+            self.assertIn('InvalidCacheServer', log)
 
     def test_result_link(self):
         text, mark = 'Build.output("text", "text")', 'Build.output("mark", "mark")'
