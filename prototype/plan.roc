@@ -102,13 +102,7 @@ pnpm_report = Pnpm.install({
 }).and_then(|workspace| Pnpm.run(workspace, { name: "//pnpm:start", group: "pnpm", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] }))
 
 # Six's own packages, whose releases a solver in Roc chooses.
-welcome = Package.resolve({
-	name: "//packages",
-	sources: [Here(Packages.all)],
-	needs: [Package.require("welcome", "^1.0.0")],
-	pins: "",
-	target: "x86_64-linux-musl",
-}).and_then(|resolved| Package.build(resolved, "welcome"))
+welcome = Package.resolve({ sources: [Here(Packages.all)], needs: [Package.require("welcome", "^1.0.0")] }).and_then(|resolved| Package.build(resolved, "welcome"))
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 

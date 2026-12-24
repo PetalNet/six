@@ -25,9 +25,10 @@ PubGrub := [].{
 
 	## Reads `1.2.3`, which is only that version, or `^1.2.3`, which is also the
 	## later ones that promise to be compatible: those before 2.0.0. `^0.2.3`
-	## stops before 0.3.0, and `^0.0.3` before 0.0.4.
+	## stops before 0.3.0, and `^0.0.3` before 0.0.4. `*` is every version.
 	range : Str -> Try(Versions, Str)
 	range = |text| match PubGrub.version(text.drop_prefix("^")) {
+		_ if text == "*" => Ok(anything.range)
 		Ok(from) => Ok([{ from, to: if (text.starts_with("^")) compatible_until(from) else following(from) }])
 		Err(_) => Err("${text} is not a version requirement such as 1.2.3 or ^1.2.3")
 	}

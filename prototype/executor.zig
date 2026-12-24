@@ -858,7 +858,7 @@ const usage =
     \\                                        push BRANCH, pull_request or schedule CRON
     \\       six trust | decline PUBLISHER    answer an offer of prebuilt results
     \\       six trust | decline ssh:HOST     reuse all that --remote HOST builds, or not
-    \\       six pin FILE [GROUP]             record the hashes that FILE lacks
+    \\       six pin [FILE [GROUP]]           record the hashes that FILE lacks, or six.pins
     \\       six export DIR [GROUP]           write prebuilt results to publish
     \\       six serve | status | stop
     \\
@@ -930,10 +930,10 @@ fn command(io: std.Io, gpa: std.mem.Allocator, args: []const [:0]const u8, env: 
             if (words.items.len == 2) try group.print(a, " {s}", .{words.items[1]});
         }
         try group.appendSlice(a, compile.items);
-    } else if ((std.mem.eql(u8, name, "pin") or std.mem.eql(u8, name, "export")) and (args.len == 3 or args.len == 4)) {
+    } else if ((std.mem.eql(u8, name, "pin") and args.len == 2) or ((std.mem.eql(u8, name, "pin") or std.mem.eql(u8, name, "export")) and (args.len == 3 or args.len == 4))) {
         kind = std.meta.stringToEnum(Kind, name).?;
         // The user's directory counts for `export`, while pins are in the plan's.
-        const file = if (kind == .@"export") try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), args[2] }) else args[2];
+        const file = if (kind == .@"export") try std.fs.path.resolve(a, &.{ try std.process.currentPathAlloc(io, a), args[2] }) else if (args.len > 2) args[2] else "six.pins";
         try group.print(a, "{s}\n{s}", .{ file, if (args.len == 4) args[3] else "runtime" });
         options.verbose = true;
     } else if ((std.mem.eql(u8, name, "status") or std.mem.eql(u8, name, "stop")) and args.len == 2) {

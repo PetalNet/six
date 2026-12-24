@@ -6,7 +6,7 @@ import Package
 ## that it can leave out the fields it does not use.
 Plan := {
 	## `six build GROUP` builds those of a group, and `six build` those of
-	## `runtime`.
+	## `runtime`, or all outputs if there is no such group.
 	outputs : List(Build(Build.Built)) ?? [],
 
 	## A workflow, such as
@@ -15,10 +15,10 @@ Plan := {
 	## one of its triggers.
 	workflows : List(Ci.Workflow) ?? [],
 
-	## The packages that other repositories can use from this one, for a target
-	## such as `x86_64-linux-musl`. Its own outputs use them through
+	## The packages that other repositories can use from this one, for the
+	## target that they build for. Its own outputs use them through
 	## `Package.resolve`.
-	exports : (Str -> List(Package)) ?? |_| [],
+	exports : (Package.Target -> List(Package)) ?? |_| [],
 }.{
 
 	## What a request that starts with `name` is about: a package, for another
@@ -30,8 +30,15 @@ Plan := {
 	builds : Plan -> List(Build(Build.Built))
 	builds = |{ outputs, workflows, .. }| match clash(outputs, workflows) {
 		Ok(message) => [Build.fail(message)]
-		Err(_) => outputs.concat(workflows.map(start)).concat(events(workflows))
+		Err(_) => outputs.concat(everything(outputs, workflows)).concat(workflows.map(start)).concat(events(workflows))
 	}
+}
+
+## The group `runtime`, for a plan that says nothing about it.
+everything : List(Build(Build.Built)), List(Ci.Workflow) -> List(Build(Build.Built))
+everything = |outputs, workflows| {
+	named = outputs.any(|{ work, .. }| work.any(|task| task.group == "runtime")) or workflows.any(|{ name, .. }| name == "runtime")
+	if (named or outputs.is_empty()) [] else [Build.all(outputs).and_then(|built| Build.group("//outputs", "runtime", built))]
 }
 
 start : Ci.Workflow -> Build(Build.Built)

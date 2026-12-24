@@ -4,6 +4,22 @@ import Build
 Zig := [].{
 	Optimize : [Debug, Safe, Fast, Small]
 
+	## What a program runs on.
+	Target : [X64Linux, Arm64Linux, X64Windows, Arm64Windows]
+
+	## What Zig calls a target, for `zig cc -target`.
+	triple : Target -> Str
+	triple = |target| match target {
+		X64Linux => "x86_64-linux-musl"
+		Arm64Linux => "aarch64-linux-musl"
+		X64Windows => "x86_64-windows-gnu"
+		Arm64Windows => "aarch64-windows-gnu"
+	}
+
+	## The target that Zig calls that.
+	from_triple : Str -> Try(Target, [UnknownTarget])
+	from_triple = |name| [X64Linux, Arm64Linux, X64Windows, Arm64Windows].find_first(|one| Zig.triple(one) == name).map_err(|_| UnknownTarget)
+
 	## A static library or object that some task built, in any language.
 	Linked : { built : Build.Built, output : Str }
 

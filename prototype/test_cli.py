@@ -168,7 +168,7 @@ class Six(unittest.TestCase):
         self.assertIn('WorkspaceNotFound', self.cli('build', cwd=nested, code=1))
         self.assertFalse((nested / '.out').exists())
 
-    def write_packages(self, sources, name, versions, pins='', target='x86_64-linux-musl', outputs='["result"]', after=''):
+    def write_packages(self, sources, name, versions, pins='six.pins', target='X64Linux', outputs='["result"]', after=''):
         """A plan that chooses a package and builds it."""
         self.plan.write_text(textwrap.dedent(f"""\
             app [plan] {{ pf: platform "platform/main.roc", roc: "0.1.0" }}
@@ -177,7 +177,7 @@ class Six(unittest.TestCase):
             import pf.Package
             import pf.Plan
             IMPORT
-            resolved = Package.resolve({{ name: "//p", sources: [{sources}], needs: [Package.require("{name}", "{versions}")], pins: "{pins}", target: "{target}" }})
+            resolved = Package.resolve({{ name: "//p", sources: [{sources}], needs: [Package.require("{name}", "{versions}")], pins: "{pins}", target: {target} }})
 
             plan : Plan
             plan = {{ outputs: [Build.target({{ name: "//built", group: "runtime", outputs: {outputs} }}, resolved.and_then(|all| Package.build(all, "{name}")){after})] }}
@@ -214,7 +214,7 @@ class Six(unittest.TestCase):
         self.assertEqual(subprocess.check_output([result(log, 'welcome')], text=True), 'Hello, world!\n')
         self.assertEqual(build()[1], [])
         # Another target builds the same graph, and reuses what does not depend on it.
-        for target, magic, at, machine in [('x86_64-windows-gnu', b'MZ', None, 0x8664), ('aarch64-linux-musl', b'\x7fELF', 18, 183)]:
+        for target, magic, at, machine in [('X64Windows', b'MZ', None, 0x8664), ('Arm64Linux', b'\x7fELF', 18, 183)]:
             write('Here(Packages.all)', 'welcome', '^1.0.0', target=target)
             log, ran = build()
             self.assertEqual(ran, ['welcome'])
@@ -269,7 +269,7 @@ class Six(unittest.TestCase):
         def workspace(*members, root='', head=''):
             listed = ', '.join(f'Package.new({{ {fields} }})'.replace('DIR', f'{root}m{i}') for i, (fields, _) in enumerate(members))
             return {'plan.roc': self.exporting,
-                    'Packages.roc': f'{head}import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Str -> List(Package)\n\tall = |_| [{listed}]\n}}\n\n{library}'} | {
+                    'Packages.roc': f'{head}import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Package.Target -> List(Package)\n\tall = |_| [{listed}]\n}}\n\n{library}'} | {
                 f'm{i}/{f}': text for i, (_, files) in enumerate(members) for f, text in files.items()}
 
         # Another project at two revisions. Its names are its own: this checkout
@@ -370,13 +370,54 @@ class Six(unittest.TestCase):
         local(package('a', '1.0.0', [('b', '^1.0.0')]), package('b', '1.0.0', found=[('a', '1.0.0')]))
         self.assertIn('packages need each other: a -> b -> a', build(1)[0])
 
+    def test_use_package(self):
+        # All that a plan says about a package of another repository.
+        show = lambda name, version, output, text: f'Package.new({{ name: "{name}", version: "{version}", outputs: ["{output}"], build: |_| Build.task("//{name}@{version}", "package", Capture({{ toolchain: "node.lock", argv: ["/bin/cat", "text"], env: [], inputs: [Build.text("{text}", "text")], output: "{output}" }})) }})'
+        shown = ', '.join([show('hello', '1.9.0', 'greeting', 'old'), show('hello', '1.10.0', 'greeting', 'new'), show('other', '1.0.0', 'result', 'other')])
+        packages = f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Package.Target -> List(Package)\n\tall = |_| [{shown}]\n}}\n'
+        archive = self.archive({'plan.roc': self.exporting, 'Packages.roc': packages}, top='top/')
+        _, env, origin, _ = self.https({'/tools': archive})
+        head = 'app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }\n\nimport pf.Build\nimport pf.Package\nimport pf.Plan\n\n'
+
+        def write(outputs, source=f'Archive("acme/tools", "{origin}/tools")', more=''):
+            self.plan.write_text(f'{head}hello = Package.use({{ from: {source}, name: "hello"{more} }})\n\nother = Package.use({{ from: {source}, name: "other" }})\n\nplan : Plan\nplan = {{ outputs: [{outputs}] }}\n')
+
+        result = self.work / 'result'
+        write('hello, other')
+        self.assertIn('run `six pin six.pins`', self.cli('build', env=env, code=1))
+        self.cli('pin', env=env)
+        self.assertEqual((self.work / 'six.pins').read_text(), f'{hashlib.sha256(archive).hexdigest()} {origin}/tools\n')
+        # With no group `runtime`, that is every output, and each has its own too.
+        self.cli('build', env=env)
+        self.assertEqual({path.name: path.read_text() for path in result.iterdir()}, {'greeting': 'new', 'result': 'other'})
+        self.cli('build', 'hello', env=env)
+        self.assertEqual({path.name for path in result.iterdir()}, {'greeting'})
+        write('hello', more=', version: "1.9.0"')
+        self.cli('build', env=env)
+        self.assertEqual((result / 'greeting').read_text(), 'old')
+
+        # Other builds use what the package supplies, without listing it.
+        copy = lambda output: f'hello.and_then(|built| Build.task("//copy", "runtime", Capture({{ toolchain: "node.lock", argv: ["/bin/cat", "in"], env: [], inputs: [Build.artifact(built, "{output}", "in")], output: "copy" }})))'
+        write(copy('greeting'))
+        self.cli('build', env=env)
+        self.assertEqual((result / 'copy').read_text(), 'new')
+        write(copy('nothing'))
+        self.assertIn('//acme/tools/hello supplies no output nothing, which //copy needs', self.cli('build', env=env, code=1))
+
+        # GitHub's archives need only a commit. This one is already cached.
+        commit = '0123456789abcdef0123456789abcdef01234567'
+        (self.work / 'six.pins').write_text(f'{hashlib.sha256(archive).hexdigest()} https://codeload.github.com/acme/tools/tar.gz/{commit}\n')
+        write('hello', f'GitHub("acme/tools", "{commit}")')
+        self.cli('build', env=env)
+        self.assertEqual((result / 'greeting').read_text(), 'new')
+
     def test_other_projects(self):
         # Another project's packages are builds like any other, which read its
         # files and never the user's.
         files = {}
         _, env, origin, _ = self.https(files)
         crates = {str(path.relative_to(ROOT / 'examples')): path.read_text() for path in (ROOT / 'examples/cargo').rglob('*') if path.is_file() and 'target' not in path.parts}
-        head = 'import pf.Build\nimport pf.Cargo\nimport pf.Package\nimport pf.Pnpm\n\nPackages := [].{\n\tall : Str -> List(Package)\n\tall = |_| ['
+        head = 'import pf.Build\nimport pf.Cargo\nimport pf.Package\nimport pf.Pnpm\n\nPackages := [].{\n\tall : Package.Target -> List(Package)\n\tall = |_| ['
         task = lambda toolchain, inputs, argv='["/bin/cat", "text"]': f'Build.task("//stolen", "package", Capture({{ toolchain: "{toolchain}", argv: {argv}, env: [], inputs: [{inputs}], output: "result" }}))'
 
         def project(path, *packages, extra=None):
@@ -393,7 +434,7 @@ class Six(unittest.TestCase):
         project('/unpinned', 'name: "app", version: "1.0.0", build: |_| Build.fetch({ name: "//file", group: "package", url: "https://static.crates.io/x", digest: Unpinned("six.pins"), unpack: File })')
         project('/elsewhere', f'name: "app", version: "1.0.0", build: |_| Build.fetch({{ name: "//file", group: "package", url: "https://example.com/x", digest: Sha256("{"0" * 64}"), unpack: File }})')
         # This one takes its package from a third project.
-        nested = f'name: "app", version: "1.0.0", outputs: ["app"], build: |_| Package.resolve({{ name: "//q", sources: [Project({{ namespace: "deep", url: "{origin}/crates", directory: "sub" }})], needs: [Package.require("deep/app", "1.0.0")], pins: "nested.pins", target: "x" }}).and_then(|chosen| Package.build(chosen, "deep/app"))'
+        nested = f'name: "app", version: "1.0.0", outputs: ["app"], build: |_| Package.resolve({{ name: "//q", sources: [Project({{ namespace: "deep", url: "{origin}/crates", directory: "sub" }})], needs: [Package.require("deep/app", "1.0.0")], pins: "nested.pins" }}).and_then(|chosen| Package.build(chosen, "deep/app"))'
         project('/nested', nested, extra={'nested.pins': f'{hashlib.sha256(files["/crates"]).hexdigest()} {origin}/crates\n'})
         (self.work / 'secret.txt').write_text('host secret')
         shutil.copy(ROOT / 'node.lock', self.work / 'theirs.lock')
@@ -537,7 +578,7 @@ class Six(unittest.TestCase):
             import pf.Package
             import pf.Plan
 
-            resolved = Package.resolve({ name: "//p", sources: [SOURCE], needs: [Package.require("NAME", "^1.0.0")], pins: "PINS", target: "x86_64-linux-musl" })
+            resolved = Package.resolve({ name: "//p", sources: [SOURCE], needs: [Package.require("NAME", "^1.0.0")], pins: "PINS" })
 
             plan : Plan
             plan = {
@@ -558,7 +599,7 @@ class Six(unittest.TestCase):
         exported = plan.replace('\n\t],', '\n' + links).replace('PLATFORM', '.out/platform/main.roc').replace('SOURCE', 'Here(Packages.all)').replace('NAME', 'app').replace('PINS', '').replace('SALT', 'x').replace('import pf.Plan\n', 'import pf.Plan\nimport Packages\n').replace('plan = {\n', 'plan = {\n\texports: Packages.all,\n')
 
         def tools(**changes):
-            files = {'plan.roc': exported, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Str -> List(Package)\n\tall = |_| [{package("app", "lib")}, {package("lib")}]\n}}\n',
+            files = {'plan.roc': exported, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Package.Target -> List(Package)\n\tall = |_| [{package("app", "lib")}, {package("lib")}]\n}}\n',
                      'six.cache': json.dumps(offer | changes), 'app/text': 'app\n', 'lib/text': 'lib\n'}
             for name, text in files.items():
                 (theirs / name).parent.mkdir(parents=True, exist_ok=True)
@@ -1577,7 +1618,7 @@ fi
         data = io.BytesIO()
         packed = 'Package.new({ name: "app", version: "1.0.0", build: |_| Build.task("//made", "package", Run({ toolchain: "node.lock", argv: ["/bin/true"], env: [], inputs: [Build.source("text", "text")], outputs: [Build.output("result", "result")] })) })'
         with tarfile.open(fileobj=data, mode='w:gz') as tar:
-            for name, text in {'text': '', 'plan.roc': self.exporting, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Str -> List(Package)\n\tall = |_| [{packed}]\n}}\n',
+            for name, text in {'text': '', 'plan.roc': self.exporting, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Package.Target -> List(Package)\n\tall = |_| [{packed}]\n}}\n',
                                'six.cache': '{"from":"ghcr.io/acme/tools/six","github":7,"workflow":"acme/six/.github/workflows/publish.yml","ref":"refs/heads/main"}'}.items():
                 info = tarfile.TarInfo(f'top/{name}')
                 info.size = len(text)
@@ -1594,7 +1635,7 @@ fi
             import pf.Package
             import pf.Plan
 
-            resolved = Package.resolve({{ name: "//p", sources: [Project({{ namespace: "acme", url: "{url}", directory: "" }})], needs: [Package.require("acme/app", "^1.0.0")], pins: "six.pins", target: "x86_64-linux-musl" }})
+            resolved = Package.resolve({{ name: "//p", sources: [Project({{ namespace: "acme", url: "{url}", directory: "" }})], needs: [Package.require("acme/app", "^1.0.0")], pins: "six.pins" }})
 
             plan : Plan
             plan = {{ outputs: [Build.target({{ name: "//app", group: "runtime", outputs: ["result"] }}, resolved.and_then(|all| Package.build(all, "acme/app")))] }}

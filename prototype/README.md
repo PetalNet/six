@@ -197,8 +197,8 @@ plan = {
 }
 ```
 
-- `six build` builds the outputs in the group `runtime`, and `six build GROUP` those
-  in another. It runs no workflow.
+- `six build` builds the outputs in the group `runtime`, or all of them if there is no
+  such group, and `six build GROUP` those in another. It runs no workflow.
 - `six build ci` runs every job of that workflow.
 - `six build ci/test` runs one job. Another workflow can have a `test` of its own.
 
@@ -346,7 +346,7 @@ whole plan runs in one place:
 
 A task runs a program among its inputs by its full name, such as
 `/tmp/work/tool.exe`. `Zig.roc` builds for Linux in both modes, while `Package.resolve`
-takes a `target`, such as `x86_64-windows-gnu`. This checkout's own plan builds only
+takes a `target`, such as `X64Windows`. This checkout's own plan builds only
 on Linux.
 
 `Pnpm.roc` works in WSL2. A `node_modules` needs Linux links and execute bits, so the
@@ -874,13 +874,37 @@ Six, the command then fails and names the missing package.
 
 ### A plan can use Six packages, from here or another project
 
+To use a package of another repository, name the repository, a commit and the package:
+
+```roc
+lua = Package.use({ from: GitHub("acme/packages", "COMMIT"), name: "lua" })
+
+plan : Plan
+plan = { outputs: [lua] }
+```
+
+`six pin` records the hash of the repository's archive in `six.pins`, which you commit.
+After that, `six build` builds the package, and so does `six build lua`. To update, change
+the commit and run `six pin` again.
+
+`lua` is a build like any other, so your own can read what it supplies, as in
+`lua.and_then(|built| ... Build.artifact(built, "lua", "bin/lua") ...)`.
+[`Package.use`](platform/Package.roc) has a few options for less common cases:
+
+- `version: "^5.4.0"` chooses among several releases in the commit. The newest is the
+  default.
+- `target: Arm64Linux` builds for another system. The default is `X64Linux`, on every
+  machine.
+- `directory` says where the repository's `plan.roc` is, if not at its root.
+- `origins` lists other servers that its builds download from.
+
 A package is any build with a name and a version. A repository lists the ones that
 others can use in its plan's `exports`:
 
 ```roc
 core = Cargo.unit_graph({ name: "//core", root: "", sources: ["src"], member: "core", binary: "core", features: [] })
 
-exports : Str -> List(Package)
+exports : Package.Target -> List(Package)
 exports = |_| [
 	Package.new({ name: "core", version: "1.2.0", outputs: ["core"], build: |_| core.and_then(|graph| Cargo.compile(graph.root)) }),
 ]
@@ -889,19 +913,16 @@ plan : Plan
 plan = { exports: exports, outputs: [] }
 ```
 
-Another repository's plan names that one's archive, and
-[`Package.resolve`](platform/Package.roc) chooses a release of each package:
+If packages from several repositories have to fit together, or your own need some,
+[`Package.resolve`](platform/Package.roc) chooses one release of each for all of them:
 
 ```roc
 resolved = Package.resolve({
-	name: "//packages",
 	sources: [
 		Here(exports),
 		Project({ namespace: "acme/tools", url: "https://codeload.github.com/acme/tools/tar.gz/COMMIT", directory: "" }),
 	],
 	needs: [Package.require("app", "^1.0.0"), Package.require("acme/tools/core", "^1.2.0")],
-	pins: "six.pins",
-	target: "x86_64-linux-musl",
 })
 
 plan : Plan
@@ -928,8 +949,8 @@ import modules that lie beside it. Six then holds its builds to that project:
   name your files or your plan's tasks.
 - They use toolchains that Six carries, and not locks of their own.
 - They download only with pins that the project has, from the servers of `sources`, or
-  from the registries of Cargo, npm and Pub. The plan lists other servers in
-  `with_origins`.
+  from the registries of Cargo, npm and Pub. Your plan lists other servers in the
+  `origins` of `Package.use`, or `with_origins` after `Package.resolve`.
 
 This needs a sandbox, so on native Windows a plan with a `Project` builds only with
 `SIX_WINDOWS_ACTIONS=wsl`. Six unpacks only regular files and directories, so a
@@ -941,12 +962,12 @@ people's releases, for software that has no plan of its own.
 
 The library keeps four things apart:
 
-- A requirement says which versions would do: `1.2.3` or `^1.2.3`.
+- A requirement says which versions would do: `1.2.3`, `^1.2.3`, or `*` for any.
 - A package URL says which release was chosen, such as
   `pkg:six/acme/tools/parser@2.1.4`. `releases` lists them. Six defines this
   type, which the package URL standard does not have yet.
-- A source says where files come from. `six pin six.pins` records the SHA-256 of each
-  archive.
+- A source says where files come from. `six pin` records the SHA-256 of each archive in
+  `six.pins`.
 - An action's key says whether a result can be reused. It covers the package's own
   files and not the archive that they came in, so a new commit rebuilds only the
   packages that it changed.
@@ -977,9 +998,10 @@ notice:
   compiling packages:acme/tools/core@1.2.0 from github.com/acme/tools
 ```
 
-`target` is a Zig target such as `x86_64-windows-gnu` or `aarch64-linux-musl`, so a
-Linux host can build a Windows program. `exports` gets it as an argument, and a package
-that ignores it is built once for every target.
+`target` is `X64Linux`, `Arm64Linux`, `X64Windows` or `Arm64Windows`, so a Linux host can
+build a Windows program. `exports` gets it as an argument, and
+[`Zig.triple`](platform/Zig.roc) turns it into what `zig cc -target` takes. A package that
+ignores it is built once for every target.
 
 #### Download prebuilt results instead
 
@@ -1114,7 +1136,7 @@ build.
 ### A plan can pin what no lockfile hashes
 
 An `elm.json` names exact versions without hashes. `six pin FILE [GROUP]` builds
-the group, and adds to FILE the SHA-256 of each download that it lacks, trusting
+the group, and adds to FILE, or to `six.pins` if you name none, the SHA-256 of each download that it lacks, trusting
 what the URL serves that once. Commit the file. `six build` refuses a download
 without a hash there, and neither command replaces one. To trust a URL again,
 delete its line. A library asks for this with

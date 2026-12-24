@@ -1,9 +1,10 @@
 # The packages of this checkout, which plan.roc builds and exports.
 import pf.Build
 import pf.Package
+import pf.Zig
 
 Packages := [].{
-	all : Str -> List(Package)
+	all : Package.Target -> List(Package)
 	all = |target| [
 		text("config", "1.0.0", "config.c"),
 		text("goodbye", "1.0.0", "message.c"),
@@ -19,7 +20,7 @@ Packages := [].{
 			version: "1.0.0",
 			needs: [Package.require("config", "1.0.0")],
 			discover: With(|needed| scan("welcome", "main.c", needed)),
-			build: |needed| zig("welcome", ["-target", target], "main.c", needed),
+			build: |needed| zig("welcome", ["-target", Zig.triple(target)], "main.c", needed),
 		}),
 	]
 }

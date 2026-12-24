@@ -96,7 +96,8 @@ pub const Task = struct {
     action: ?Action,
     /// Whether the action writes `Fragment` JSON to its output `graph.json`.
     chooses: bool = false,
-    /// What the fragment's result supplies in the choosing task's place.
+    /// What the fragment's result supplies in the choosing task's place. `*`
+    /// stands for whatever the result itself declares.
     expands: []const []const u8 = &.{},
     /// Origins, such as `https://static.crates.io`, that tasks in the chosen
     /// graph may fetch from. Only a chooser in the plan can introduce one.
@@ -156,7 +157,7 @@ pub const Task = struct {
         if (self.fetch != null) return if (holds("source", name)) {} else error.UnknownOutput;
         const action = self.action orelse return error.NoDependencyOutput;
         if (self.chooses) {
-            for (self.expands) |output| if (holds(output, name)) return;
+            for (self.expands) |output| if (std.mem.eql(u8, output, "*") or holds(output, name)) return;
         } else for (action.outputs) |output| if (holds(output.name, name)) return;
         return error.UnknownOutput;
     }
@@ -1676,10 +1677,16 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             break :blk source;
         } else blk: {
             const producer = try Plan.producerOf(tasks, deps, task, input);
-            break :blk try results[producer].?.find(allocator, input.output.?);
+            break :blk results[producer].?.find(allocator, input.output.?) catch |err| {
+                try log.print("{s} supplies no output {s}, which {s} needs\n", .{ input.producer.?, input.output.?, task.name });
+                return err;
+            };
         };
         const tree = Tree.list(io, allocator, path, input.exclude) catch |err| {
             try log.print("cannot read input {s} of {s}\n", .{ path, task.name });
+            // Someone who just cloned a repository, or has just added a package.
+            if (err == error.FileNotFound and input.source != null and std.mem.endsWith(u8, path, ".pins"))
+                try log.print("run `six pin {s}` to write it\n", .{path});
             return err;
         };
         trees[i] = tree;
@@ -2551,7 +2558,7 @@ const Graph = struct {
         }
         if (fragment.result) |name| {
             const result = scope.names.get(name) orelse visible(outer, name) orelse return error.UnknownDependency;
-            for (task.expands) |output| try self.tasks.items[result].provides(output);
+            for (task.expands) |output| if (!std.mem.eql(u8, output, "*")) try self.tasks.items[result].provides(output);
             try self.rejectCycle(chooser, result);
             try scheduler.redirect(self.tasks.items, chooser, result);
         } else {
@@ -2878,9 +2885,11 @@ pub const Scheduler = struct {
             var parts: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
             try self.leaves(tasks, id, true, &parts);
             result.* = .{ .id = id, .parts = parts.keys() };
+            var owner = id;
+            while (tasks[owner].expands.len > 0 and std.mem.eql(u8, tasks[owner].expands[0], "*")) owner = self.nodes[owner].result orelse break;
             for (parts.keys()) |part| for (self.results[part].?.outputs) |output| {
                 // A chosen result can make more than its chooser declares.
-                const declared = !tasks[id].chooses or for (tasks[id].expands) |name| {
+                const declared = !tasks[owner].chooses or for (tasks[owner].expands) |name| {
                     if (Task.holds(output.name, name)) break true;
                 } else false;
                 if (declared) try outputs.append(self.allocator, .{ .task = tasks[id].name, .output = output });
