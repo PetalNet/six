@@ -461,39 +461,7 @@ class Six(unittest.TestCase):
         # The publisher also has a directory of links, which an archive must keep.
         links = '	Build.task("//tree", "runtime", Run({ toolchain: "node.lock", argv: ["/bin/sh", "-c", "mkdir -p t/d/e; cat /proc/sys/kernel/random/uuid >t/d/f; ln -s d/f t/l"], env: [], inputs: [Build.text("x", "x")], outputs: [Build.tree("t", "t")] })),\n\t],'
         (theirs / 'plan.roc').write_text(plan.replace('\n\t],', '\n' + links).replace('PLATFORM', '.out/platform/main.roc').replace('import pf.Package\n', 'import pf.Package\nimport Recipes\n').replace('SOURCE', 'Here(Recipes.all)').replace('NAME', 'app').replace('PINS', '').replace('SALT', 'x'))
-        # Docker's default filter forbids what keeps the host name out of results.
-        wrapper = self.work / 'bin/bwrap'
-        wrapper.parent.mkdir()
-        wrapper.write_text(f'#!/bin/bash\n[[ "$*" != *--hostname* ]] || exit 1\nexec {shutil.which("bwrap")} "$@"\n')
-        wrapper.chmod(0o755)
-        self.assertIn('HostNameNotFixed', self.cli('export', 'layout', code=1, env=by_them | {'PATH': f'{wrapper.parent}:{os.environ["PATH"]}'}, cwd=theirs))
-        self.assertIn('has no public results yet', self.cli('export', 'layout', env=by_them, cwd=theirs))
-        log = self.cli('build', env=by_them, cwd=theirs)
-        original = made(log, 'app@1.0.0', theirs)
         commits = ['a' * 64, *(c * 40 for c in 'bcdef0')]
-        publish(theirs / 'layout', commits[0])
-        # Publishing again elsewhere keeps the bytes that readers may have.
-        # That holds even where another workspace made its own.
-        def forget():
-            shutil.rmtree(theirs / '.out')
-            for name in ('actions', 'store'):
-                shutil.rmtree(their_cache / name)
-
-        forget()
-        self.assertNotEqual(made(self.cli('build', env=by_them, cwd=theirs), 'app@1.0.0', theirs), original)
-        self.assertNotRegex(self.cli('export', 'again', env=by_them, cwd=theirs), 'building //(p|mine|tree)')
-        self.assertEqual((theirs / 'layout/index.json').read_text(), (theirs / 'again/index.json').read_text())
-        # What this repository published counts for no other, which never said yes.
-        forget()
-        self.cli('export', 'more', env=by_them, cwd=theirs)
-        name = lambda digest: digest.removeprefix('sha256:')
-        manifest = json.loads((theirs / 'more/index.json').read_text())['manifests'][0]['digest']
-        config = json.loads((theirs / 'more/blobs/sha256' / name(json.loads((theirs / 'more/blobs/sha256' / name(manifest)).read_text())['config']['digest'])).read_text())
-        published = {action['key'] for action in config['actions']}
-        self.assertEqual(len(published), 4)
-        self.assertEqual({path.name for path in (theirs / '.out/actions').iterdir()}, published)
-        self.assertFalse(published & {path.name for path in (their_cache / 'actions').iterdir()})
-        self.assertEqual(made(self.cli('build', env=by_them, cwd=theirs), 'app@1.0.0', theirs), original)
 
         def use(commit, salt='1', **changes):
             data = io.BytesIO()
@@ -534,6 +502,40 @@ class Six(unittest.TestCase):
         log = self.cli('build', env=env)
         self.assertEqual(re.findall('compiling (.*)', log), [f'p:acme/{name}@1.0.0 from github.com/acme/tools' for name in ('lib', 'app')])
         own = made(log, 'acme/app@1.0.0', self.work)
+        # Docker's default filter forbids what keeps the host name out of results.
+        wrapper = self.work / 'bin/bwrap'
+        wrapper.parent.mkdir()
+        wrapper.write_text(f'#!/bin/bash\n[[ "$*" != *--hostname* ]] || exit 1\nexec {shutil.which("bwrap")} "$@"\n')
+        wrapper.chmod(0o755)
+        self.assertIn('HostNameNotFixed', self.cli('export', 'layout', code=1, env=by_them | {'PATH': f'{wrapper.parent}:{os.environ["PATH"]}'}, cwd=theirs))
+        if not self.names_host():
+            self.skipTest('this machine cannot export results, so only what needs none was checked')
+        self.assertIn('has no public results yet', self.cli('export', 'layout', env=by_them, cwd=theirs))
+        log = self.cli('build', env=by_them, cwd=theirs)
+        original = made(log, 'app@1.0.0', theirs)
+        publish(theirs / 'layout', commits[0])
+        # Publishing again elsewhere keeps the bytes that readers may have.
+        # That holds even where another workspace made its own.
+        def forget():
+            shutil.rmtree(theirs / '.out')
+            for name in ('actions', 'store'):
+                shutil.rmtree(their_cache / name)
+
+        forget()
+        self.assertNotEqual(made(self.cli('build', env=by_them, cwd=theirs), 'app@1.0.0', theirs), original)
+        self.assertNotRegex(self.cli('export', 'again', env=by_them, cwd=theirs), 'building //(p|mine|tree)')
+        self.assertEqual((theirs / 'layout/index.json').read_text(), (theirs / 'again/index.json').read_text())
+        # What this repository published counts for no other, which never said yes.
+        forget()
+        self.cli('export', 'more', env=by_them, cwd=theirs)
+        name = lambda digest: digest.removeprefix('sha256:')
+        manifest = json.loads((theirs / 'more/index.json').read_text())['manifests'][0]['digest']
+        config = json.loads((theirs / 'more/blobs/sha256' / name(json.loads((theirs / 'more/blobs/sha256' / name(manifest)).read_text())['config']['digest'])).read_text())
+        published = {action['key'] for action in config['actions']}
+        self.assertEqual(len(published), 4)
+        self.assertEqual({path.name for path in (theirs / '.out/actions').iterdir()}, published)
+        self.assertFalse(published & {path.name for path in (their_cache / 'actions').iterdir()})
+        self.assertEqual(made(self.cli('build', env=by_them, cwd=theirs), 'app@1.0.0', theirs), original)
         self.assertNotEqual(own, original)
         self.cli('trust', 'github.com/Acme/tools', env=env)
         requests.clear()
@@ -1689,6 +1691,10 @@ fi
         self.cli('build', 'list')
         self.assertEqual((self.work / 'result/text').read_text(), 'kept\nresult\n')
 
+    def names_host(self):
+        # Docker's default system call filter lets no sandbox set its host name.
+        return subprocess.run(['bwrap', '--unshare-all', '--ro-bind', '/', '/', '--hostname', 'localhost', 'true'], stderr=subprocess.DEVNULL).returncode == 0
+
     def test_same_identity(self):
         # An action sees nothing of who builds it, or where.
         (self.work / 'data').write_text('data')
@@ -1707,9 +1713,7 @@ fi
                 outputs: [Build.output("text", "text")],
             }))] }
             """))
-        # Docker's default system call filter lets no sandbox set its host name.
-        named = subprocess.run(['bwrap', '--unshare-all', '--ro-bind', '/', '/', '--hostname', 'localhost', 'true'], stderr=subprocess.DEVNULL).returncode == 0
-        host = 'localhost' if named else os.uname().nodename
+        host = 'localhost' if self.names_host() else os.uname().nodename
         for umask in (0o077, 0o002):
             shutil.rmtree(self.out)
             self.out.mkdir()
