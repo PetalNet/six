@@ -73,8 +73,9 @@ pub const Download = struct {
 
     /// Unpacks the verified archive into a fresh tree, then renames it into
     /// place. Only directories and regular files with checked relative paths
-    /// are created; links and special entries fail. The caller holds the
-    /// archive's lock.
+    /// are created. A link to a file of the tree becomes a copy of that file, so
+    /// that nothing ever follows one; other links and special entries fail. The
+    /// caller holds the archive's lock.
     fn extract(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
         const cwd = std.Io.Dir.cwd();
         const tree = try self.sourcePath(a);
@@ -82,7 +83,7 @@ pub const Download = struct {
         // Windows drive cannot record. A tree without one is unpacked again.
         const modes = try std.fmt.allocPrint(a, "{s}.exec", .{tree});
         if (cwd.access(io, modes, .{})) |_| return else |_| try cwd.deleteTree(io, tree);
-        var exec_list: std.ArrayList(u8) = .empty;
+        var executable: std.StringArrayHashMapUnmanaged(void) = .empty;
         const tmp = try std.fmt.allocPrint(a, "{s}.part", .{tree});
         try cwd.deleteTree(io, tmp);
         defer cwd.deleteTree(io, tmp) catch {};
@@ -99,6 +100,7 @@ pub const Download = struct {
         var links: [std.Io.Dir.max_path_bytes]u8 = undefined;
         var entries = std.tar.Iterator.init(&gzip.reader, .{ .file_name_buffer = &names, .link_name_buffer = &links });
         var budget: u64 = 1024 * 1024 * 1024;
+        var pending: std.ArrayList(struct { name: Str, target: Str }) = .empty;
         while (try entries.next()) |entry| {
             // Like tar, treat `.` and empty components as no-ops, never `..`.
             var parts: std.ArrayList(Str) = .empty;
@@ -123,7 +125,7 @@ pub const Download = struct {
                     engine.forking.lockSharedUncancelable(io);
                     defer engine.forking.unlockShared(io);
                     const permissions: std.Io.File.Permissions = if (entry.mode & 0o100 != 0) .executable_file else .default_file;
-                    if (entry.mode & 0o100 != 0) try exec_list.print(a, "{s}\n", .{name});
+                    if (entry.mode & 0o100 != 0) try executable.put(a, name, {});
                     // As with tar, a repeated entry replaces the earlier file.
                     const file = root.createFile(io, name, .{ .exclusive = true, .permissions = permissions }) catch |err| switch (err) {
                         error.PathAlreadyExists => replace: {
@@ -138,18 +140,66 @@ pub const Download = struct {
                     try entries.streamRemaining(entry, &writer.interface);
                     try writer.interface.flush();
                 },
-                .sym_link => {
-                    try log.print("archive link {s} in {s} is unsupported\n", .{ entry.name, self.path });
-                    return error.UnsupportedArchiveEntry;
-                },
+                .sym_link => try pending.append(a, .{
+                    .name = name,
+                    .target = try linkTarget(a, name, entry.link_name) orelse return unsupported(log, name, self.path),
+                }),
             }
+        }
+        // A link can name another, which must come first.
+        while (pending.items.len > 0) {
+            const before = pending.items.len;
+            var i: usize = 0;
+            while (i < pending.items.len) {
+                const link = pending.items[i];
+                const stat = root.statFile(io, link.target, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir => {
+                        i += 1;
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (stat.kind != .file) return unsupported(log, link.name, self.path);
+                if (stat.size > budget) return error.ArchiveTooLarge;
+                budget -= stat.size;
+                if (std.fs.path.dirname(link.name)) |parent| try root.createDirPath(io, parent);
+                engine.forking.lockSharedUncancelable(io);
+                defer engine.forking.unlockShared(io);
+                try root.copyFile(link.target, root, link.name, io, .{});
+                if (executable.contains(link.target)) try executable.put(a, link.name, {});
+                _ = pending.swapRemove(i);
+            }
+            if (pending.items.len == before) return unsupported(log, pending.items[0].name, self.path);
         }
         try cwd.rename(tmp, cwd, tree, io);
         var staged = try cwd.createFileAtomic(io, modes, .{ .replace = true });
         defer staged.deinit(io);
-        try staged.file.writeStreamingAll(io, exec_list.items);
+        for (executable.keys()) |name| try staged.file.writeStreamingAll(io, try std.mem.concat(a, u8, &.{ name, "\n" }));
         try staged.replace(io);
         try log.print("unpacked {s}: {s}\n", .{ self.path, tree });
+    }
+
+    fn unsupported(log: *std.Io.Writer, name: Str, path: Str) error{ UnsupportedArchiveEntry, WriteFailed } {
+        try log.print("archive link {s} in {s} does not lead to a file of that archive\n", .{ name, path });
+        return error.UnsupportedArchiveEntry;
+    }
+
+    /// Where a link of the tree leads, or null if that is outside of it.
+    fn linkTarget(a: Allocator, name: Str, target: Str) !?Str {
+        if (target.len == 0 or target[0] == '/') return null;
+        var parts: std.ArrayList(Str) = .empty;
+        var it = std.mem.tokenizeScalar(u8, std.fs.path.dirname(name) orelse "", '/');
+        while (it.next()) |part| try parts.append(a, part);
+        it = std.mem.tokenizeScalar(u8, target, '/');
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, ".")) continue;
+            if (std.mem.eql(u8, part, "..")) {
+                if (parts.pop() == null) return null;
+            } else try parts.append(a, part);
+        }
+        const path = try std.mem.join(a, "/", parts.items);
+        engine.checkPath(path) catch return null;
+        return path;
     }
 
     /// The entries of the tree unpacked at `path` that had the execute bit,

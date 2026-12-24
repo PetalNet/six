@@ -3644,9 +3644,30 @@ fi
             self.assertIn(reason, self.cli('build', group, env=env, code=1))
         self.assertEqual(list((self.shared / 'sources').iterdir()), [])
 
-        # An archive can neither write outside its tree nor add links to it.
+        # A link to a file of the archive becomes a copy, even if that comes later
+        # or is itself such a link.
         good = pin('/kit.tgz')
-        for name, link, reason in [('kit-1/../evil', '', 'InvalidPath'), ('kit-1/link', 'data', 'UnsupportedArchiveEntry')]:
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w:gz') as tar:
+            for name, link in [('kit-1/inner/data.txt', './../a/link'), ('kit-1/a/link', '../run')]:
+                info = tarfile.TarInfo(name)
+                info.type, info.linkname = tarfile.SYMTYPE, link
+                tar.addfile(info)
+            info = tarfile.TarInfo('kit-1/run')
+            info.size, info.mode = 6, 0o755
+            tar.addfile(info, io.BytesIO(b'linked'))
+        files['/kit.tgz'] = archive.getvalue()
+        self.plan.write_text(self.plan.read_text().replace(good, pin('/kit.tgz')))
+        good = pin('/kit.tgz')
+        log = self.cli('build', 'use', env=env)
+        self.assertEqual((self.work / log.split('artifact //use/text: ')[1].splitlines()[0]).read_text(), 'pinnedlinked+text')
+        copy = self.shared / f'sources/{good}-1/inner/data.txt'
+        self.assertFalse(copy.is_symlink())
+        self.assertTrue(os.access(copy, os.X_OK))
+        self.assertEqual(sorted(Path(f'{self.shared}/sources/{good}-1.exec').read_text().split()), ['a/link', 'inner/data.txt', 'run'])
+
+        # An archive can neither write outside its tree nor link to anything else.
+        for name, link, reason in [('kit-1/../evil', '', 'InvalidPath'), *(('kit-1/a/link', to, 'UnsupportedArchiveEntry') for to in ('gone', 'link', '.', '../../kit-1/a', '/etc/passwd'))]:
             archive = io.BytesIO()
             with tarfile.open(fileobj=archive, mode='w:gz') as tar:
                 info = tarfile.TarInfo(name)
