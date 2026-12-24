@@ -1,6 +1,7 @@
 """Exercise the installed executor against isolated workspaces and empty stores."""
 
 import base64
+import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
@@ -15,6 +16,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tarfile
 import textwrap
 import tempfile
@@ -108,7 +110,7 @@ class Six(unittest.TestCase):
         if args[:1] == ('build',) and not brief:
             args = (*args, '-v')
         result = subprocess.run([SIX, *args], cwd=cwd or self.work, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, timeout=180)
+                                stderr=subprocess.STDOUT, text=True, timeout=600)
         self.assertEqual(result.returncode, code, result.stdout)
         return result.stdout
 
@@ -4287,5 +4289,28 @@ exec {shutil.which('bwrap')} "$@"
         self.assertIn('generation 0,', self.cli('status'))
 
 
+def run_all():
+    """Runs every test, several at once. Each changes its process's environment, so
+    it gets a process of its own."""
+    names = unittest.defaultTestLoader.getTestCaseNames(Six)
+    # The longest start first, or the end would wait for them.
+    names.sort(key=lambda name: name not in ('test_self_build', 'test_cargo_zig_interop', 'test_zig', 'test_kept_trees'))
+
+    def run(name):
+        start = time.monotonic()
+        result = subprocess.run([sys.executable, __file__, f'Six.{name}'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        verdict = 'FAILED' if result.returncode else 'ok'
+        print(f'{result.stdout if result.returncode else ""}{name} ... {verdict}, {time.monotonic() - start:.0f} s', flush=True)
+        return result.returncode
+
+    # Most tests start several processes themselves.
+    with concurrent.futures.ThreadPoolExecutor(max(1, os.cpu_count() // 2)) as pool:
+        failed = [name for name, code in zip(names, pool.map(run, names)) if code]
+    print(f'{len(names) - len(failed)} of {len(names)} tests passed')
+    return f'Failed: {", ".join(failed)}' if failed else 0
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 1:
+        sys.exit(run_all())
     unittest.main(verbosity=2)
