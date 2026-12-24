@@ -8,6 +8,7 @@
 const std = @import("std");
 const windows = @import("builtin").os.tag == .windows;
 const linux = std.os.linux;
+const cleanup = @import("cleanup.zig");
 const engine = @import("engine.zig");
 const events = @import("events.zig");
 const View = @import("view.zig").View;
@@ -382,7 +383,11 @@ const windows_libraries = .{ "host.lib", "kernel32.lib", "ntdll.lib" };
 /// Compiles and runs the configurer in WSL, where its choices also run.
 const wsl_configure =
     \\set -e
-    \\tools="${XDG_CACHE_HOME:-$HOME/.cache}/six/$1"
+    \\cache="${XDG_CACHE_HOME:-$HOME/.cache}/six"
+    \\tools="$cache/$1"
+    \\exec 9>>"$cache/lock"
+    \\flock -s 9
+    \\touch -c "$tools/../.complete"
     \\for target in .out/platform/targets/*musl; do
     \\  case $target in *arm64*) from=arm64musl ;; *) from=x64musl ;; esac
     \\  cp -- "$tools/targets/$from/rcrt1.o" "$tools/targets/$from/libc.a" "$target/"
@@ -391,7 +396,7 @@ const wsl_configure =
     \\sandboxed() {
     \\  /usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$tools" / --proc /proc --dev /dev --tmpfs /tmp \
     \\    --ro-bind "$PWD" /tmp/work --bind "$PWD/.out" /tmp/work/.out --chdir /tmp/work \
-    \\    --clearenv --setenv ROC_CACHE_DIR /tmp/work/.out/roc-cache -- "$@"
+    \\    --clearenv --setenv ROC_CACHE_DIR /tmp/work/.out/roc-cache -- "$@" 9>&-
     \\}
     \\sandboxed /roc build plan.roc --opt=dev "--output=$2"
     \\sandboxed "$2" "$3"
@@ -622,7 +627,7 @@ fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, opti
     const quiet: ?Quiet = if (options.verbose) null else .{ .out = log, .detail = &detail, .sink = sink };
     var done: events.Done = .{};
     if (sink) |s| s.emit(.{ .begin = .{ .group = group[0 .. std.mem.findScalar(u8, group, '\n') orelse group.len] } }) catch {};
-    run(io, gpa, arena.allocator(), state, kind, options, group, if (options.verbose) log else &detail.writer, quiet, &done) catch |err| {
+    held(io, gpa, arena.allocator(), state, kind, options, group, if (options.verbose) log else &detail.writer, quiet, &done) catch |err| {
         if (sink == null) {
             log.writeAll(detail.written()) catch {};
             log.print("six: {s}\n", .{@errorName(err)}) catch {};
@@ -634,6 +639,14 @@ fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, opti
     if (sink) |s| s.emit(.{ .done = done }) catch {};
     log.flush() catch {};
     return code;
+}
+
+/// Runs a request, during which nothing cleans up the user cache.
+fn held(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *State, kind: Kind, options: Options, group: []const u8, log: *std.Io.Writer, quiet: ?Quiet, done: *events.Done) !void {
+    if (kind == .status or kind == .stop) return run(io, gpa, scratch, state, kind, options, group, log, quiet, done);
+    const lock = try cleanup.hold(io, scratch);
+    defer lock.close(io);
+    return run(io, gpa, scratch, state, kind, options, group, log, quiet, done);
 }
 
 /// Serves one connection. Returns true when the client asked to stop.

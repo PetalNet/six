@@ -5,6 +5,7 @@
 // records those, so that later builds here need not run them.
 const std = @import("std");
 const builtin = @import("builtin");
+const cleanup = @import("cleanup.zig");
 const engine = @import("engine.zig");
 const events = @import("events.zig");
 const prebuilt = @import("prebuilt.zig");
@@ -46,6 +47,7 @@ const script =
     \\fi
     \\cd "$base/$4"
     \\exec 9>lock
+    \\touch "$six" lock
     \\flock -n 9 || { echo "six: waiting for another remote build of this workspace" >&2; flock 9; }
     \\mkdir -p source
     \\cd source
@@ -96,10 +98,20 @@ pub fn build(io: std.Io, a: std.mem.Allocator, request: Request, out: *std.Io.Wr
 /// What a remote build made. `actions` is as in `engine.Outcome`.
 const Made = struct { outputs: []const engine.Named, actions: ?[]const engine.Recorded };
 
-/// Writes the script's line about what the build made to `file`.
+/// Writes the script's line about what the build made to `file`. The script reads the
+/// store after this build lets go of the cache, and a build can take over a day, so
+/// this marks all of that as used now.
 pub fn list(io: std.Io, a: std.mem.Allocator, file: []const u8, outcome: engine.Outcome) !void {
+    for (outcome.outputs) |one| try markEntry(io, a, one.output);
+    for (outcome.actions orelse &.{}) |action| for (action.outputs) |output| try markEntry(io, a, output);
+    try cleanup.use(io, a, try std.fs.path.join(a, &.{ std.fs.path.dirname(file).?, "lock" }));
+    try cleanup.use(io, a, try std.process.executablePathAlloc(io, a));
     const made: Made = .{ .outputs = outcome.outputs, .actions = outcome.actions };
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = try std.fmt.allocPrint(a, mark ++ "{f}\n", .{std.json.fmt(made, .{})}) });
+}
+
+fn markEntry(io: std.Io, a: std.mem.Allocator, output: engine.Stored) !void {
+    try cleanup.use(io, a, try engine.inCache(a, "store/{s}", .{output.entry}));
 }
 
 /// Passes on the events of a remote build, but `done` only once its outputs are here.
@@ -169,6 +181,8 @@ fn transfer(io: std.Io, a: std.mem.Allocator, request: Request, log_out: *std.Io
     const trusted = try prebuilt.trustsHost(io, a, request.host);
     const cwd = std.Io.Dir.cwd();
     const workspace = try workspaceName(io, a);
+    const held = try cleanup.hold(io, a);
+    defer held.close(io);
     try cwd.createDirPath(io, try engine.inCache(a, "locks", .{}));
     // The kernel releases the lock however this process dies.
     const lock = try cwd.createFile(io, try engine.inCache(a, "locks/remote-{s}", .{workspace}), .{ .truncate = false });
@@ -276,7 +290,9 @@ fn want(io: std.Io, a: std.mem.Allocator, wanted: *Wanted, output: engine.Stored
     try engine.checkPath(output.name);
     // A stored output skips the checks below, and vouches only for its entry.
     if (!isDigest(output.entry) or !output.matches()) return error.RemoteResultsInvalid;
-    if (std.Io.Dir.cwd().access(io, try output.path(a), .{})) |_| return else |err| if (err != error.FileNotFound) return err;
+    if (std.Io.Dir.cwd().access(io, try output.path(a), .{})) |_|
+        return markEntry(io, a, output)
+    else |err| if (err != error.FileNotFound) return err;
     const path = try std.fs.path.join(a, &.{ output.entry, output.name });
     try wanted.put(a, output.entry, .{ .name = output.name, .path = path, .tree = output.tree != null });
 }

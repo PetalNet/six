@@ -181,7 +181,8 @@ assemble() (
   trap 'rm -rf "$staging"' EXIT
   cp "$1" "$staging/lock"
   base=".out/toolchains/$(sha256sum "$staging/lock" | cut -d ' ' -f 1)"
-  [[ ! -f "$base/.complete" ]] || exit 0
+  # The time says that it is in use, for cleanup.zig.
+  [[ ! -f "$base/.complete" ]] || { touch "$base/.complete"; exit 0; }
   echo "Provisioning ${1##*/} in $PWD/$base" >&2
   mkdir -p "$staging"/root/{proc,dev,tmp}
   while read -r checksum url || [[ -n $checksum ]]; do

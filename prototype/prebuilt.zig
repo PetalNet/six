@@ -6,6 +6,7 @@
 //! manifest for each commit and platform. The manifest names every file by its
 //! SHA-256, and GitHub attests the manifest's own.
 const std = @import("std");
+const cleanup = @import("cleanup.zig");
 const engine = @import("engine.zig");
 const download = @import("download.zig");
 const sigstore = @import("sigstore.zig");
@@ -612,7 +613,10 @@ pub fn obtain(io: std.Io, a: Allocator, log: *std.Io.Writer, offer: Offer, snaps
         result.* = .{ .name = output.name, .entry = published.entry, .tree = published.tree };
         // A stored output skips the checks below, and vouches only for its entry.
         if (!result.matches()) return untrusted(log, "its record names a tree that is not the one it stores");
-        if (cwd.access(io, try result.path(a), .{})) |_| continue else |err| if (err != error.FileNotFound) return err;
+        if (cwd.access(io, try result.path(a), .{})) |_| {
+            try cleanup.use(io, a, try engine.inCache(a, "store/{s}", .{result.entry}));
+            continue;
+        } else |err| if (err != error.FileNotFound) return err;
 
         errdefer log.print("cannot use the output {s} from {s}\n", .{ output.name, offer.from }) catch {};
         try cwd.deleteTree(io, work);

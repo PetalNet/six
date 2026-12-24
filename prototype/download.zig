@@ -2,6 +2,7 @@
 //! optionally unpacked.
 const std = @import("std");
 const builtin = @import("builtin");
+const cleanup = @import("cleanup.zig");
 const engine = @import("engine.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
@@ -190,6 +191,7 @@ pub const Download = struct {
         const lock = try engine.lockCache(io, a, id);
         defer lock.close(io);
         if (self.verify(io, dest)) |_| {
+            try cleanup.use(io, a, dest);
             if (self.unpack != null) try self.extract(io, a, log);
             return false;
         } else |err| switch (err) {

@@ -5,6 +5,7 @@ const download = @import("download.zig");
 const events = @import("events.zig");
 const times = @import("times.zig");
 const prebuilt = @import("prebuilt.zig");
+const cleanup = @import("cleanup.zig");
 
 const windows = builtin.os.tag == .windows;
 pub const native = "linux-" ++ @tagName(builtin.cpu.arch);
@@ -930,7 +931,9 @@ fn stageCopy(io: std.Io, allocator: std.mem.Allocator, built: []const u8, stage:
     for (tree.files) |entry| {
         if (entry.link != null) return error.NonRegularFile;
         const staged = try tree.join(allocator, root, entry);
-        try copyFile(io, try tree.join(allocator, built, entry), staged, .{ .make_path = true });
+        // Every workspace shares it, and a change through `result` would not show.
+        const mode: ?std.Io.File.Permissions = if (windows) null else .fromMode(if (entry.executable) 0o555 else 0o444);
+        try copyFile(io, try tree.join(allocator, built, entry), staged, .{ .make_path = true, .permissions = mode });
         const file = try cwd.openFile(io, staged, .{ .mode = if (windows) .read_write else .read_only });
         defer file.close(io);
         hashBytes(hash, entry.path);
@@ -976,7 +979,10 @@ pub fn keep(io: std.Io, allocator: std.mem.Allocator, work: []const u8, outputs:
     defer lock.close(io);
     for (stored, stages) |output, stage| {
         const entry = try inCache(allocator, "store/{s}", .{output.entry});
-        if (cwd.access(io, try output.path(allocator), .{})) |_| continue else |err| if (err != error.FileNotFound) return err;
+        if (cwd.access(io, try output.path(allocator), .{})) |_| {
+            try cleanup.use(io, allocator, entry);
+            continue;
+        } else |err| if (err != error.FileNotFound) return err;
         try cwd.deleteTree(io, entry);
         try cwd.rename(stage, cwd, entry, io);
     }
@@ -1012,19 +1018,26 @@ pub fn adopt(io: std.Io, allocator: std.mem.Allocator, action: Recorded) !void {
 /// The outputs that an earlier run of an action stored, or null if it has not
 /// run or the store no longer has them all.
 fn recall(io: std.Io, allocator: std.mem.Allocator, receipt: []const u8) !?[]const Stored {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, receipt, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    const stored = try std.json.parseFromSliceLeaky([]const Stored, allocator, text, .{});
+    const stored = try readReceipt(io, allocator, receipt) orelse return null;
     for (stored) |output| {
         const kind = (statEntry(io, try output.path(allocator)) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         }).kind;
         if (kind != .file and kind != .directory) return error.NonRegularFile;
+        try cleanup.use(io, allocator, try inCache(allocator, "store/{s}", .{output.entry}));
     }
+    try cleanup.use(io, allocator, receipt);
     return stored;
+}
+
+/// What a receipt lists, or null if there is none.
+pub fn readReceipt(io: std.Io, allocator: std.mem.Allocator, receipt: []const u8) !?[]const Stored {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, receipt, allocator, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    return try std.json.parseFromSliceLeaky([]const Stored, allocator, text, .{});
 }
 
 fn hashBytes(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
@@ -1089,6 +1102,7 @@ pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) 
 /// - `sources` holds verified downloads.
 /// - `work` holds scratch space, so that a rename can move it to the store.
 /// - `locks` has a file for each lock, and `roots` one for each `result` link.
+/// - `lock` keeps cleanups away from builds, as cleanup.zig explains.
 var cache: []const u8 = "";
 
 /// A path in Six's user cache.
@@ -1300,7 +1314,10 @@ fn storeLinks(io: std.Io, a: std.mem.Allocator, outputs: []const Named) ![]const
     const lock = try lockCache(io, a, "store");
     defer lock.close(io);
     const dest = try inCache(a, "store/{s}", .{entry});
-    if (cwd.access(io, dest, .{})) |_| return entry else |err| if (err != error.FileNotFound) return err;
+    if (cwd.access(io, dest, .{})) |_| {
+        try cleanup.use(io, a, dest);
+        return entry;
+    } else |err| if (err != error.FileNotFound) return err;
     const stage = try inCache(a, "work/{s}.links", .{entry});
     try cwd.deleteTree(io, stage);
     for (outputs) |one| {
@@ -1388,12 +1405,12 @@ fn hasDigest(io: std.Io, path: []const u8, sha256: []const u8) !bool {
 fn provisionNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, lock: []const u8, text: []const u8, base: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     const complete = try std.fmt.allocPrint(allocator, "{s}/.complete", .{base});
-    if (cwd.access(io, complete, .{})) |_| return else |_| {}
+    if (cwd.access(io, complete, .{})) |_| return cleanup.use(io, allocator, complete) else |_| {}
     // Other workspaces share the cache.
     try cwd.createDirPath(io, std.fs.path.dirname(base).?);
     const lock_file = try cwd.createFile(io, try std.fs.path.join(allocator, &.{ cache, ".out/provision.lock" }), .{ .truncate = false, .lock = .exclusive });
     defer lock_file.close(io);
-    if (cwd.access(io, complete, .{})) |_| return else |_| {}
+    if (cwd.access(io, complete, .{})) |_| return cleanup.use(io, allocator, complete) else |_| {}
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     _ = lines.next(); // the host line
     const pin = lines.next() orelse return error.InvalidToolchainLock;
@@ -1458,7 +1475,7 @@ pub fn provision(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, 
     }
     if (windows) {
         for (provisioned.items) |done| if (std.mem.eql(u8, &done, &digest)) return;
-    } else if (cwd.access(io, complete, .{})) |_| return else |_| {}
+    } else if (cwd.access(io, complete, .{})) |_| return cleanup.use(io, allocator, complete) else |_| {}
     var argv: std.ArrayList([]const u8) = .empty;
     if (windows) try argv.appendSlice(allocator, &.{
         try systemTool(allocator, "wsl"), "--cd", try std.process.currentPathAlloc(io, allocator), "--exec",
@@ -1796,6 +1813,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             try systemTool(allocator, "wsl"), "--cd", cache,                              "--exec",                                                                          "/bin/sh",                                                 "-c",
             \\cache="${XDG_CACHE_HOME:-$HOME/.cache}/six"
             \\root="$cache/$1" args=$2 inputs=$3 skeleton=$4; shift 4
+            \\exec 9>>"$cache/lock" && flock -s 9 || exit 1
+            \\touch -c "$root/../.complete"
             \\test -f "$root/../.complete" || { echo 'Missing WSL toolchain' >&2; exit 1; }
             \\rm -rf -- "$skeleton" && mkdir -p -- "$skeleton" && tar -xf "$inputs/skeleton.tar" -C "$skeleton" || exit 1
             \\while read -r n digest archive; do
@@ -1805,10 +1824,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             \\    tar -xpf "$archive" -C "$part" && sync -f "$part" || exit 1
             \\    mv -T "$part" "$tree" 2>/dev/null || { rm -rf -- "$part"; test -d "$tree" || exit 1; }
             \\  fi
-            \\  ln -s "$tree" "$skeleton/tree-$n" || exit 1
+            \\  touch "$tree" && ln -s "$tree" "$skeleton/tree-$n" || exit 1
             \\done <"$inputs/trees"
             \\umask 022
-            \\/usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / --args 3 "$@" 3<"$args"
+            \\/usr/bin/bwrap --die-with-parent --unshare-all --ro-bind "$root" / --args 3 "$@" 3<"$args" 9>&-
             \\status=$?
             \\while test "$status" = 0 && read -r n archive; do
             \\  tar --format=gnu --sort=name --hard-dereference --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$archive" -C "$skeleton/out-$n" . || status=1

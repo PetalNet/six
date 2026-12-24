@@ -1279,7 +1279,8 @@ it runs, so a second build that needs the same action waits and takes the result
 first result for a key stays. Scratch space is in the cache too, so your repositories can
 be on another file system.
 
-Nothing deletes from the store yet, so it grows. You can delete the whole cache while no
+Nothing deletes from the store yet, so it grows. Each build marks what it uses with the
+time and holds `lock`, for a cleanup to come. You can delete the whole cache while no
 build runs, and Six then builds everything again. `roots` lists each `result` link that
 Six made, for a cleanup that keeps what they need.
 
@@ -1379,8 +1380,10 @@ WSL2's sandbox.
 The action is isolated from the host filesystem, but that does not promise
 bit-for-bit reproducible output: kernel behavior, CPU, clock, randomness, and
 non-deterministic tools still matter. Six trusts the user cache, and does not hash a
-stored output or an unpacked toolchain again on later runs. So do not edit files through
-`result`: every repository would get the change. Restore a cache in CI only if trusted
+stored output or an unpacked toolchain again on later runs. Every repository would get a
+change to a file in `result`, so Six makes stored files read-only, except those of kept
+trees such as `node_modules`. A copy of such a file is read-only too, until you run
+`chmod u+w` on it. Restore a cache in CI only if trusted
 builds saved it. Keep the cache outside every repository. There is no
 scoped lockfile, remote execution of single actions, OS activation, or CI emitter. Sandboxing
 requires Linux and bubblewrap.

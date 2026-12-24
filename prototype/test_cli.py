@@ -1524,6 +1524,7 @@ fi
         # What arrives must match its digest.
         shutil.rmtree(listing.resolve().parent)
         stored = far / 'six/store' / listing.resolve().parent.name / 'list'
+        stored.chmod(0o644)
         stored.write_text('altered')
         self.assertIn('six: RemoteResultsInvalid', build("it's", code=1))
         self.assertFalse(listing.exists())
