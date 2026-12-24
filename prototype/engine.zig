@@ -1102,7 +1102,7 @@ pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) 
 /// - `sources` holds verified downloads.
 /// - `work` holds scratch space, so that a rename can move it to the store.
 /// - `locks` has a file for each lock, and `roots` one for each `result` link.
-/// - `lock` keeps cleanups away from builds, as cleanup.zig explains.
+/// - `lock` is for cleanups, which cleanup.zig explains with `cleaned` and `trash`.
 var cache: []const u8 = "";
 
 /// A path in Six's user cache.

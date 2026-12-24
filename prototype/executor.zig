@@ -636,6 +636,7 @@ fn runLogged(io: std.Io, gpa: std.mem.Allocator, state: *State, kind: Kind, opti
         if (detail.written().len > 0) done.detail = events.clean(arena.allocator(), detail.written()) catch null;
         code = if (err == error.Unanswered) unanswered else 1;
     };
+    if (kind != .status and kind != .stop and kind != .list) cleanUp(io, arena.allocator(), log, quiet);
     if (sink) |s| s.emit(.{ .done = done }) catch {};
     log.flush() catch {};
     return code;
@@ -647,6 +648,30 @@ fn held(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *
     const lock = try cleanup.hold(io, scratch);
     defer lock.close(io);
     return run(io, gpa, scratch, state, kind, options, group, log, quiet, done);
+}
+
+/// What Windows builds leave in the cache of the WSL user: toolchains, and trees
+/// that actions mount. Six in WSL cleans up the same cache by the same rules.
+const wsl_cleanup =
+    \\cd "${XDG_CACHE_HOME:-$HOME/.cache}/six" && exec 9>>lock && flock -xn 9 || exit 0
+    \\drop() { test -z "$(find "$1" -maxdepth 0 -mtime +29)" || { chmod -R u+rwX "$2" && rm -rf -- "$2"; }; }
+    \\for tree in trees/*; do test ! -d "$tree" || drop "$tree" "$tree"; done
+    \\for mark in .out/toolchains/*/.complete; do test ! -f "$mark" || drop "$mark" "${mark%/.complete}"; done
+;
+
+fn cleanUpWsl(io: std.Io, a: std.mem.Allocator) void {
+    const wsl = engine.systemTool(a, "wsl") catch return;
+    var child = engine.spawn(io, .{ .argv = &.{ wsl, "--exec", "/bin/sh", "-c", wsl_cleanup }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
+    _ = child.wait(io) catch return;
+}
+
+/// A build has its result whether or not this works.
+fn cleanUp(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, quiet: ?Quiet) void {
+    var text: std.Io.Writer.Allocating = .init(a);
+    if (cleanup.run(io, a, &text.writer)) |ran| {
+        if (ran and windows and use_wsl) cleanUpWsl(io, a);
+    } else |err| text.writer.print("Six could not clean up its cache: {s}\n", .{@errorName(err)}) catch {};
+    if (quiet) |q| q.notice(a, text.written()) catch {} else log.writeAll(text.written()) catch {};
 }
 
 /// Serves one connection. Returns true when the client asked to stop.

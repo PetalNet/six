@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import fcntl
 import hashlib
 import http.server
 import io
@@ -1763,6 +1764,142 @@ fi
             plan = { outputs: [TASKS] }
             """).replace('TASKS', listed))
         return repo
+
+    def test_cache_cleanup(self):
+        # What no build has used for 30 days goes by itself.
+        files = {'/kept': b'kept', '/dropped': b'dropped'}
+        _, env, origin, _ = self.https(files)
+        fetch = lambda name: f'Build.fetch({{ name: "//{name}:file", group: "{name}", url: "{origin}/{name}", digest: Sha256("{hashlib.sha256(files["/" + name]).hexdigest()}"), unpack: File }})'
+        task = lambda name, group, output: f'Build.task("//{name}", "{group}", Capture({{ toolchain: "node.lock", argv: ["/bin/sh", "-c", "echo changed >>in; echo {name}"], env: [], inputs: [Build.text("x", "in")], output: "{output}" }}))'
+        # `copies` writes to its copy of a stored file.
+        copies = '''kept.and_then(|built| Build.task("//copies", "kept", Capture({ toolchain: "node.lock", argv: ["/bin/sh", "-c", "echo more >>in; cat in"], env: [], inputs: [Build.artifact(built, "one", "in")], output: "copied" })))'''
+        self.plan.write_text(f'app [plan] {{ pf: platform "platform/main.roc", roc: "0.1.0" }}\n\nimport pf.Build\nimport pf.Plan\n\nkept = {task("made", "kept", "one")}\n\nplan : Plan\nplan = {{ outputs: [kept, {copies}, {fetch("kept")}, {task("dropped", "dropped", "two")}, {fetch("dropped")}, {task("three", "pair", "three")}, {task("four", "pair", "four")}] }}\n')
+        toolchains = self.shared / '.out/toolchains'
+        real = toolchains.resolve()
+        toolchains.unlink()
+        toolchains.mkdir()
+        for place in real.iterdir():
+            (toolchains / place.name).symlink_to(place)
+        node = real / hashlib.sha256((self.work / 'node.lock').read_bytes()).hexdigest() / '.complete'
+
+        def age(days):
+            old = time.time() - days * 86400
+            for place in [*(p for name in ('actions', 'store', 'sources') for p in (self.shared / name).iterdir()), self.shared / 'cleaned', node]:
+                os.utime(place, (old, old))
+
+        def entries():
+            return {path.name for path in self.shared.glob('store/*/*')}
+
+        def build(group, *options, **more):
+            return self.cli('build', group, *options, env=env, brief=True, **more)
+
+        for group in ('kept', 'dropped'):
+            self.assertNotIn('Six deleted', build(group, '--no-link'))
+        self.assertEqual(entries(), {'one', 'copied', 'two'})
+        copied, = self.shared.glob('store/*/copied')
+        self.assertEqual(copied.read_text(), 'made\nmore\n')
+        self.assertEqual(copied.stat().st_mode & 0o777, 0o444)
+        # An old toolchain, with a directory that its owner cannot write to.
+        dead = toolchains / 'dead'
+        (dead / 'root/locked').mkdir(parents=True)
+        (dead / 'root/locked/file').write_text('x' * 5000)
+        (dead / '.complete').touch()
+        os.utime(dead / '.complete', (0, 0))
+        (dead / 'root/locked').chmod(0o555)
+        # So are copies that remote builds left.
+        remote = self.shared / 'remote'
+        for name in ('old', 'new'):
+            (remote / name / 'source').mkdir(parents=True)
+            for place in (remote / name / 'lock', remote / f'six-{name}'):
+                place.touch()
+                if name == 'old':
+                    os.utime(place, (0, 0))
+        # A build that only hits the cache keeps what it hits.
+        age(31)
+        log = build('kept', '--no-link')
+        self.assertIn('0 run', log)
+        self.assertRegex(log, r'Six deleted .* that no build used for 30 days')
+        self.assertEqual(entries(), {'one', 'copied'})
+        self.assertEqual({path.name for path in (self.shared / 'sources').iterdir()}, {hashlib.sha256(b'kept').hexdigest()})
+        self.assertEqual(len(list((self.shared / 'actions').iterdir())), 2)
+        self.assertFalse(dead.exists())
+        self.assertEqual({path.name for path in remote.iterdir()}, {'new', 'six-new'})
+        self.assertFalse((self.shared / 'trash').exists())
+        self.assertGreater(node.stat().st_mtime, time.time() - 3600)
+        self.assertIn('0 run', build('kept', '--no-link'))
+
+        # Once a day is enough.
+        self.assertIn('2 run', build('dropped', '--no-link'))
+        age(31)
+        os.utime(self.shared / 'cleaned')
+        self.assertNotIn('Six deleted', build('kept', '--no-link'))
+        self.assertIn('two', entries())
+        # A cleanup waits for no build, and a build waits for a cleanup.
+        age(31)
+        with open(self.shared / 'lock') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assertNotIn('Six deleted', build('kept', '--no-link'))
+            self.assertIn('two', entries())
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            waiting = subprocess.Popen([SIX, 'build', 'kept', '--no-link'], cwd=self.work, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                waiting.wait(2)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            self.assertIn(b'Six deleted', waiting.communicate(timeout=60)[0])
+        self.assertNotIn('two', entries())
+
+        # What a `result` leads to stays, through a directory of links too.
+        build('pair')
+        self.assertEqual({path.name for path in (self.work / 'result').iterdir()}, {'three', 'four'})
+        age(400)
+        # The next cleanup finishes one that died.
+        (self.shared / 'trash/old/locked').mkdir(parents=True)
+        (self.shared / 'trash/old/locked/file').touch()
+        (self.shared / 'trash/old/locked').chmod(0o555)
+        for name in ('dead', 'live'):
+            (self.shared / 'work' / name).mkdir(parents=True)
+        os.utime(self.shared / 'work/dead', (0, 0))
+        build('kept', '--no-link')
+        self.assertFalse((self.shared / 'trash').exists())
+        self.assertFalse((self.shared / 'work/dead').exists())
+        self.assertTrue((self.shared / 'work/live').exists())
+        self.assertEqual((self.work / 'result/three').read_text(), 'three\n')
+        self.assertIn('0 run', build('pair', '--no-link'))
+        age(400)
+        (self.work / 'result').unlink()
+        build('kept', '--no-link')
+        self.assertEqual(entries(), {'one', 'copied'})
+        self.assertEqual(list((self.shared / 'roots').iterdir()), [])
+        # A cleanup that fails is not the build's problem.
+        age(31)
+        (self.shared / 'actions/broken').write_text('{')
+        self.assertIn('Six could not clean up its cache', build('kept', '--no-link'))
+
+    def test_full_disk(self):
+        # With little space left, what was used least recently goes before its time,
+        # but nothing from the last day and nothing that a `result` needs.
+        task = lambda name: f'Build.task("//{name}", "{name}", Run({{ toolchain: "node.lock", argv: ["/bin/sh", "-c", "head -c 6000000 /dev/zero >/tmp/out/{name}; echo {name} >>/tmp/out/{name}"], env: [], inputs: [], outputs: [Build.output("{name}", "{name}")] }}))'
+        self.plan.write_text(f'app [plan] {{ pf: platform "platform/main.roc", roc: "0.1.0" }}\n\nimport pf.Build\nimport pf.Plan\n\nplan : Plan\nplan = {{ outputs: [{", ".join(map(task, ["linked", "oldest", "older", "fresh", "last"]))}] }}\n')
+        script = textwrap.dedent(f"""\
+            set -e
+            cache={self.shared}
+            mkdir -p "$cache/.out"
+            ln -s {(self.shared / '.out/toolchains').resolve()} "$cache/.out/toolchains"
+            for name in oldest older fresh last; do {SIX} build $name --no-link; done
+            {SIX} build linked
+            touch -d '9 days ago' "$cache"/store/*
+            for name in older:3 fresh:0 last:0; do touch -d "${{name#*:}} days ago" "$(dirname "$cache"/store/*/${{name%:*}})"; done
+            head -c 32000000 /dev/zero >"$cache/filler"
+            {SIX} build last --no-link
+            echo left: $(ls "$cache"/store/*)
+            """)
+        result = subprocess.run(['bwrap', '--dev-bind', '/', '/', '--size', '64000000', '--tmpfs', self.shared, 'bash', '-c', script], cwd=self.work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(result.stdout, 'nearly full, so Six deleted 5.7MiB of what it used least recently')
+        left = result.stdout.split('left: ')[1]
+        for name, stays in [('linked', True), ('oldest', False), ('older', True), ('fresh', True), ('last', True)]:
+            self.assertEqual(f' {name}' in left, stays, (name, result.stdout))
 
     def test_shared_store(self):
         text = 'Build.output("text", "text")'

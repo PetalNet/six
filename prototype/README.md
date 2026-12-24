@@ -1280,10 +1280,21 @@ it runs, so a second build that needs the same action waits and takes the result
 first result for a key stays. Scratch space is in the cache too, so your repositories can
 be on another file system.
 
-Nothing deletes from the store yet, so it grows. Each build marks what it uses with the
-time and holds `lock`, for a cleanup to come. You can delete the whole cache while no
-build runs, and Six then builds everything again. `roots` lists each `result` link that
-Six made, for a cleanup that keeps what they need.
+Six cleans up its cache by itself, at the end of a build and at most once a day. It
+deletes each output, download, toolchain and copy of a remote workspace that no build has
+used for 30 days, and says
+how much space that freed. A build uses whatever it finds in the cache, even if it runs
+nothing. Whatever a `result` link leads to stays, however old it is, until you delete the
+link.
+
+If the disk has less than 5 GiB free, or a twentieth of a small disk, any build also
+deletes what was used least recently until twice that is free. It keeps what builds used
+in the last day.
+
+A cleanup never waits for a build: if another one is running, a later build cleans up.
+With `SIX_WINDOWS_ACTIONS=wsl`, the cache of the WSL user gets the 30-day cleanup too.
+You can also delete the whole cache while no build runs, and Six then builds everything
+again.
 
 The key covers what the tool can see: its command, environment, input paths and
 their bytes, declared outputs, toolchain lockfile and a versioned execution policy. It
