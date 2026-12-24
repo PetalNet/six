@@ -57,7 +57,7 @@ pub const Download = struct {
         return engine.inCache(a, "sources/{s}", .{try self.key(a)});
     }
 
-    /// What recipes mount at `path`: the file, or the tree unpacked from it.
+    /// What actions mount at `path`: the file, or the tree unpacked from it.
     pub fn sourcePath(self: Download, a: Allocator) !Str {
         if (self.unpack == null) return self.cachePath(a);
         return engine.inCache(a, "sources/{s}-{d}", .{ try self.key(a), self.strip orelse 0 });

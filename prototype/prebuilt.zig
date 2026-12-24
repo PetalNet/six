@@ -256,6 +256,8 @@ pub const Session = struct {
     /// In a remote build, this executable. The user's answers are on this machine,
     /// which may have no other Six.
     remote_six: ?Str = null,
+    /// What the user has been told.
+    told: std.StringHashMapUnmanaged(void) = .empty,
     /// While publishing, what was published before.
     base: ?struct { offer: Offer, snapshot: Snapshot } = null,
 
@@ -351,13 +353,21 @@ pub const Session = struct {
         }
     }
 
+    /// Whether `text` is something that the user has not been told.
+    pub fn news(self: *Session, io: std.Io, text: Str) !bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const a = self.arena.allocator();
+        return try self.told.fetchPut(a, try a.dupe(u8, text), {}) == null;
+    }
+
     pub fn allows(self: *const Session, task: Str) bool {
         for (self.allowed) |name| if (std.mem.eql(u8, name, packageName(task))) return true;
         return false;
     }
 
     /// Tells the user why Six won't compile a package.
-    pub fn explain(self: *Session, io: std.Io, out: *std.Io.Writer, task: Str, url: Str, found: Place) !void {
+    pub fn explain(self: *Session, io: std.Io, out: *std.Io.Writer, package: Str, task: Str, url: Str, found: Place) !void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const a = self.arena.allocator();
@@ -384,13 +394,12 @@ pub const Session = struct {
             },
             .missing => |reason| reason,
             .ready => |ready| other: {
-                const id = plainId(task);
-                for (ready.snapshot.actions) |action| if (std.mem.eql(u8, plainId(action.name), id))
+                for (ready.snapshot.actions) |action| if (std.mem.eql(u8, action.name, task))
                     break :other "it built this from other inputs: your plan may choose other versions, another target or another version of Six";
                 break :other "it did not publish this package";
             },
         };
-        try out.print("\n{s} has no prebuilt result from {s}\n  {s}\n\n  six build --compile {s}     compile it in this build\n  {s} decline {s}   always compile from source{s}\n\n", .{ std.mem.trimStart(u8, task, "/"), repository, reason, packageName(task), program, repository, if (self.remote_six != null) " (run it on the remote machine)" else "" });
+        try out.print("\n{s} has no prebuilt result from {s}\n  {s}\n\n  six build --compile {s}     compile it in this build\n  {s} decline {s}   always compile from source{s}\n\n", .{ std.mem.trimStart(u8, package, "/"), repository, reason, packageName(package), program, repository, if (self.remote_six != null) " (run it on the remote machine)" else "" });
         try out.flush();
     }
 
@@ -404,16 +413,6 @@ pub const Session = struct {
         return true;
     }
 };
-
-/// `parser@1.2.3:discover` for `//packages:acme/parser@1.2.3:discover`.
-fn plainId(task: Str) Str {
-    const at = std.mem.findScalar(u8, task, '@') orelse return task;
-    var start: usize = 0;
-    for (task[0..at], 1..) |c, next| if (c == ':' or c == '/') {
-        start = next;
-    };
-    return task[start..];
-}
 
 /// `acme/parser` for `//packages:acme/parser@1.2.3`.
 fn packageName(task: Str) Str {

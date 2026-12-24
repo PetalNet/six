@@ -10,7 +10,7 @@ pushd "%work%" || exit /b 1
 
 echo == six build
 copy "%~dp0examples\windows\plan.roc" . >nul || goto fail
-copy "%~dp0Recipes.roc" . >nul || goto fail
+copy "%~dp0Packages.roc" . >nul || goto fail
 xcopy /e /i /q "%~dp0packages" packages >nul || goto fail
 "%six%" build || goto fail
 "%six%" build -v >warm.log || goto fail

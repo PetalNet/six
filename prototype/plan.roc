@@ -7,7 +7,7 @@ import pf.Package
 import pf.Plan
 import pf.Pnpm
 import pf.Zig
-import Recipes
+import Packages
 
 generate = Build.task(
 	"//app:generate",
@@ -104,7 +104,7 @@ pnpm_report = Pnpm.install({
 # Six's own packages, whose releases a solver in Roc chooses.
 welcome = Package.resolve({
 	name: "//packages",
-	sources: [Here(Recipes.all)],
+	sources: [Here(Packages.all)],
 	needs: [Package.require("welcome", "^1.0.0")],
 	pins: "",
 	target: "x86_64-linux-musl",
@@ -112,7 +112,7 @@ welcome = Package.resolve({
 
 sources = |paths| paths.map(|path| Build.source(path, path))
 
-platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Ci.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Package.roc", "platform/Plan.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/PubGrub.roc", "platform/Recipe.roc", "platform/Zig.roc"])
+platform_files = sources(["platform/main.roc", "platform/Build.roc", "platform/Cargo.roc", "platform/Ci.roc", "platform/Elm.roc", "platform/Host.roc", "platform/Node.roc", "platform/NodeReleases.roc", "platform/Package.roc", "platform/Plan.roc", "platform/Pnpm.roc", "platform/Pub.roc", "platform/PubGrub.roc", "platform/Zig.roc"])
 
 bootstrap = |name, argv, inputs, output| Build.task(
 	"//six:${name}",
@@ -173,13 +173,14 @@ configurer = host.and_then(
 	|library| bootstrap(
 		"configurer",
 		["/roc", "build", "plan.roc", "--opt=dev", "--output=/tmp/out/six-configure"],
-		platform_files.concat(sources(["plan.roc", "Recipes.roc"])).concat(link_inputs(library)),
+		platform_files.concat(sources(["plan.roc", "Packages.roc"])).concat(link_inputs(library)),
 		"six-configure",
 	),
 )
 
 plan : Plan
 plan = {
+	exports: Packages.all,
 	outputs: [
 		glue,
 		host_object,

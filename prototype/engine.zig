@@ -104,9 +104,12 @@ pub const Task = struct {
     fetch: ?download.Download = null,
     /// URLs that serve the code which the action compiles, if it is not the user's own.
     from: []const []const u8 = &.{},
-    /// Whether the first of `from` is the archive of a Six project, which may
-    /// publish results.
-    offers: bool = false,
+    /// Where the graph that this task chooses belongs, if it is another project's.
+    workspace: ?Workspace = null,
+    /// The package of another project that this task is a part of. The first of
+    /// `from` is then that project's archive, which may offer results. Only Six
+    /// sets it.
+    package: ?[]const u8 = null,
 
     /// Leaves unused later fields out, so they are not part of other tasks' keys.
     pub fn jsonStringify(self: Task, w: anytype) !void {
@@ -120,8 +123,10 @@ pub const Task = struct {
                 self.origins.len == 0
             else if (std.mem.eql(u8, field, "from"))
                 self.from.len == 0
-            else if (std.mem.eql(u8, field, "offers"))
-                !self.offers
+            else if (std.mem.eql(u8, field, "workspace"))
+                self.workspace == null
+            else if (std.mem.eql(u8, field, "package"))
+                self.package == null
             else
                 std.mem.eql(u8, field, "fetch") and self.fetch == null;
             if (!unused) {
@@ -130,6 +135,17 @@ pub const Task = struct {
             }
         }
         try w.endObject();
+    }
+
+    /// Whether the action only runs a compiled plan. No publisher has its
+    /// result, since its key covers the whole plan.
+    fn configures(self: Task) bool {
+        const action = self.action orelse return false;
+        if (action.argv.len == 0) return false;
+        return for (action.inputs) |input| {
+            const producer = input.producer orelse continue;
+            if (std.mem.eql(u8, producer, Graph.project_plan) and std.mem.eql(u8, std.mem.cutPrefix(u8, action.argv[0], "/tmp/work/") orelse "", input.path)) break true;
+        } else false;
     }
 
     /// `name` is an output, or a path inside one that is a directory. Whether
@@ -147,6 +163,25 @@ pub const Task = struct {
     fn holds(output: []const u8, name: []const u8) bool {
         return std.mem.eql(u8, output, name) or nested(output, name);
     }
+};
+
+/// Where the executor keeps the compiled plan and Six's Roc platform.
+pub const configurer_path = ".out/six-configure";
+pub const platform_path = ".out/platform";
+
+/// Another project, whose compiled plan chooses a graph. Nobody vouches for that
+/// plan, so Six holds its graph to the project: see `Graph.adopt`.
+pub const Workspace = struct {
+    /// The task that fetches the project's archive, and the plan's directory in
+    /// it, or nothing for its root.
+    files: []const u8,
+    directory: []const u8,
+    /// The task that compiles the project's plan.
+    plan: []const u8,
+    /// The tasks that the graph may use, by the names that it has for them.
+    uses: []const Use,
+
+    pub const Use = struct { name: []const u8, task: []const u8 };
 };
 
 /// A graph chosen by an action at build time. All its tasks run. They may
@@ -1453,6 +1488,20 @@ pub fn keepLock(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []cons
     return copy;
 }
 
+/// Six's own lock of this name, for this host.
+fn ownLock(name: []const u8) ?struct { name: []const u8, text: []const u8 } {
+    const arm = builtin.cpu.arch == .aarch64;
+    const own = if (arm)
+        .{ "bootstrap-aarch64.lock", "node-aarch64.lock", "node-glibc-aarch64.lock" }
+    else
+        .{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock", "windows-x86_64.lock" };
+    inline for (own) |lock| {
+        const plain = if (arm) lock[0 .. lock.len - "-aarch64.lock".len] ++ ".lock" else lock;
+        if (std.mem.eql(u8, name, lock) or std.mem.eql(u8, name, plain)) return .{ .name = lock[0 .. lock.len - ".lock".len], .text = @embedFile(lock) };
+    }
+    return null;
+}
+
 /// The lock that a plan's toolchain `path` means on this host: on ARM64, its
 /// `-aarch64` sibling, such as node-aarch64.lock. The workspace's own lock comes
 /// first, then Six's lock of that name, so a plan can use Six's libraries
@@ -1479,11 +1528,7 @@ pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, name
         }
         return found;
     }
-    const own = if (builtin.cpu.arch == .aarch64)
-        .{ "bootstrap-aarch64.lock", "node-aarch64.lock", "node-glibc-aarch64.lock" }
-    else
-        .{ "bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock", "windows-x86_64.lock" };
-    inline for (own) |name| if (std.mem.eql(u8, sibling, name)) return keepLock(io, a, name[0 .. name.len - ".lock".len], @embedFile(name));
+    if (ownLock(sibling)) |own| return keepLock(io, a, own.name, own.text);
     try log.print("missing toolchain lock {s}\n", .{sibling});
     return error.FileNotFound;
 }
@@ -1515,7 +1560,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     action.inputs = inputs_built;
 
     if (action.argv.len == 0 or action.outputs.len == 0) return error.InvalidAction;
-    const lock = try toolchainLock(io, allocator, log, action.toolchain, task.host);
+    // The user's locks are not for another project.
+    const lock = if (task.package != null and !windows) blk: {
+        const own = ownLock(action.toolchain) orelse return error.ForeignToolchain;
+        break :blk try keepLock(io, allocator, own.name, own.text);
+    } else try toolchainLock(io, allocator, log, action.toolchain, task.host);
     const toolchain = try std.Io.Dir.cwd().readFileAlloc(io, lock, allocator, .limited(2048));
     const rootfs = try std.fmt.allocPrint(allocator, "{s}/root", .{try toolchainPath(allocator, toolchain)});
     // A Windows host lock runs natively on that host; any other in bubblewrap.
@@ -1686,7 +1735,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     // has not said to trust its results.
     const republished = try std.fmt.allocPrint(allocator, ".out/actions/{s}", .{key});
     // A publisher's results fit each other, so they come before the user's own.
-    const publisher: prebuilt.Place = if (!task.offers) .compile else for (deps) |dep| {
+    const publisher: prebuilt.Place = if (task.package == null or task.configures()) .compile else for (deps) |dep| {
         const source = tasks[dep].fetch orelse continue;
         if (std.mem.eql(u8, source.url, task.from[0])) break try job.prebuilt.place(io, log, source.url, results[dep].?.path, task.host);
     } else return error.DependencyNotBuilt;
@@ -1707,11 +1756,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         job.stats.hits += 1;
         return .{ .outputs = made, .key = try allocator.dupe(u8, &key) };
     }
-    if (publisher != .compile and !job.prebuilt.allows(task.name)) {
-        try job.prebuilt.explain(io, log, task.name, task.from[0], publisher);
+    if (publisher != .compile and !job.prebuilt.allows(task.package.?)) {
+        try job.prebuilt.explain(io, log, task.package.?, task.name, task.from[0], publisher);
         return error.NotCompiled;
     }
-    if (task.from.len > 0) try job.compiling(io, task.name, task.from);
+    if (task.from.len > 0 and !task.configures()) try job.compiling(io, task);
 
     // A miss gets fresh scratch space, including after an interruption.
     try cwd.deleteTree(io, work);
@@ -1723,7 +1772,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     var command: std.ArrayList([]const u8) = .empty;
     const args_path = try std.fmt.allocPrint(allocator, "{s}.args", .{work});
     if (windows) {
-        // Keep recipe arguments out of shell code. Only the digest-derived
+        // Keep the plan's arguments out of shell code. Only the digest-derived
         // toolchain path is relative to the WSL user's cache.
         try command.appendSlice(allocator, &.{
             try systemTool(allocator, "wsl"), "--cd", cache,                              "--exec",                                                                          "/bin/sh",                                                 "-c",
@@ -2096,7 +2145,7 @@ fn logOutputs(allocator: std.mem.Allocator, log: *std.Io.Writer, task: Task, sto
     for (stored) |output| try log.print("artifact {s}/{s}: {s}\n", .{ task.name, output.name, try output.path(allocator) });
 }
 
-/// The places a recipe's absolute paths name, as on Linux: `/tmp/work` (the
+/// The places an action's absolute paths name, as on Linux: `/tmp/work` (the
 /// inputs), `/tmp/out` (the outputs), the rest of `/tmp`, and the toolchain
 /// root for any other absolute path, such as `/zig` or `/lib`.
 const Places = struct {
@@ -2378,7 +2427,12 @@ pub fn list(allocator: std.mem.Allocator, out: *std.Io.Writer, plan: *const Plan
 /// their fragment, while identical tasks with identical dependencies are one
 /// node, whichever fragment chose them.
 const Graph = struct {
-    const Scope = struct { names: std.StringHashMapUnmanaged(u32) = .empty, parent: ?*const Scope, depth: usize, origins: []const []const u8 = &.{} };
+    const Scope = struct { names: std.StringHashMapUnmanaged(u32) = .empty, parent: ?*const Scope, depth: usize, origins: []const []const u8 = &.{}, project: ?*const Project = null };
+    /// The other project that a scope belongs to.
+    const Project = struct { package: []const u8, url: []const u8, directory: []const u8 };
+    /// What the archive and the compiled plan are called in a project's scopes.
+    const project_files = "//project:files";
+    const project_plan = "//project:plan";
     a: std.mem.Allocator,
     scheduler: *Scheduler,
     /// Never reallocated: workers hold prefixes of it.
@@ -2409,12 +2463,19 @@ const Graph = struct {
         errdefer scheduler.log.print("in the graph chosen by {s}\n", .{task.name}) catch {};
         const path = try scheduler.results[chooser].?.find(self.a, "graph.json");
         const bytes = try std.Io.Dir.cwd().readFileAlloc(scheduler.io, path, self.a, .limited(16 * 1024 * 1024));
-        const fragment = try std.json.parseFromSliceLeaky(Fragment, self.a, bytes, .{});
+        var fragment = try std.json.parseFromSliceLeaky(Fragment, self.a, bytes, .{});
 
-        const outer = self.scopes.get(chooser).?;
-        if (outer.depth == max_depth) return error.GraphTooDeep;
+        const enclosing = self.scopes.get(chooser).?;
+        if (enclosing.depth == max_depth) return error.GraphTooDeep;
+        const outer = if (task.workspace) |workspace| try self.enter(chooser, workspace, enclosing) else enclosing;
         const scope = try self.a.create(Scope);
-        scope.* = .{ .parent = outer, .depth = outer.depth + 1, .origins = task.origins };
+        // Another project gets the origins that the graph around it has.
+        scope.* = .{ .parent = outer, .depth = enclosing.depth + 1, .origins = if (task.workspace == null) task.origins else enclosing.origins, .project = outer.project };
+        if (scope.project) |project| {
+            const adopted = try self.a.alloc(Task, fragment.tasks.len);
+            for (fragment.tasks, adopted) |chosen, *own| own.* = try self.adopt(chosen, project);
+            fragment.tasks = adopted;
+        }
         var local: std.StringHashMapUnmanaged(usize) = .empty;
         for (fragment.tasks, 0..) |chosen, i| {
             if (try local.fetchPut(self.a, chosen.name, i) != null) return error.DuplicateTaskName;
@@ -2467,6 +2528,85 @@ const Graph = struct {
         }
         try scheduler.emit(.{ .chosen = .{ .id = chooser, .result = scheduler.nodes[chooser].result, .tasks = chosen_ids } });
         try scheduler.succeed(chooser);
+    }
+
+    /// The names that another project's graph can see: its own archive and
+    /// compiled plan, and what it may use. Nothing of the enclosing graphs is
+    /// among them.
+    fn enter(self: *Graph, chooser: u32, workspace: Workspace, enclosing: *const Scope) !*const Scope {
+        const task = self.tasks.items[chooser];
+        const scope = try self.a.create(Scope);
+        scope.* = .{ .parent = null, .depth = enclosing.depth };
+        const files = try self.dependency(chooser, workspace.files);
+        try scope.names.put(self.a, project_files, files);
+        try scope.names.put(self.a, project_plan, try self.dependency(chooser, workspace.plan));
+        for (workspace.uses) |use| {
+            if ((try scope.names.fetchPut(self.a, use.name, try self.dependency(chooser, use.task))) != null) return error.DuplicateTaskName;
+        }
+        const project = try self.a.create(Project);
+        project.* = .{
+            .package = task.name,
+            .url = (self.tasks.items[files].fetch orelse return error.InvalidInput).url,
+            .directory = workspace.directory,
+        };
+        scope.project = project;
+        return scope;
+    }
+
+    fn dependency(self: *Graph, id: u32, name: []const u8) !u32 {
+        for (self.tasks.items[id].deps, self.scheduler.nodes[id].deps) |dep, found| if (std.mem.eql(u8, dep, name)) return found;
+        return error.UndeclaredDependency;
+    }
+
+    /// Makes a task that another project's plan chose read that project's files
+    /// in place of the user's, and say whose it is.
+    fn adopt(self: *Graph, chosen: Task, project: *const Project) !Task {
+        const log = self.scheduler.log;
+        for (chosen.name) |c| if (std.ascii.isControl(c)) return error.InvalidTaskName;
+        var task = chosen;
+        if (task.fetch) |source| if (source.unpinned != null) {
+            try log.print("{s} of {s} has no pin for {s}, which only that project can add\n", .{ task.name, project.url, source.url });
+            return error.UnpinnedDownload;
+        };
+        var deps: std.ArrayList([]const u8) = .empty;
+        try deps.appendSlice(self.a, task.deps);
+        try deps.append(self.a, project_files);
+        if (task.action) |declared| {
+            var action = declared;
+            // Six installs a toolchain outside the sandbox, so another project
+            // can only name one that Six carries.
+            if (std.mem.findScalar(u8, action.toolchain, '\n') != null or ownLock(action.toolchain) == null) {
+                try log.print("{s} comes from {s}, so its toolchain must be one that Six carries, not {s}\n", .{ project.package, project.url, std.mem.sliceTo(action.toolchain, '\n') });
+                return error.ForeignToolchain;
+            }
+            const inputs = try self.a.dupe(Input, action.inputs);
+            for (inputs) |*input| {
+                const source = input.source orelse continue;
+                if (input.producer != null or input.output != null) return error.InvalidInput;
+                // Six's own platform is the same for every project.
+                if (std.mem.eql(u8, source, platform_path)) continue;
+                try checkPath(source);
+                input.source = null;
+                if (std.mem.eql(u8, source, configurer_path)) {
+                    input.producer = project_plan;
+                    input.output = std.fs.path.basename(configurer_path);
+                    try deps.append(self.a, project_plan);
+                } else {
+                    input.producer = project_files;
+                    input.output = try std.mem.join(self.a, "/", if (project.directory.len > 0) &.{ "source", project.directory, source } else &.{ "source", source });
+                }
+            }
+            action.inputs = inputs;
+            task.action = action;
+        }
+        task.deps = deps.items;
+        // What a nested project builds is its own.
+        task.package = project.package;
+        const from = try self.a.alloc([]const u8, 1 + chosen.from.len);
+        from[0] = project.url;
+        @memcpy(from[1..], chosen.from);
+        task.from = from;
+        return task;
     }
 
     fn intern(self: *Graph, task: Task, deps: []const u32, scope: *const Scope) !u32 {
@@ -2942,15 +3082,17 @@ pub const Job = struct {
     }
 
     /// Names other people's code before a tool compiles it.
-    fn compiling(job: *Job, io: std.Io, name: []const u8, from: []const []const u8) !void {
+    fn compiling(job: *Job, io: std.Io, task: Task) !void {
         var text: std.Io.Writer.Allocating = .init(message_allocator);
         defer text.deinit();
-        try text.writer.print("  compiling {s} from ", .{std.mem.trimStart(u8, name, "/")});
-        for (from, 0..) |url, i| {
+        try text.writer.print("  compiling {s} from ", .{std.mem.trimStart(u8, task.package orelse task.name, "/")});
+        for (task.from, 0..) |url, i| {
             if (i > 0) try text.writer.writeAll(", ");
             try printRepository(&text.writer, url);
         }
         try text.writer.writeAll("\n");
+        // A package can take many actions.
+        if (!try job.prebuilt.news(io, text.written())) return;
         const cleaned = try events.clean(message_allocator, text.written());
         job.notices.putOneUncancelable(io, .{ .notice = cleaned }) catch message_allocator.free(cleaned);
     }

@@ -43,7 +43,7 @@ bootstrap() (
   trap 'rm -rf "$seed"' EXIT
   mkdir -p "$seed"/{.out,cache/six/.out,platform/targets/{x64musl,x64v1musl}}
   ln -s "$toolchains" "$seed/cache/six/.out/toolchains"
-  cp *.zig plan.roc Recipes.roc bootstrap*.lock toolchain.lock windows-*.lock node*.lock run.sh provision.sh "$seed/"
+  cp *.zig plan.roc Packages.roc bootstrap*.lock toolchain.lock windows-*.lock node*.lock run.sh provision.sh "$seed/"
   cp platform/*.roc "$seed/platform/"
   tools="$toolchains/$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)/root"
   (
@@ -73,7 +73,7 @@ bootstrap() (
     cp "$seed/libhost.a" "$seed/platform/targets/$arch/"
   done
   (cd "$seed" && link_receipt)
-  [[ $(fingerprint) == "$digest" ]] && cmp plan.roc "$seed/plan.roc" && cmp Recipes.roc "$seed/Recipes.roc" || {
+  [[ $(fingerprint) == "$digest" ]] && cmp plan.roc "$seed/plan.roc" && cmp Packages.roc "$seed/Packages.roc" || {
     echo 'Sources changed during bootstrap. Run again.' >&2; exit 1;
   }
   # Direct builds also require the receipt. Publish it last under the lock.

@@ -21,7 +21,7 @@ var use_wsl = false;
 
 const socket_path = ".out/executor.sock";
 const lock_path = ".out/executor.lock";
-const configurer_path = ".out/six-configure";
+const configurer_path = engine.configurer_path;
 const configure_log_path = ".out/configure.log";
 const plan_path = ".out/plan.json";
 const magic = "SXR";
@@ -312,7 +312,7 @@ fn headerToken(rest: *[]const u8) []const u8 {
     return text[0..len];
 }
 
-const platform_files = .{ "main.roc", "Build.roc", "Cargo.roc", "Ci.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Plan.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Recipe.roc", "Zig.roc" };
+const platform_files = .{ "main.roc", "Build.roc", "Cargo.roc", "Ci.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Plan.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc" };
 const musl = if (arm) "arm64musl" else "x64musl";
 const host_library = @embedFile("platform/targets/" ++ musl ++ "/libhost.a");
 
@@ -343,8 +343,9 @@ fn expectOwn(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, path: []cons
     return error.IncompleteInstall;
 }
 
-/// Writes Six's Roc platform to `.out/platform`, for a plan.roc outside this
-/// checkout that names `.out/platform/main.roc`. Each build replaces whatever
+/// Writes Six's Roc platform to `.out/platform`, for each plan.roc that names
+/// `.out/platform/main.roc`: those outside this checkout, and those of other
+/// projects whose packages a plan uses. Each build replaces whatever
 /// is there, so an altered copy never runs. Returns the directory of the
 /// pinned compiler, which for a Linux lock on Windows is relative to the WSL
 /// user's cache.
@@ -358,9 +359,9 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
     const lock = if (windows and !use_wsl) @embedFile("windows-roc-x86_64.lock") else if (arm) @embedFile("bootstrap-aarch64.lock") else @embedFile("bootstrap.lock");
     try engine.provision(io, a, log, try engine.keepLock(io, a, "roc", lock));
     const tools = try std.fmt.allocPrint(a, "{s}/root", .{try engine.toolchainPath(a, lock)});
-    try cwd.deleteTree(io, ".out/platform");
+    try cwd.deleteTree(io, engine.platform_path);
     inline for (if (arm) .{"arm64musl"} else .{ "x64musl", "x64v1musl" }) |target| {
-        const dir = ".out/platform/targets/" ++ target;
+        const dir = engine.platform_path ++ "/targets/" ++ target;
         try cwd.createDirPath(io, dir);
         // On Windows, `wsl_configure` links these from the toolchain in WSL.
         if (!windows) for ([_][]const u8{ "rcrt1.o", "libc.a" }) |name|
@@ -368,11 +369,11 @@ fn installPlatform(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer) ![]con
         try cwd.writeFile(io, .{ .sub_path = dir ++ "/libhost.a", .data = host_library });
     }
     if (windows and !arm) {
-        const dir = ".out/platform/targets/x64mingw";
+        const dir = engine.platform_path ++ "/targets/x64mingw";
         try cwd.createDirPath(io, dir);
         inline for (windows_libraries) |name| try cwd.writeFile(io, .{ .sub_path = dir ++ "/" ++ name, .data = @embedFile("platform/targets/x64mingw/" ++ name) });
     }
-    inline for (platform_files) |name| try cwd.writeFile(io, .{ .sub_path = ".out/platform/" ++ name, .data = @embedFile("platform/" ++ name) });
+    inline for (platform_files) |name| try cwd.writeFile(io, .{ .sub_path = engine.platform_path ++ "/" ++ name, .data = @embedFile("platform/" ++ name) });
     return tools;
 }
 
@@ -411,12 +412,15 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) ![]e
         try log.print("plan.roc uses the Roc package {s}, which is outside the workspace. Six compiles a plan without a network or other files, so copy the package into the workspace.\n", .{package});
         return error.ForeignPackage;
     }
-    const tools = if (std.mem.eql(u8, platform, ".out/platform/main.roc"))
+    const tools = if (std.mem.eql(u8, platform, engine.platform_path ++ "/main.roc"))
         try installPlatform(io, allocator, log)
     else if (std.mem.eql(u8, platform, "platform/main.roc")) blk: {
         // This checkout's own plan needs what run.sh installs on x86-64 Linux.
         if (windows or arm) return error.UnsupportedRocHost;
-        break :blk try checkoutPlatform(io, allocator, log);
+        const tools = try checkoutPlatform(io, allocator, log);
+        // Other projects' plans need the installed one.
+        _ = try installPlatform(io, allocator, log);
+        break :blk tools;
     } else {
         try log.writeAll("plan.roc must start with Six's own platform, because Six runs a platform's own code:\napp [plan] { pf: platform \".out/platform/main.roc\", roc: \"0.1.0\" }\n");
         return error.ForeignPlatform;

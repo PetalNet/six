@@ -1,5 +1,6 @@
 import Build
 import Ci
+import Package
 
 ## What a repository builds and checks. Annotate a plan with `plan : Plan`, so
 ## that it can leave out the fields it does not use.
@@ -13,11 +14,21 @@ Plan := {
 	## runs when `six build` names it or one of its jobs, and when `six ci` names
 	## one of its triggers.
 	workflows : List(Ci.Workflow) ?? [],
+
+	## The packages that other repositories can use from this one, for a target
+	## such as `x86_64-linux-musl`. Its own outputs use them through
+	## `Package.resolve`.
+	exports : (Str -> List(Package)) ?? |_| [],
 }.{
+
+	## What a request that starts with `name` is about: a package, for another
+	## project's plan, or this plan's own builds.
+	entries : Plan, Str -> List(Build(Build.Built))
+	entries = |self, name| if (name.starts_with(Package.entry_prefix)) Package.entries(self.exports, name) else builds(self)
 
 	## Every build of a plan, for the platform.
 	builds : Plan -> List(Build(Build.Built))
-	builds = |{ outputs, workflows }| match clash(outputs, workflows) {
+	builds = |{ outputs, workflows, .. }| match clash(outputs, workflows) {
 		Ok(message) => [Build.fail(message)]
 		Err(_) => outputs.concat(workflows.map(start)).concat(events(workflows))
 	}

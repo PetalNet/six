@@ -1,34 +1,63 @@
 import Build
 import PubGrub
-import Recipe
-import "Recipe.roc" as recipe_module : Str
 
-## Six's own packages: chooses releases that work together, and builds them
-## from this repository and other Six projects.
+## One release of a package: any build, with a name and a version. A repository
+## lists those that others can use in its plan's `exports`:
+##
+## ```roc
+## exports : Str -> List(Package)
+## exports = |_| [
+## 	Package.new({ name: "app", version: "1.2.0", outputs: ["app"], build: |_| Cargo.build(app) }),
+## ]
+## ```
 ##
 ## Four things stay apart. A `Requirement` says which versions would do. A
 ## package URL, such as `pkg:six/acme/parser@1.2.3`, says which release was
 ## chosen. A `Source` says where its files are, which a hash pins. And the key
 ## of each action, which Six computes from what the action reads, says whether
 ## its result can be reused.
-Package := [].{
+Package := {
+	name : Str,
+
+	## Three numbers, such as `1.2.3`.
+	version : Str,
+
+	## What the build's result supplies.
+	outputs : List(Str) ?? ["result"],
+
+	## The packages that both functions below can use, with versions such as
+	## `1.2.3` or `^1.2.3`.
+	needs : List({ name : Str, version : Str }) ?? [],
+
+	## Finds more `needs`, perhaps in what the ones above build.
+	discover : [Nothing, With((Package.Needed -> Build(List({ name : Str, version : Str }))))] ?? Nothing,
+	build : (Package.Needed -> Build(Build.Built)),
+}.{
+
+	## What a package's needs built, by the names that it has for them.
+	Needed : List({ name : Str, built : Build.Built })
+
+	## One of them, as in
+	## `Build.artifact(Package.at(needed, "parser"), "result", "deps/parser")`.
+	at : Needed, Str -> Build.Built
+	at = |needed, name| needed.find_first(|one| one.name == name).map_ok(|{ built, .. }| built) ?? { producer: "${name}, which is not among the package's needs" }
 
 	## A package and the versions of it that would do: `1.2.3` for only that one,
 	## or `^1.2.3` for compatible later ones too. `name` is `parser` for a
 	## package of this repository, or `acme/parser` for one in a namespace.
 	Requirement : { name : Str, version : Str }
 
-	## Each offers the packages that its recipes describe. The plan puts those
-	## from elsewhere in a namespace, where they find each other by their plain
-	## names, so none can take the place of another's.
+	## Each offers packages. The plan puts those from elsewhere in a namespace,
+	## where they find each other by their plain names, so none can take the place
+	## of another's.
 	Source : [
-		## This repository's own: `Here(Recipes.all)`, given its `Recipes.roc`.
-		Here((Str -> List(Recipe))),
+		## This repository's own, such as its plan's `exports`.
+		Here((Str -> List(Package))),
 
-		## Those that `Recipes.roc` lists in `directory` of a `.tar.gz` with one
+		## The `exports` of the `plan.roc` in `directory` of a `.tar.gz` with one
 		## directory at its top, such as
-		## `https://codeload.github.com/acme/parser/tar.gz/COMMIT`. It runs in the
-		## sandbox, and can import the modules beside it.
+		## `https://codeload.github.com/acme/parser/tar.gz/COMMIT`. The plan runs
+		## in the sandbox, and its builds see only the files beside it.
 		Project({ namespace : Str, url : Str, directory : Str }),
 	]
 
@@ -44,7 +73,7 @@ Package := [].{
 		## `six pin FILE` writes, or empty if there are none.
 		pins : Str,
 
-		## What recipes build for, such as `x86_64-linux-musl`.
+		## What packages build for, such as `x86_64-linux-musl`.
 		target : Str,
 	}
 
@@ -54,6 +83,10 @@ Package := [].{
 		build : (Str -> Build(Build.Built)),
 	}
 
+	## Fills in what a package leaves out, so that a list can hold different ones.
+	new : Package -> Package
+	new = |one| one
+
 	require : Str, Str -> Requirement
 	require = |name, version| { name, version }
 
@@ -62,8 +95,9 @@ Package := [].{
 	## choice, so Six repeats it until nothing is left to discover. Only what
 	## `discover` commands need is built before that.
 	##
-	## `downloads` of a package, except from its project's own server, need
-	## `with_origins`, such as `.with_origins(["https://www.lua.org"])`.
+	## Packages can download from the servers of `sources`, and from the registries
+	## of Cargo, npm and Pub. Others need `with_origins`, such as
+	## `.with_origins(["https://www.lua.org"])`.
 	resolve : Spec -> Build(Resolved)
 	resolve = |spec| (if (spec.pins == "") Build.ready("") else Build.read_source(spec.pins, |text| Ok(text))).and_then(
 		|text| Build.all(spec.sources.map_with_index(|source, i| load(spec, i, source, { file: spec.pins, text }))),
@@ -72,26 +106,91 @@ Package := [].{
 			Ok(known) => settle(spec, known, [])
 			Err(message) => Build.fail(message)
 		},
-	).with_origins(spec.sources.map(origins).join())
+	).with_origins(registries.concat(spec.sources.map(origins).join()))
 
 	## Builds a chosen package. Its output `result` is what its command makes, a
 	## file or a directory.
 	build : Resolved, Str -> Build(Build.Built)
 	build = |self, name| (self.build)(name)
+
+	# The rest is for the platform. Another project's plan asks this one's for
+	# `//export/TARGET`, which lists its packages. `//export/TARGET/NAME@VERSION`
+	# is a package's build, and `:discover` after that what it discovers. The
+	# names of what it needs follow, after spaces.
+	entry_prefix : Str
+	entry_prefix = "//export/"
+
+	entries : (Str -> List(Package)), Str -> List(Build(Build.Built))
+	entries = |exports, entry| {
+		words = entry.drop_prefix(entry_prefix).split_on(" ")
+		(target, id) = match (words.first() ?? "").split_first("/") {
+			Ok({ before, after }) => (before, after)
+			Err(_) => (words.first() ?? "", "")
+		}
+		needed = words.drop_first(1).map(|name| { name, built: { producer: need_name(name) } })
+		offered = exports(target)
+		if id == "" {
+			return [Build.target({ name: entry, group: "package", outputs: [listing] }, Build.later(file(listing, Json.to_str(offered.map(listed)))))]
+		}
+		match offered.find_first(|one| id == own_id(one) or id == "${own_id(one)}${discovering}") {
+			Err(_) => [Build.fail("the plan exports no package ${id}")]
+			Ok(one) if id == own_id(one) => [Build.target({ name: entry, group: "package", outputs: one.outputs }, Build.later((one.build)(needed)))]
+			Ok(one) => [Build.target({ name: entry, group: "package", outputs: [found_needs] }, Build.later(found_by(one, needed)))]
+		}
+	}
 }
 
-## Where a package's own files are.
-Files : [Checkout(Str), Archive({ built : Build.Built, url : Str, directory : Str })]
+## Servers of public packages, which the libraries for those use.
+registries = ["https://static.crates.io", "https://static.rust-lang.org", "https://dl.google.com", "https://registry.npmjs.org", "https://pub.dev"]
 
-## `needs` has whole names. Commands find each of them at `deps/PLAIN`, by the
-## name that the recipe uses.
+own_id : Package -> Str
+own_id = |{ name, version, .. }| "${name}@${version}"
+
+discovering = ":discover"
+
+listing = "packages.json"
+
+found_needs = "needs.json"
+
+need_name : Str -> Str
+need_name = |name| "//needs/${name}"
+
+file : Str, Str -> Build(Build.Built)
+file = |name, text| Build.task(
+	"//package:${name}",
+	"package",
+	Run({
+		toolchain: "bootstrap.lock",
+		argv: [Build.input_path("six-configure"), "--copy", name, Build.output_path(name)],
+		env: [],
+		inputs: [Build.source(".out/six-configure", "six-configure"), Build.text(text, name)],
+		outputs: [Build.output(name, name)],
+	}),
+)
+
+## The requirements that a package's `discover` leads to, as a file.
+found_by : Package, Package.Needed -> Build(Build.Built)
+found_by = |one, needed| match one.discover {
+	Nothing => Build.fail("${own_id(one)} discovers nothing")
+	With(discover) => discover(needed).and_then(|needs| file(found_needs, Json.to_str(needs)))
+}
+
+## `needs` has whole names. A package finds each of them by the name that it
+## uses, `plain`.
 Need : { plain : Str, name : Str, range : PubGrub.Versions }
 
-Release : { name : Str, namespace : Str, version : PubGrub.Version, id : Str, recipe : Recipe, files : Files, needs : List(Need) }
+## What a release is made from: a package of this plan, or one that another
+## project's plan calls `entry`.
+Work : [Own(Package), Other({ project : Project, entry : Str })]
+
+## Another project: its archive, and its compiled plan.
+Project : { files : Str, directory : Str, plan : Str }
+
+Release : { name : Str, namespace : Str, version : PubGrub.Version, id : Str, outputs : List(Str), discovers : Bool, work : Work, needs : List(Need) }
 
 Catalog : { releases : List(Release), wanted : List(Need) }
 
-## What a `discover` command found when it saw the releases in `seen`.
+## What a package discovered when it saw the releases in `seen`.
 Found : { id : Str, seen : Set(Str), needs : List(Need) }
 
 ## A chosen release with everything beneath it: those it uses itself, by plain
@@ -110,9 +209,20 @@ origins = |source| match source {
 origin : Str -> Str
 origin = |url| Str.join_with(url.split_on("/").take_first(3), "/")
 
-read_recipes : Str, Str -> Try(List(Recipe), Str)
-read_recipes = |path, text| {
-	parsed : Try(List(Recipe), _)
+Listed : { name : Str, version : Str, outputs : List(Str), needs : List(Package.Requirement), discovers : Bool }
+
+listed : Package -> Listed
+listed = |{ name, version, outputs, needs, discover, .. }| {
+	discovers = match discover {
+		With(_) => Bool.True
+		Nothing => Bool.False
+	}
+	{ name, version, outputs, needs, discovers }
+}
+
+read_listing : Str, Str -> Try(List(Listed), Str)
+read_listing = |path, text| {
+	parsed : Try(List(Listed), _)
 	parsed = Json.parse(text)
 	parsed.map_err(|InvalidJson(reason)| "${path}: ${reason}")
 }
@@ -127,51 +237,37 @@ read_needs = |path, text| {
 ## The releases that a source offers.
 load : Package.Spec, U64, Package.Source, { file : Str, text : Str } -> Build(List(Release))
 load = |spec, i, source, pins| match source {
-	Here(recipes) => from_try(recipes(spec.target).map_try(|recipe| release("", recipe, Checkout(recipe.directory))))
+	Here(exports) => from_try(exports(spec.target).map_try(|one| release("", listed(one), Own(one))))
 	Project({ namespace, url, directory }) => Build.fetch({ name: "${spec.name}:source-${i.to_str()}", group: "package", url, digest: Build.pinned(pins, url), unpack: TarGz({ strip: 1 }) }).and_then(
-		|built| evaluate("${spec.name}:recipes-${i.to_str()}", spec.target, Build.artifact(built, under("source", directory), "project")).and_then(
-			|text| from_try(
-				match read_recipes("the recipes of ${url}", text) {
-					Ok(recipes) => recipes.map_try(|recipe| release(namespace, recipe, Archive({ built, url, directory: under(directory, recipe.directory) })))
-					Err(message) => Err(message)
-				},
-			),
+		|archive| compile("${spec.name}:plan-${i.to_str()}", Build.artifact(archive, under("source", directory), "project")).and_then(
+			|compiled| {
+				project = { files: archive.producer, directory, plan: compiled.producer }
+				all = "${Package.entry_prefix}${spec.target}"
+				enter(project, { name: "${spec.name}:exports-${i.to_str()}", outputs: [listing], entry: all, uses: [] }).and_then(|built| Build.read(built, listing, |text| read_listing("the packages of ${url}", text))).and_then(
+					|offered| from_try(offered.map_try(|one| release(namespace, one, Other({ project, entry: "${all}/${one.name}@${one.version}" })))),
+				)
+			},
 		),
 	)
 }
 
-## The recipes of another project, as JSON. Roc can import any file it can see
-## as text, so a stranger's never runs with the plan, but in the sandbox.
-evaluate : Str, Str, Build.Input -> Build(Str)
-evaluate = |name, target, project| Build.task(
+## Compiles another project's plan. Roc can import any file it can see as text,
+## so a stranger's never compiles with the user's plan, but in the sandbox.
+compile : Str, Build.Input -> Build(Build.Built)
+compile = |name, project| Build.task(
 	name,
 	"package",
-	Capture({
+	Run({
 		toolchain: "bootstrap.lock",
-		argv: ["/roc", "project/six-recipes.roc", target],
+		argv: ["/roc", "build", "project/plan.roc", "--opt=dev", "--output=${Build.output_path("six-configure")}"],
 		env: [{ name: "HOME", value: "/tmp" }],
-		inputs: [
-			project,
-			Build.text(evaluator, "project/six-recipes.roc"),
-			Build.text("package [Recipe] {}\n", "six/main.roc"),
-			Build.text(recipe_module, "six/Recipe.roc"),
-		],
-		output: "recipes.json",
+		inputs: [project, Build.source(".out/platform", "project/.out/platform")],
+		outputs: [Build.output("six-configure", "six-configure")],
 	}),
-).and_then(|built| Build.read(built, "recipes.json", |text| Ok(text)))
+)
 
-evaluator =
-	\\app [main!] { pf: "../six/main.roc" }
-	\\
-	\\import pf.Recipe
-	\\import Recipes
-	\\
-	\\main! = |args| {
-	\\	recipes : List(Recipe)
-	\\	recipes = Recipes.all(args.first() ?? "")
-	\\	echo!(Json.to_str(recipes))
-	\\	Ok({})
-	\\}
+enter : Project, { name : Str, outputs : List(Str), entry : Str, uses : List({ name : Str, task : Str }) } -> Build(Build.Built)
+enter = |{ files, directory, plan }, { name, outputs, entry, uses }| Build.enter({ name, group: "package", outputs, entry, workspace: { files, directory, plan, uses } })
 
 from_try : Try(a, Str) -> Build(a)
 from_try = |result| match result {
@@ -179,16 +275,16 @@ from_try = |result| match result {
 	Err(message) => Build.fail(message)
 }
 
-release : Str, Recipe, Files -> Try(Release, Str)
-release = |namespace, recipe, files| {
-	name = whole(namespace, recipe.name)
-	if recipe.name.contains("/") or !is_name(name) {
+release : Str, Listed, Work -> Try(Release, Str)
+release = |namespace, offered, work| {
+	name = whole(namespace, offered.name)
+	if offered.name.contains("/") or !is_name(name) {
 		return Err("${name} is not a package name")
 	}
-	version = PubGrub.version(recipe.version).map_err(|message| "${name}: ${message}")?
-	id = "${name}@${recipe.version}"
-	needs = needed(namespace, id, recipe.needs)?
-	Ok({ name, namespace, version, id, recipe, files, needs })
+	version = PubGrub.version(offered.version).map_err(|message| "${name}: ${message}")?
+	id = "${name}@${offered.version}"
+	needs = needed_by(namespace, id, offered.needs)?
+	Ok({ name, namespace, version, id, outputs: offered.outputs, discovers: offered.discovers, work, needs })
 }
 
 ## A package's name with its namespace. One with a namespace has it already.
@@ -206,8 +302,8 @@ is_name = |name| name.split_on("/").all(
 	|part| part != "" and !part.starts_with(".") and part.to_utf8().all(|c| (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.'),
 )
 
-needed : Str, Str, List(Package.Requirement) -> Try(List(Need), Str)
-needed = |namespace, user, requirements| requirements.map_try(
+needed_by : Str, Str, List(Package.Requirement) -> Try(List(Need), Str)
+needed_by = |namespace, user, requirements| requirements.map_try(
 	|{ name: written, version }| {
 		plain = written.drop_prefix(url_prefix)
 		name = whole(namespace, written)
@@ -217,22 +313,22 @@ needed = |namespace, user, requirements| requirements.map_try(
 
 catalog : List(List(Release)), List(Package.Requirement) -> Try(Catalog, Str)
 catalog = |offered, requirements| {
-	wanted = needed("", "the plan", requirements)?
+	wanted = needed_by("", "the plan", requirements)?
 	releases = offered.fold_try(
 		[],
-		|known, listed| match listed.find_first(|one| listed.count_if(|other| other.id == one.id) > 1) {
+		|known, theirs| match theirs.find_first(|one| theirs.count_if(|other| other.id == one.id) > 1) {
 			Ok({ id, .. }) => Err("one source has two packages ${id}")
-			Err(_) => Ok(known.concat(listed.drop_if(|one| known.any(|other| other.id == one.id))))
+			Err(_) => Ok(known.concat(theirs.drop_if(|one| known.any(|other| other.id == one.id))))
 		},
 	)?
 	Ok({ releases, wanted })
 }
 
-## Chooses releases, then runs the `discover` commands that can run, until none
+## Chooses releases, then lets the packages that can `discover` more, until none
 ## is left. `found` is what they have found so far, and only grows.
 settle : Package.Spec, Catalog, List(Found) -> Build(Package.Resolved)
 settle = |spec, known, found| {
-	# What a command found beside other releases still holds back the choice, or
+	# What a package found beside other releases still holds back the choice, or
 	# the two could go back and forth.
 	stated = |{ id, needs, .. }| needs.concat(found.keep_if(|one| one.id == id).map(|one| one.needs).join()).map(|{ name, range, .. }| { name, range })
 	releases = known.releases.fold(Dict.empty(), |all, one| all.insert(one.name, (all.get(one.name) ?? []).append({ version: one.version, needs: stated(one) })))
@@ -256,8 +352,8 @@ settle = |spec, known, found| {
 }
 
 ## How far each chosen release has come. `nodes` holds those with nothing left to
-## discover, each after those it uses, and `pending` those whose `discover`
-## command can run next. Releases on `path` are the ones being looked at.
+## discover, each after those it uses, and `pending` those that can
+## `discover` more next. Releases on `path` are the ones being looked at.
 Progress : { nodes : List(Node), done : Dict(Str, Node), pending : List(Node), stuck : Set(Str), path : List(Str), cycles : List(List(Str)) }
 
 arrange : List(Need), List(Release), List(Found) -> [Arranged(List(Node)), Undiscovered({ nodes : List(Node), pending : List(Node) }), Cycle(List(Str))]
@@ -280,8 +376,8 @@ visit = |releases, found, start, needs| needs.fold(
 			Ok(from) => { ..progress, cycles: progress.cycles.append(progress.path.drop_first(from).append(name)) }
 			Err(_) => {
 				before = visit(releases, found, { ..progress, path: progress.path.append(name) }, one.needs)
-				(after, state) = match (node_with(before, one, one.needs), one.recipe.discover) {
-					(Ok(node), With(_)) => match found.find_first(|fact| fact.id == one.id and fact.seen == node.reaches) {
+				(after, state) = match (node_with(before, one, one.needs), one.discovers) {
+					(Ok(node), True) => match found.find_first(|fact| fact.id == one.id and fact.seen == node.reaches) {
 						Err(_) => (before, Pending(node))
 						Ok(fact) => {
 							all = one.needs.concat(fact.needs)
@@ -289,7 +385,7 @@ visit = |releases, found, start, needs| needs.fold(
 							(more, node_with(more, one, all).map_ok(|whole_node| Done(whole_node)) ?? Stuck)
 						}
 					}
-					(Ok(node), Nothing) => (before, Done(node))
+					(Ok(node), False) => (before, Done(node))
 					(Err(_), _) => (before, Stuck)
 				}
 				next = { ..after, path: progress.path }
@@ -330,87 +426,41 @@ task_name : Package.Spec, Str -> Str
 task_name = |spec, id| "${spec.name}:${id}"
 
 build_one : Package.Spec, Node -> Build(Build.Built)
-build_one = |spec, node| run(spec, node, node.release.recipe.build, task_name(spec, node.release.id), "result")
+build_one = |spec, { release: { id, outputs, work, .. }, uses, .. }| {
+	name = task_name(spec, id)
+	match work {
+		Own(one) => Build.target({ name, group: "package", outputs }, (one.build)(needed(spec, uses)))
+		Other({ project, entry }) => enter(project, { name, outputs, entry: entry_with(entry, uses), uses: used(spec, uses) })
+	}
+}
 
 discover : Package.Spec, List(Node), Node -> Build(Found)
-discover = |spec, nodes, node| match node.release.recipe.discover {
-	Nothing => Build.fail("${node.release.id} discovers nothing")
-	With(command) => with_reached(spec, nodes, node).and_then(|_| run(spec, node, command, "${task_name(spec, node.release.id)}:discover", "deps.json")).and_then(
+discover = |spec, nodes, node| {
+	{ id, namespace, work, .. } = node.release
+	name = "${task_name(spec, id)}${discovering}"
+	with_reached(spec, nodes, node).and_then(
+		|_| match work {
+			Own(one) => Build.target({ name, group: "package", outputs: [found_needs] }, found_by(one, needed(spec, node.uses)))
+			Other({ project, entry }) => enter(project, { name, outputs: [found_needs], entry: entry_with("${entry}${discovering}", node.uses), uses: used(spec, node.uses) })
+		},
+	).and_then(
 		|built| Build.read(
 			built,
-			"deps.json",
+			found_needs,
 			|text| {
-				requirements = read_needs("deps.json of ${node.release.id}", text)?
-				needs = needed(node.release.namespace, node.release.id, requirements)?
-				Ok({ id: node.release.id, seen: node.reaches, needs })
+				requirements = read_needs("what ${id} discovered", text)?
+				needs = needed_by(namespace, id, requirements)?
+				Ok({ id, seen: node.reaches, needs })
 			},
 		),
 	)
 }
 
-## Runs a command of a package as an action. The package's own files are at
-## their usual paths, and what it uses is at `deps/`.
-run : Package.Spec, Node, Recipe.Command, Str, Str -> Build(Build.Built)
-run = |spec, { release: { id, recipe: { downloads, ignore, .. }, files, .. }, uses, .. }, { toolchain: lock, argv, env, sources, stdout, output }, name, result| {
-	covers = |outer, path| path == outer or path.starts_with("${outer}/")
-	inputs = sources.map_try(
-		|path| {
-			skipped = ignore.keep_if(|other| covers(path, other)).map(|other| other.drop_prefix("${path}/"))
-			if path == "deps" or path.starts_with("deps/") {
-				Err("${id} has a source at ${path}, where its dependencies go")
-			} else if downloads.any(|one| one.path == path) or ignore.any(|other| covers(other, path)) {
-				Ok([])
-			} else {
-				match files {
-					Checkout(directory) => Ok([Build.source_without(under(directory, path), path, skipped)])
-					Archive({ built, directory, .. }) if skipped.is_empty() => Ok([Build.artifact(built, under("source", under(directory, path)), path)])
-					Archive(_) => Err("${id} ignores part of ${path}, which only a package of this repository can")
-				}
-			}
-		},
-	).map_ok(|lists| lists.join())
-	used = uses.map(|use| Build.artifact({ producer: task_name(spec, use.id) }, "result", "deps/${use.plain}"))
-	read = downloads.keep_if(|one| sources.any(|path| covers(path, one.path)))
-	match (inputs, toolchain_of(id, files, lock)) {
-		(Err(message), _) => Build.fail(message)
-		(_, Err(message)) => Build.fail(message)
-		(Ok(own), Ok(toolchain)) => Build.all(read.map(|one| fetch("${task_name(spec, id)}/${one.path}", one))).and_then(
-			|fetched| {
-				all = own.concat(fetched.map_with_index(|built, i| Build.artifact(built, "source", read.get(i).map_ok(|one| one.path) ?? ""))).concat(used)
-				made = Build.task(
-					name,
-					"package",
-					if (stdout) Capture({ toolchain, argv, env, inputs: all, output: result }) else Run({ toolchain, argv, env, inputs: all, outputs: [{ name: result, path: result, mount: output, tree: Bool.False }] }),
-				)
-				# A recipe can build somebody else's archive, whoever wrote it.
-				urls = read.map(|one| one.url).fold([], |all_urls, url| if (all_urls.contains(url)) all_urls else all_urls.append(url))
-				made.from(
-					match files {
-						Checkout(_) => Downloads(urls)
-						Archive({ built, url, .. }) => Project({ built, url, downloads: urls })
-					},
-				)
-			},
-		)
-	}
-}
+entry_with : Str, List({ plain : Str, id : Str }) -> Str
+entry_with = |entry, uses| Str.join_with([entry].concat(uses.map(|{ plain, .. }| plain)), " ")
 
-fetch : Str, Recipe.Download -> Build(Build.Built)
-fetch = |name, { url, digest, unpack, .. }| Build.fetch({
-	name,
-	group: "package",
-	url,
-	digest: match digest {
-		Sha256(hex) => Sha256(hex)
-		Integrity(text) => Integrity(text)
-	},
-	unpack,
-})
+needed : Package.Spec, List({ plain : Str, id : Str }) -> Package.Needed
+needed = |spec, uses| uses.map(|{ plain, id }| { name: plain, built: { producer: task_name(spec, id) } })
 
-## Six installs a toolchain outside the sandbox, so a package from elsewhere can
-## only name one that Six carries.
-toolchain_of : Str, Files, Str -> Try(Str, Str)
-toolchain_of = |id, files, lock| match files {
-	Archive(_) if !["bootstrap.lock", "toolchain.lock", "node.lock", "node-glibc.lock"].contains(lock) => Err("${id} comes from elsewhere, so its toolchain must be one that Six carries, not ${lock}")
-	_ => Ok(lock)
-}
+used : Package.Spec, List({ plain : Str, id : Str }) -> List({ name : Str, task : Str })
+used = |spec, uses| uses.map(|{ plain, id }| { name: need_name(plain), task: task_name(spec, id) })

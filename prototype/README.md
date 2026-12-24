@@ -1,7 +1,7 @@
 # Six: a build executor and package manager
 
 Six builds itself and a Cargo demo from [one pure Roc plan](plan.roc).
-The same plan builds [local packages](Recipes.roc) that discover dependencies at build time.
+The same plan builds [local packages](Packages.roc) that discover dependencies at build time.
 Use it on a local filesystem with Linux user namespaces, `flock`, and atomic
 directory rename. All your repositories share [one store](#all-repositories-share-one-store).
 
@@ -308,7 +308,7 @@ b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e https://ziglang
 
 `six.exe` downloads it with Windows curl, checks the hash and unpacks it into
 `%LOCALAPPDATA%\six\.out\toolchains\DIGEST\root` without its top-level directory. Its actions run
-on Windows itself, with no WSL2, and build for that host. Recipe paths keep
+on Windows itself, with no WSL2, and build for that host. Paths in a plan keep
 their Linux spelling: `/tmp/work` names the action's input copies, `/tmp/out`
 its output directory, `/tmp` a private temporary directory, and any other
 absolute path the toolchain root, so `/zig` runs `root\zig.exe`. `PATH`
@@ -868,43 +868,69 @@ Six, the command then fails and names the missing package.
 
 ### A plan can use Six packages, from here or another project
 
-[`Package.resolve`](platform/Package.roc) takes [recipes](#what-a-recipe-says) from
-`Recipes.roc` files, chooses a release of each package, and builds them as cached
-actions. This plan takes one package from its own repository, whose dependencies come
-from another Six project:
+A package is any build with a name and a version. A repository lists the ones that
+others can use in its plan's `exports`:
+
+```roc
+core = Cargo.unit_graph({ name: "//core", root: "", sources: ["src"], member: "core", binary: "core", features: [] })
+
+exports : Str -> List(Package)
+exports = |_| [
+	Package.new({ name: "core", version: "1.2.0", outputs: ["core"], build: |_| core.and_then(|graph| Cargo.compile(graph.root)) }),
+]
+
+plan : Plan
+plan = { exports: exports, outputs: [] }
+```
+
+Another repository's plan names that one's archive, and
+[`Package.resolve`](platform/Package.roc) chooses a release of each package:
 
 ```roc
 resolved = Package.resolve({
 	name: "//packages",
 	sources: [
-		Here(Recipes.all),
+		Here(exports),
 		Project({ namespace: "acme/tools", url: "https://codeload.github.com/acme/tools/tar.gz/COMMIT", directory: "" }),
 	],
-	needs: [Package.require("app", "^1.0.0"), Package.require("acme/tools/parser", "^2.1.0")],
+	needs: [Package.require("app", "^1.0.0"), Package.require("acme/tools/core", "^1.2.0")],
 	pins: "six.pins",
 	target: "x86_64-linux-musl",
 })
 
 plan : Plan
-plan = { outputs: [Build.target({ name: "//app", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "app")))] }
+plan = { outputs: [Build.target({ name: "//core", group: "runtime", outputs: ["core"] }, resolved.and_then(|all| Package.build(all, "acme/tools/core")))] }
 ```
 
 `six build packages` does this for the [packages](packages) of this checkout.
 
+For those who know Nix: a `Build` is a derivation, `Cargo.compile` stands where
+`buildRustPackage` does, `exports` is a flake's `packages`, and a `Project` is a
+flake input.
+
 The plan gives each project a namespace, and a project's packages find each other
 there by their plain names. A `hello` in another project therefore never stands in
-for a local `hello`. A local recipe names a package from elsewhere in full, as in
-`"acme/tools/parser"`, and finds it at `deps/acme/tools/parser`. A package
-cannot bring in a project that the plan does not list.
+for a local `hello`. A local package names one from elsewhere in full, as in
+`"acme/tools/core"`. The plan lists each project that it takes packages from, and a
+project's own plan can list others for its own builds.
 
-The plan imports only its own `Recipes.roc`. Roc can import any file it can see as
-text, so Six evaluates another project's in the sandbox, as a cached action, and
-takes only the recipes from it. That project may import modules that lie beside its
-`Recipes.roc`. This needs a sandbox, so on native Windows a plan with a `Project`
-builds only with `SIX_WINDOWS_ACTIONS=wsl`.
+Roc can import any file it can see as text, so Six compiles another project's
+`plan.roc` in the sandbox, as a cached action, and never with your plan. That plan may
+import modules that lie beside it. Six then holds its builds to that project:
 
-A project need not hold the packages' own files. It can be a collection of recipes
-that download other people's releases, for software that has no recipe of its own.
+- They read the project's files where yours would read the workspace's. They cannot
+  name your files or your plan's tasks.
+- They use toolchains that Six carries, and not locks of their own.
+- They download only with pins that the project has, from the servers of `sources`, or
+  from the registries of Cargo, npm and Pub. The plan lists other servers in
+  `with_origins`.
+
+This needs a sandbox, so on native Windows a plan with a `Project` builds only with
+`SIX_WINDOWS_ACTIONS=wsl`. Six unpacks only regular files and directories, so a
+project's archive cannot hold symlinks.
+
+A project need not hold its packages' own files. Its builds can download other
+people's releases, for software that has no plan of its own.
 
 The library keeps four things apart:
 
@@ -930,25 +956,23 @@ Because the plan needs a ^1.0.0, b and the plan cannot be used together.
 Because the plan needs b ^1.0.0, the plan's requirements cannot be met.
 ```
 
-A `discover` command can find more requirements. Six builds what the command needs, runs
+A package's `discover` can find more requirements. Six builds what it needs, runs
 it, and chooses again, until nothing is left to discover. Only then do the other
 packages build, since a later discovery could change which release they use. A chain
 of packages in which each is discovered by the last can be about 60 long.
 
 Six builds other people's packages from source, and names each one before it
-compiles it, with the project of its recipe and any `downloads` that it reads. That
-includes downloads in your own recipes. A cached result needs no notice:
+compiles it, with its project. A build says with `Build.from` which other downloads it
+compiles, and Six names those too, in your own builds as well. A cached result needs no
+notice:
 
 ```text
-  compiling packages:acme/tools/parser@2.1.4 from github.com/acme/tools
+  compiling packages:acme/tools/core@1.2.0 from github.com/acme/tools
 ```
 
-A package from another project must use a toolchain that Six carries. The plan lists
-the servers that its `downloads` come from in `with_origins`.
-
 `target` is a Zig target such as `x86_64-windows-gnu` or `aarch64-linux-musl`, so a
-Linux host can build a Windows program. Recipes get it as an argument, and a package
-whose recipe ignores it is built once for every target.
+Linux host can build a Windows program. `exports` gets it as an argument, and a package
+that ignores it is built once for every target.
 
 #### Download prebuilt results instead
 
@@ -974,7 +998,7 @@ them. If a project later names another signer, Six asks again.
 A yes trusts the signer, and not the server that stores the results. Six checks that
 GitHub attests them for the repository, commit, branch and workflow that it expects,
 and checks the SHA-256 of each file. A failed check fails the build. So does a missing
-result, and `six build --compile acme/tools/parser` then compiles that package in one
+result, and `six build --compile acme/tools/core` then compiles that package in one
 build. After a no, Six uses none of the results, even those that it has downloaded.
 
 Six looks for the project's own results before yours, even if both have the same key.
@@ -1033,51 +1057,41 @@ layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md).
 refuses to run where Six cannot set the host name that actions see, as in Docker by
 default, since a tool could record that name in a result.
 
-#### What a recipe says
+#### What a package says
 
-[Recipes.roc](Recipes.roc) has the recipes of this checkout, and
-[`Recipe`](platform/Recipe.roc) documents each field. Every recipe has a `name`, a
-`version` and a `build` command. This one compiles a program from
-`packages/welcome/main.c`:
+[`Package`](platform/Package.roc) documents each field, and
+[Packages.roc](Packages.roc) has the packages of this checkout. `Package.new` fills in
+what a package leaves out, so that one list can hold different ones. `outputs` names
+what the build's result supplies, which is `result` if a package does not say.
+
+`needs` lists other packages. `build` gets them built, and puts what it wants of them
+where it wants it:
 
 ```roc
-import pf.Recipe
-
-Recipes := [].{
-	all : Str -> List(Recipe)
-	all = |target| [
-		Recipe.new({
-			name: "welcome",
-			version: "1.0.0",
-			directory: "packages/welcome",
-			build: {
-				argv: ["/zig", "cc", "-target", target, "main.c", "-o", "/tmp/out/result"],
-				env: [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }],
-				sources: ["main.c"],
-			},
+Package.new({
+	name: "app",
+	version: "1.0.0",
+	needs: [Package.require("parser", "^2.1.0")],
+	build: |needed| Build.task(
+		"//app",
+		"package",
+		Run({
+			toolchain: "bootstrap.lock",
+			argv: ["/zig", "cc", "app.c", "deps/parser.a", "-o", Build.output_path("result")],
+			env: [{ name: "HOME", value: "/tmp" }, { name: "ZIG_LIB_DIR", value: "/lib" }],
+			inputs: [Build.source("app.c", "app.c"), Build.artifact(Package.at(needed, "parser"), "result", "deps/parser.a")],
+			outputs: [Build.output("result", "result")],
 		}),
-	]
-}
+	),
+})
 ```
-
-Recipes are ordinary Roc values, so a function can write the parts that several share,
-and an `if` can depend on the target. `Recipe.new` fills in what a recipe leaves out.
 
 Versions are numeric `major.minor.patch` releases. An exact version pins all three
 numbers. A caret allows compatible upgrades: `^1.2.3` stops before `2.0.0`, `^0.2.3`
 before `0.3.0`, and `^0.0.3` matches only `0.0.3`.
 
-A command's `sources` are files or directories in the package's `directory`. Six mounts
-them at their relative paths, and the packages in `needs` at `deps/<name>`. `build`
-writes `/tmp/out/result`. `discover` sees the same `needs` and writes
-`/tmp/out/deps.json`, an array such as `[{"name":"world","version":"^0.2.0"}]`. It can
-request packages, but it cannot supply commands, URLs or host paths.
-
-`downloads` lists remote files, each with a `path`, an HTTPS `url`, and a `Sha256` or
-npm's `sha512-<base64>` `Integrity`. `TarGz({ strip: 1 })` mounts an archive's files as
-a directory without the first part of their paths. Six creates only regular files and
-directories from an archive; links and paths outside the stripped prefix fail the build.
-`ignore` lists local directories that downloads replace.
+`discover: With(|needed| ...)` is a build too, whose value is more `needs`. It gets
+the same packages that `build` would, and `build` then gets what it found as well.
 
 In this checkout, `config` produces the string `"hello"`. The C preprocessor reads
 that artifact in [welcome](packages/welcome/main.c) and requests `hello`, whose

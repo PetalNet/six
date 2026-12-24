@@ -53,7 +53,7 @@ class Six(unittest.TestCase):
         for name in ('platform', 'demo', 'generator', 'packages'):
             shutil.copytree(ROOT / name, self.work / name, ignore=shutil.ignore_patterns('target'))
         shutil.copytree(ROOT / 'examples/cargo', self.work / 'examples/cargo', ignore=shutil.ignore_patterns('target'))
-        for source in [*ROOT.glob('*.zig'), *ROOT.glob('*.lock'), *ROOT.glob('*.sh'), ROOT / 'plan.roc', ROOT / 'Recipes.roc']:
+        for source in [*ROOT.glob('*.zig'), *ROOT.glob('*.lock'), *ROOT.glob('*.sh'), ROOT / 'plan.roc', ROOT / 'Packages.roc']:
             shutil.copy(source, self.work)
         self.plan = self.work / 'plan.roc'
         self.sock = self.out / 'executor.sock'
@@ -167,109 +167,148 @@ class Six(unittest.TestCase):
         self.assertIn('WorkspaceNotFound', self.cli('build', cwd=nested, code=1))
         self.assertFalse((nested / '.out').exists())
 
-    def test_package_library(self):
-        # The packages of this checkout, chosen and built by the Roc library.
-        plan = textwrap.dedent("""\
-            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+    def write_packages(self, sources, name, versions, pins='', target='x86_64-linux-musl', outputs='["result"]', after=''):
+        """A plan that chooses a package and builds it."""
+        self.plan.write_text(textwrap.dedent(f"""\
+            app [plan] {{ pf: platform "platform/main.roc", roc: "0.1.0" }}
 
             import pf.Build
             import pf.Package
             import pf.Plan
-            import Recipes
-
-            resolved = Package.resolve({ name: "//p", sources: [SOURCES], needs: [Package.require("NAME", "RANGE")], pins: "PINS", target: "TARGET" })
+            IMPORT
+            resolved = Package.resolve({{ name: "//p", sources: [{sources}], needs: [Package.require("{name}", "{versions}")], pins: "{pins}", target: "{target}" }})
 
             plan : Plan
-            plan = { outputs: [Build.target({ name: "//built", group: "runtime", outputs: ["result"] }, resolved.and_then(|all| Package.build(all, "NAME")))] }
-            """)
+            plan = {{ outputs: [Build.target({{ name: "//built", group: "runtime", outputs: {outputs} }}, resolved.and_then(|all| Package.build(all, "{name}")){after})] }}
+            """).replace('IMPORT\n', 'import Packages\n\n' if 'Packages' in sources else '\n'))
 
-        def write(sources, name, versions, pins='', target='x86_64-linux-musl'):
-            used = plan if 'Recipes' in sources else plan.replace('import Recipes\n', '')
-            self.plan.write_text(used.replace('TARGET', target).replace('SOURCES', sources).replace('NAME', name).replace('RANGE', versions).replace('PINS', pins))
+    # What another project's plan.roc says, beside a Packages.roc.
+    exporting = 'app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }\n\nimport pf.Plan\nimport Packages\n\nplan : Plan\nplan = { exports: Packages.all, outputs: [] }\n'
+
+    @staticmethod
+    def archive(files, top='top/sub/'):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            for name, text in files.items():
+                info = tarfile.TarInfo(f'{top}{name}')
+                info.size = len(text.encode())
+                tar.addfile(info, io.BytesIO(text.encode()))
+        return data.getvalue()
+
+    def test_package_library(self):
+        # The packages of this checkout, chosen and built by the Roc library.
+        write = self.write_packages
 
         def build(code=0, env=None):
             log = self.cli('build', code=code, env=env)
-            return log, re.findall(r'^building //p:(?!recipes-)(\S+)', log, re.M)
+            return log, re.findall(r'^building //(?!p:|built|package:)(\S+)', log, re.M)
 
-        def result(log, id):
-            return self.work / log.split(f'artifact //p:{id}/result: ')[1].splitlines()[0]
+        def result(log, name):
+            return self.work / log.split(f'artifact //{name}/result: ')[1].splitlines()[0]
 
-        write('Here(Recipes.all)', 'welcome', '^1.0.0')
+        write('Here(Packages.all)', 'welcome', '^1.0.0')
         log, ran = build()
-        self.assertEqual(ran, ['config@1.0.0', 'welcome@1.0.0:discover', 'hello@1.2.0:discover', 'world@0.2.3', 'hello@1.2.0', 'welcome@1.0.0'])
+        self.assertEqual(ran, ['config', 'welcome:scan', 'hello:scan', 'world', 'hello', 'welcome'])
         self.assertNotIn('compiling', log)
-        self.assertEqual(subprocess.check_output([result(log, 'welcome@1.0.0')], text=True), 'Hello, world!\n')
+        self.assertEqual(subprocess.check_output([result(log, 'welcome')], text=True), 'Hello, world!\n')
         self.assertEqual(build()[1], [])
         # Another target builds the same graph, and reuses what does not depend on it.
         for target, magic, at, machine in [('x86_64-windows-gnu', b'MZ', None, 0x8664), ('aarch64-linux-musl', b'\x7fELF', 18, 183)]:
-            write('Here(Recipes.all)', 'welcome', '^1.0.0', target=target)
+            write('Here(Packages.all)', 'welcome', '^1.0.0', target=target)
             log, ran = build()
-            self.assertEqual(ran, ['welcome@1.0.0'])
-            data = result(log, 'welcome@1.0.0').read_bytes()
+            self.assertEqual(ran, ['welcome'])
+            data = result(log, 'welcome').read_bytes()
             self.assertEqual(data[:len(magic)], magic)
             at = at or int.from_bytes(data[60:64], 'little') + 4
             self.assertEqual(int.from_bytes(data[at:at + 2], 'little'), machine)
-        write('Here(Recipes.all)', 'welcome', '^1.0.0')
+        write('Here(Packages.all)', 'welcome', '^1.0.0')
         # Another build's result makes `welcome` need `goodbye` instead.
         config = self.work / 'packages/config/config.c'
         config.write_text(config.read_text().replace('ARRIVING 1', 'ARRIVING 0'))
         log, ran = build()
-        self.assertEqual(ran, ['config@1.0.0', 'welcome@1.0.0:discover', 'goodbye@1.0.0', 'welcome@1.0.0'])
-        self.assertEqual(subprocess.check_output([result(log, 'welcome@1.0.0')], text=True), 'Goodbye!\n')
+        self.assertEqual(ran, ['config', 'welcome:scan', 'goodbye', 'welcome'])
+        self.assertEqual(subprocess.check_output([result(log, 'welcome')], text=True), 'Goodbye!\n')
 
-        def package(name, version, needs=(), found=None, text=None, toolchain='node.lock', downloads=''):
-            cat = lambda *paths, sources: f'{{ toolchain: "{toolchain}", argv: {json.dumps(["/bin/cat", *paths])}, sources: ["{sources}"], stdout: Bool.True }}'
-            files = {} if downloads else {'text': text or f'{name} {version}\n'}
+        # Each of these prints its text, then what it needs.
+        library = textwrap.dedent("""\
+            print : Str, Str, List(Str), List(Build.Input), Package.Needed -> Build(Build.Built)
+            print = |name, toolchain, files, inputs, needed| Build.task(
+            	name,
+            	"package",
+            	Capture({
+            		toolchain,
+            		argv: ["/bin/cat"].concat(files).concat(needed.map(|one| "deps/${one.name}")),
+            		env: [],
+            		inputs: inputs.concat(needed.map(|one| Build.artifact(one.built, "result", "deps/${one.name}"))),
+            		output: "result",
+            	}),
+            )
+
+            read : Build.Built -> Build(List(Package.Requirement))
+            read = |built| Build.read(
+            	built,
+            	"result",
+            	|text| {
+            		found : Try(List(Package.Requirement), _)
+            		found = Json.parse(text)
+            		found.map_err(|InvalidJson(reason)| reason)
+            	},
+            )
+            """)
+
+        def package(name, version, needs=(), found=None, toolchain='node.lock'):
+            files = {'text': f'{name} {version}\n'}
             discover = ''
             if found is not None:
                 files['found.json'] = json.dumps([{'name': n, 'version': v} for n, v in found])
-                discover = f'discover: With({cat("found.json", sources="found.json")}), '
+                discover = f'discover: With(|_| print("//{name}@{version}:discover", "node.lock", ["found.json"], [Build.source("DIR/found.json", "found.json")], []).and_then(read)), '
             fields = ', '.join(f'{{ name: "{n}", version: "{v}" }}' for n, v in needs)
-            return f'name: "{name}", version: "{version}", needs: [{fields}], downloads: [{downloads}], {discover}build: {cat("text", *(f"deps/{n}" for n, _ in needs), sources="text")}', files
+            return f'name: "{name}", version: "{version}", needs: [{fields}], {discover}build: |needed| print("//{name}@{version}", "{toolchain}", ["text"], [Build.source("DIR/text", "text")], needed)', files
 
         def workspace(*members, root='', head=''):
-            recipes = ', '.join(f'Recipe.new({{ directory: "{root}m{i}", {fields} }})' for i, (fields, _) in enumerate(members))
-            return {'Recipes.roc': f'{head}import pf.Recipe\n\nRecipes := [].{{\n\tall : Str -> List(Recipe)\n\tall = |_| [{recipes}]\n}}\n'} | {
+            listed = ', '.join(f'Package.new({{ {fields} }})'.replace('DIR', f'{root}m{i}') for i, (fields, _) in enumerate(members))
+            return {'plan.roc': self.exporting,
+                    'Packages.roc': f'{head}import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Str -> List(Package)\n\tall = |_| [{listed}]\n}}\n\n{library}'} | {
                 f'm{i}/{f}': text for i, (_, files) in enumerate(members) for f, text in files.items()}
-
-        def archive(files):
-            data = io.BytesIO()
-            with tarfile.open(fileobj=data, mode='w:gz') as tar:
-                for name, text in files.items():
-                    info = tarfile.TarInfo(f'top/sub/{name}')
-                    info.size = len(text)
-                    tar.addfile(info, io.BytesIO(text.encode()))
-            return data.getvalue()
 
         # Another project at two revisions. Its names are its own: this checkout
         # has a `hello` too.
+        archive = self.archive
         old = [package('hello', '1.0.0', [('world', '^0.2.0')]), package('world', '0.2.1')]
         files = {
             '/old': archive(workspace(*old)),
             '/new': archive(workspace(old[0], package('world', '0.2.2'), package('world', '0.3.0'))),
             '/next': archive(workspace(old[0], package('world', '0.2.2'), package('world', '1.0.0'), package('other', '1.0.0'))),
             '/evil': archive(workspace(package('hello', '1.0.0', toolchain='evil.lock'))),
+            '/found': archive(workspace(package('hello', '1.0.0', found=[('world', '^0.2.0')]), package('world', '0.2.1'))),
         }
         _, env, origin, _ = self.https(files)
         digest = hashlib.sha256(b'listed').hexdigest()
-        # Recipes can use modules beside them, and packages of downloads alone.
-        listed = workspace(package('listed', '1.0.0', downloads=f'Recipe.download({{ path: "text", url: "{origin}/file", digest: Sha256(Digests.file) }})'), head='import Digests\n')
+        # Plans can use modules beside them, and packages of downloads alone.
+        fetched = f'Build.fetch({{ name: "//file", group: "package", url: "{origin}/file", digest: Sha256(Digests.file), unpack: File }}).and_then(|file| print("//listed@1.0.0", "node.lock", ["text"], [Build.artifact(file, "source", "text")], needed).from(["{origin}/file"]))'
+        listed = workspace((f'name: "listed", version: "1.0.0", build: |needed| {fetched}', {}), head='import Digests\n')
         files |= {'/file': b'listed', '/listed': archive(listed | {'Digests.roc': f'Digests := [].{{ file = "{digest}" }}\n'})}
         # Roc can import any file that it sees, so another project's sees none of ours.
         secret = self.work / 'secret.txt'
         secret.write_text('host secret')
-        files['/thief'] = archive({'Recipes.roc': f'import "{"../" * 20}{str(secret)[1:]}" as stolen : Str\n\nRecipes := [].{{ all = |_| crash stolen }}\n'})
+        files['/thief'] = archive({'plan.roc': self.exporting, 'Packages.roc': f'import "{"../" * 20}{str(secret)[1:]}" as stolen : Str\n\nPackages := [].{{ all = |_| crash stolen }}\n'})
         source = lambda path: f'Project({{ namespace: "acme/tools", url: "{origin}{path}", directory: "sub" }})'
+
+        def use(path, name='hello', code=0, versions='^1.0.0', **options):
+            write(source(path), f'acme/tools/{name}', versions, 'six.pins', **options)
+            pinned = self.cli('pin', 'six.pins', env=env, code=code)
+            return pinned if code else self.cli('build', env=env)
+
         for sources, world in [([source('/old')], '0.2.1'), ([source('/old'), source('/new')], '0.2.2')]:
-            write(', '.join(['Here(Recipes.all)', *sources]), 'acme/tools/hello', '^1.0.0', 'six.pins')
+            write(', '.join(['Here(Packages.all)', *sources]), 'acme/tools/hello', '^1.0.0', 'six.pins')
             if world == '0.2.1':
                 (self.work / 'six.pins').write_text('')
                 self.assertIn('run `six pin six.pins`', self.cli('build', code=1, env=env))
             self.cli('pin', 'six.pins', env=env)
             log, _ = build(env=env)
-            self.assertEqual(result(log, 'acme/tools/hello@1.0.0').read_text(), f'hello 1.0.0\nworld {world}\n')
+            self.assertEqual(result(log, 'hello@1.0.0').read_text(), f'hello 1.0.0\nworld {world}\n')
         # A new archive reruns nothing if the package's own files are the same.
-        write(', '.join(['Here(Recipes.all)', source('/old'), source('/next')]), 'acme/tools/hello', '^1.0.0', 'six.pins')
+        write(', '.join(['Here(Packages.all)', source('/old'), source('/next')]), 'acme/tools/hello', '^1.0.0', 'six.pins')
         self.assertIn('/next in six.pins', self.cli('pin', 'six.pins', env=env))
         self.assertEqual(build(env=env)[1], [])
         # Six names another project's packages before it compiles them, and only then.
@@ -287,49 +326,115 @@ class Six(unittest.TestCase):
         (self.work / 'github.pins').write_text(f'{digest} {github}\n')
         write(f'Project({{ namespace: "acme/tools", url: "{github}", directory: "sub" }})', 'acme/tools/world', '^0.2.0', 'github.pins')
         self.assertEqual(told(brief=True), ['p:acme/tools/world@0.2.1 from github.com/acme/tools'])
-        write(source('/evil'), 'acme/tools/hello', '^1.0.0', 'six.pins')
-        self.assertIn('its toolchain must be one that Six carries, not evil.lock', self.cli('pin', 'six.pins', code=1, env=env))
-        write(source('/thief'), 'acme/tools/hello', '^1.0.0', 'six.pins')
-        log = self.cli('pin', 'six.pins', code=1, env=env)
+        # What another project's package discovers is its own too.
+        self.assertEqual(result(use('/found'), 'hello@1.0.0').read_text(), 'hello 1.0.0\nworld 0.2.1\n')
+        self.assertIn('its toolchain must be one that Six carries, not evil.lock', use('/evil', code=1))
+        log = use('/thief', code=1)
         self.assertIn('secret.txt', log)
         self.assertNotIn('host secret', log)
-        write(source('/listed'), 'acme/tools/listed', '1.0.0', 'six.pins')
-        self.cli('pin', 'six.pins', env=env)
-        self.assertEqual(result(build(env=env)[0], 'acme/tools/listed@1.0.0').read_text(), 'listed')
-        # Its recipe is one project's, and what it compiles is another's.
+        self.assertEqual(result(use('/listed', 'listed'), 'listed@1.0.0').read_text(), 'listed')
+        # Its plan is one project's, and what it compiles is another's.
         shutil.rmtree(self.shared / 'actions')
         self.assertEqual(told(), [f'p:acme/tools/listed@1.0.0 from {origin}/listed, {origin}/file'])
 
         def local(*members):
             shutil.rmtree(self.work / 'local', ignore_errors=True)
             for name, text in workspace(*members, root='local/').items():
-                path = self.work / name if name == 'Recipes.roc' else self.work / 'local' / name
+                if name == 'plan.roc':
+                    continue
+                path = self.work / name if name == 'Packages.roc' else self.work / 'local' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(text)
 
-        # A recipe of one's own can compile somebody else's code too.
+        # A package of one's own can compile somebody else's code too.
         files |= {'/one': b'1', '/two': b'2'}
-        fetched = ', '.join(f'Recipe.download({{ path: "{path}", url: "{origin}/{path}", digest: Sha256("{hashlib.sha256(files.get(f"/{path}", b"")).hexdigest()}") }})' for path in ('one', 'two', 'unread'))
-        local((f'name: "wrapped", version: "1.0.0", downloads: [{fetched}], build: {{ toolchain: "node.lock", argv: ["/bin/cat", "one", "two"], sources: ["one", "two"], stdout: Bool.True }}', {}))
-        write('Here(Recipes.all)', 'wrapped', '1.0.0')
-        self.plan.write_text(self.plan.read_text().replace('Package.build(all, "wrapped"))', f'Package.build(all, "wrapped")).with_origins(["{origin}"])'))
-        self.assertEqual(told(), [f'p:wrapped@1.0.0 from {origin}/one, {origin}/two'])
+        fetch = lambda path: f'Build.fetch({{ name: "//{path}", group: "package", url: "{origin}/{path}", digest: Sha256("{hashlib.sha256(files["/" + path]).hexdigest()}"), unpack: File }})'
+        local((f'name: "wrapped", version: "1.0.0", build: |needed| Build.all([{fetch("one")}, {fetch("two")}]).and_then(|_| print("//wrapped", "node.lock", ["one", "two"], [Build.artifact({{ producer: "//one" }}, "source", "one"), Build.artifact({{ producer: "//two" }}, "source", "two")], needed).from(["{origin}/one", "{origin}/two"]))', {}))
+        write('Here(Packages.all)', 'wrapped', '1.0.0', after=f'.with_origins(["{origin}"])')
+        self.assertEqual(told(), [f'wrapped from {origin}/one, {origin}/two'])
         shutil.rmtree(self.shared / 'actions')
         events = [json.loads(line) for line in self.cli('build', '--json', env=env, brief=True).splitlines()]
-        wrapped, = (e['id'] for e in events if e.get('name') == '//p:wrapped@1.0.0')
+        wrapped, = (e['id'] for e in events if e.get('name') == '//wrapped')
         self.assertEqual([e.get('text') for e in events if e['event'] == 'notice' or e['event'] == 'started' and e['id'] == wrapped],
-                         [f'  compiling p:wrapped@1.0.0 from {origin}/one, {origin}/two\n', None])
+                         [f'  compiling wrapped from {origin}/one, {origin}/two\n', None])
 
         # What `b` finds rules out the newest `c`, which `a` alone would take.
-        write('Here(Recipes.all)', 'a', '1.0.0')
+        write('Here(Packages.all)', 'a', '1.0.0')
         c = [package('c', version) for version in ('1.0.0', '1.1.0')]
         local(package('a', '1.0.0', [('b', '^1.0.0'), ('c', '^1.0.0')]), package('b', '1.0.0', found=[('c', '1.0.0')]), *c)
         log, ran = build()
-        self.assertEqual((ran, result(log, 'a@1.0.0').read_text()), (['b@1.0.0:discover', 'c@1.0.0', 'b@1.0.0', 'a@1.0.0'], 'a 1.0.0\nb 1.0.0\nc 1.0.0\n'))
+        self.assertEqual((ran, result(log, 'a@1.0.0').read_text()), (['b@1.0.0:discover', 'c@1.0.0', 'b@1.0.0', 'a@1.0.0'], 'a 1.0.0\nb 1.0.0\nc 1.0.0\nc 1.0.0\n'))
         local(package('a', '1.0.0', [('b', '^1.0.0'), ('c', '1.1.0')]), package('b', '1.0.0', found=[('c', '1.0.0')]), *c)
         self.assertIn("Because a needs c 1.1.0, a cannot be used.", build(1)[0])
         local(package('a', '1.0.0', [('b', '^1.0.0')]), package('b', '1.0.0', found=[('a', '1.0.0')]))
         self.assertIn('packages need each other: a -> b -> a', build(1)[0])
+
+    def test_other_projects(self):
+        # Another project's packages are builds like any other, which read its
+        # files and never the user's.
+        files = {}
+        _, env, origin, _ = self.https(files)
+        crates = {str(path.relative_to(ROOT / 'examples')): path.read_text() for path in (ROOT / 'examples/cargo').rglob('*') if path.is_file() and 'target' not in path.parts}
+        head = 'import pf.Build\nimport pf.Cargo\nimport pf.Package\nimport pf.Pnpm\n\nPackages := [].{\n\tall : Str -> List(Package)\n\tall = |_| ['
+        task = lambda toolchain, inputs, argv='["/bin/cat", "text"]': f'Build.task("//stolen", "package", Capture({{ toolchain: "{toolchain}", argv: {argv}, env: [], inputs: [{inputs}], output: "result" }}))'
+
+        def project(path, *packages, extra=None):
+            files[path] = self.archive({'plan.roc': self.exporting, 'Packages.roc': head + ', '.join(f'Package.new({{ {fields} }})' for fields in packages) + ']\n}\n'} | (extra or {}))
+
+        graph = 'Cargo.unit_graph({ name: "//cargo:app", root: "cargo", sources: [], member: "app", binary: "app", features: [] }).and_then(|graph| Cargo.compile(graph.root))'
+        project('/crates', f'name: "app", version: "1.0.0", outputs: ["app"], build: |_| {graph}', extra=crates)
+        reads = lambda path: f'name: "app", version: "1.0.0", build: |_| {task("node.lock", f"""Build.source("{path}", "text")""")}'
+        project('/ours', reads('secret.txt'))
+        project('/up', reads('../secret.txt'))
+        project('/out', reads('.out/six'))
+        project('/named', f'name: "app", version: "1.0.0", build: |_| {task("node.lock", """Build.artifact({ producer: "//private" }, "result", "text")""")}')
+        project('/lock', f'name: "app", version: "1.0.0", build: |_| {task("theirs.lock", """Build.text("x", "text")""")}')
+        project('/unpinned', 'name: "app", version: "1.0.0", build: |_| Build.fetch({ name: "//file", group: "package", url: "https://static.crates.io/x", digest: Unpinned("six.pins"), unpack: File })')
+        project('/elsewhere', f'name: "app", version: "1.0.0", build: |_| Build.fetch({{ name: "//file", group: "package", url: "https://example.com/x", digest: Sha256("{"0" * 64}"), unpack: File }})')
+        # This one takes its package from a third project.
+        nested = f'name: "app", version: "1.0.0", outputs: ["app"], build: |_| Package.resolve({{ name: "//q", sources: [Project({{ namespace: "deep", url: "{origin}/crates", directory: "sub" }})], needs: [Package.require("deep/app", "1.0.0")], pins: "nested.pins", target: "x" }}).and_then(|chosen| Package.build(chosen, "deep/app"))'
+        project('/nested', nested, extra={'nested.pins': f'{hashlib.sha256(files["/crates"]).hexdigest()} {origin}/crates\n'})
+        (self.work / 'secret.txt').write_text('host secret')
+        shutil.copy(ROOT / 'node.lock', self.work / 'theirs.lock')
+        (self.work / 'six.pins').write_text('')
+
+        def use(path, code=0, outputs='["result"]', after=''):
+            self.write_packages(f'Project({{ namespace: "acme", url: "{origin}{path}", directory: "sub" }})', 'acme/app', '1.0.0', 'six.pins', outputs=outputs, after=after)
+            text = self.plan.read_text()
+            private = 'Build.task("//private", "runtime", Capture({ toolchain: "node.lock", argv: ["/bin/cat", "text"], env: [], inputs: [Build.source("secret.txt", "text")], output: "result" })), '
+            self.plan.write_text(text.replace('outputs: [Build.target', f'outputs: [{private}Build.target'))
+            log = self.cli('pin', 'six.pins', env=env, code=code)
+            return log if code else self.cli('build', env=env)
+
+        run = lambda log: subprocess.check_output([self.work / log.split('artifact //cargo:app@0.1.0/app/app: ')[1].splitlines()[0]], text=True)
+        # The user's own crate of that name says something else.
+        ours = self.work / 'cargo'
+        shutil.copytree(self.work / 'examples/cargo', ours)
+        formal = ours / 'formal/src/lib.rs'
+        formal.write_text(formal.read_text().replace('Good evening', 'Wrong'))
+        self.assertEqual(run(use('/crates', outputs='["app"]')), 'Good evening, Six! (3 letters)\n')
+        # The same sources give the same actions, whoever wrote the plan.
+        log = use('/nested', outputs='["app"]')
+        self.assertEqual(run(log), 'Good evening, Six! (3 letters)\n')
+        self.assertNotIn('building //cargo:', log)
+        self.assertNotIn('compiling', log)
+        shutil.rmtree(self.shared / 'actions')
+        told = re.findall('^  compiling (.*)$', self.cli('build', env=env), re.M)
+        self.assertEqual(told, [f'p:acme/app@1.0.0 from {origin}/nested', f'q:deep/app@1.0.0 from {origin}/crates'])
+        # pnpm installs the project's workspace and runs its scripts.
+        pnpm = {str(path.relative_to(ROOT / 'examples')): path.read_text() for path in (ROOT / 'examples/pnpm').rglob('*') if path.is_file() and not {'node_modules', 'dist'} & set(path.parts)}
+        installed = 'Pnpm.install({ name: "//pnpm", group: "pnpm", root: "pnpm", node: Build.ready("node.lock"), pins: "", config: ["pnpm-workspace.yaml"], sources: [], scripts: ["build"], outputs: ["dist"], env: [] })'
+        project('/pnpm', f'name: "app", version: "1.0.0", outputs: ["log"], build: |_| {installed}.and_then(|workspace| Pnpm.run(workspace, {{ name: "//pnpm:start", group: "pnpm", member: ".", args: ["--silent", "start"], modules: Shared, sources: [], inputs: [], outputs: [] }}))', extra=pnpm)
+        log = use('/pnpm', outputs='["log"]')
+        self.assertIn('Hello, pnpm!', (self.work / log.split('artifact //pnpm:start/log: ')[1].splitlines()[0]).read_text())
+        for path, reason in [('/ours', 'cannot read input'), ('/up', 'InvalidPath'), ('/out', 'cannot read input'), ('/named', '//stolen needs unknown task //private'),
+                             ('/lock', 'its toolchain must be one that Six carries, not theirs.lock'), ('/unpinned', 'which only that project can add'),
+                             ('/elsewhere', 'fetches from an undeclared origin: https://example.com/x')]:
+            with self.subTest(path):
+                log = use(path, code=1)
+                self.assertIn(reason, log)
+                self.assertNotIn('building //stolen', log)
+        self.assertNotIn('static.crates.io', (self.work / 'six.pins').read_text())
 
     def authority(self):
         """Stands in for sigstore: an executor that trusts its keys, and what signs attestations."""
@@ -421,7 +526,8 @@ class Six(unittest.TestCase):
         def package(name, *needs):
             command = 'mkdir /tmp/out/result; (cat text; cat /proc/sys/kernel/random/uuid; for d in deps/*/id; do [ -e $d ] && cat $d; done; true) >/tmp/out/result/id; cp /bin/busybox /tmp/out/result/tool'
             fields = ', '.join(f'{{ name: "{need}", version: "^1.0.0" }}' for need in needs)
-            return f'Recipe.new({{ name: "{name}", version: "1.0.0", directory: "{name}", needs: [{fields}], build: {{ toolchain: "node.lock", argv: ["/bin/sh", "-c", "{command}"], sources: ["text"] }} }})'
+            run = f'Run({{ toolchain: "node.lock", argv: ["/bin/sh", "-c", "{command}"], env: [], inputs: [Build.source("{name}/text", "text")].concat(needed.map(|one| Build.artifact(one.built, "result", "deps/${{one.name}}"))), outputs: [Build.output("result", "result")] }})'
+            return f'Package.new({{ name: "{name}", version: "1.0.0", needs: [{fields}], build: |needed| Build.task("//{name}@1.0.0", "package", {run}) }})'
 
         plan = textwrap.dedent("""\
             app [plan] { pf: platform "PLATFORM", roc: "0.1.0" }
@@ -446,8 +552,12 @@ class Six(unittest.TestCase):
         their_cache = self.user_cache(self.work / 'their-cache')
         by_them = env | {'XDG_CACHE_HOME': str(self.work / 'their-cache')}
 
+        # The publisher also has a directory of links, which an archive must keep.
+        links = '	Build.task("//tree", "runtime", Run({ toolchain: "node.lock", argv: ["/bin/sh", "-c", "mkdir -p t/d/e; cat /proc/sys/kernel/random/uuid >t/d/f; ln -s d/f t/l"], env: [], inputs: [Build.text("x", "x")], outputs: [Build.tree("t", "t")] })),\n\t],'
+        exported = plan.replace('\n\t],', '\n' + links).replace('PLATFORM', '.out/platform/main.roc').replace('SOURCE', 'Here(Packages.all)').replace('NAME', 'app').replace('PINS', '').replace('SALT', 'x').replace('import pf.Plan\n', 'import pf.Plan\nimport Packages\n').replace('plan = {\n', 'plan = {\n\texports: Packages.all,\n')
+
         def tools(**changes):
-            files = {'Recipes.roc': f'import pf.Recipe\n\nRecipes := [].{{\n\tall : Str -> List(Recipe)\n\tall = |_| [{package("app", "lib")}, {package("lib")}]\n}}\n',
+            files = {'plan.roc': exported, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Str -> List(Package)\n\tall = |_| [{package("app", "lib")}, {package("lib")}]\n}}\n',
                      'six.cache': json.dumps(offer | changes), 'app/text': 'app\n', 'lib/text': 'lib\n'}
             for name, text in files.items():
                 (theirs / name).parent.mkdir(parents=True, exist_ok=True)
@@ -455,12 +565,9 @@ class Six(unittest.TestCase):
             return files
 
         def made(log, id, root):
-            return (root / re.search(rf'^artifact //p:{id}/result: (.*)$', log, re.M)[1] / 'id').read_text()
+            return (root / re.search(rf'^artifact //{id}/result: (.*)$', log, re.M)[1] / 'id').read_text()
 
         tools()
-        # The publisher also has a directory of links, which an archive must keep.
-        links = '	Build.task("//tree", "runtime", Run({ toolchain: "node.lock", argv: ["/bin/sh", "-c", "mkdir -p t/d/e; cat /proc/sys/kernel/random/uuid >t/d/f; ln -s d/f t/l"], env: [], inputs: [Build.text("x", "x")], outputs: [Build.tree("t", "t")] })),\n\t],'
-        (theirs / 'plan.roc').write_text(plan.replace('\n\t],', '\n' + links).replace('PLATFORM', '.out/platform/main.roc').replace('import pf.Package\n', 'import pf.Package\nimport Recipes\n').replace('SOURCE', 'Here(Recipes.all)').replace('NAME', 'app').replace('PINS', '').replace('SALT', 'x'))
         commits = ['a' * 64, *(c * 40 for c in 'bcdef0')]
 
         def use(commit, salt='1', **changes):
@@ -483,7 +590,7 @@ class Six(unittest.TestCase):
 
         def refuses(*texts, **options):
             log = self.cli('build', code=1, env=env, **options)
-            self.assertNotRegex(log, r'(compiling|building) (//)?p:(?!recipes-)')
+            self.assertNotRegex(log, r'(compiling p:|building //(app|lib)@)')
             for text in texts:
                 self.assertIn(text, log)
             return log
@@ -501,7 +608,7 @@ class Six(unittest.TestCase):
         self.cli('decline', 'github.com/acme/tools', env=env)
         log = self.cli('build', env=env)
         self.assertEqual(re.findall('compiling (.*)', log), [f'p:acme/{name}@1.0.0 from github.com/acme/tools' for name in ('lib', 'app')])
-        own = made(log, 'acme/app@1.0.0', self.work)
+        own = made(log, 'app@1.0.0', self.work)
         # Docker's default filter forbids what keeps the host name out of results.
         wrapper = self.work / 'bin/bwrap'
         wrapper.parent.mkdir()
@@ -523,7 +630,7 @@ class Six(unittest.TestCase):
 
         forget()
         self.assertNotEqual(made(self.cli('build', env=by_them, cwd=theirs), 'app@1.0.0', theirs), original)
-        self.assertNotRegex(self.cli('export', 'again', env=by_them, cwd=theirs), 'building //(p|mine|tree)')
+        self.assertNotRegex(self.cli('export', 'again', env=by_them, cwd=theirs), 'building //(app@|lib@|mine|tree)')
         self.assertEqual((theirs / 'layout/index.json').read_text(), (theirs / 'again/index.json').read_text())
         # What this repository published counts for no other, which never said yes.
         forget()
@@ -541,20 +648,20 @@ class Six(unittest.TestCase):
         requests.clear()
         log = self.cli('build', env=env)
         self.assertNotIn('compiling', log)
-        self.assertEqual(made(log, 'acme/app@1.0.0', self.work), original)
+        self.assertEqual(made(log, 'app@1.0.0', self.work), original)
         self.assertIn('/token?service=' + host + '&scope=repository:acme/tools/six:pull', requests)
         tool = next(self.shared.glob('store/*/result/tool'))
         self.assertTrue(os.access(tool, os.X_OK))
         self.assertEqual((settings / 'six/publishers').read_text(), 'trust github.com/acme/tools 7 acme/six/.github/workflows/publish.yml refs/heads/main\n')
         # A no drops them again, and nothing is asked of the network twice.
         self.cli('decline', 'github.com/acme/tools', env=env)
-        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), own)
+        self.assertEqual(made(self.cli('build', env=env), 'app@1.0.0', self.work), own)
         self.cli('trust', 'github.com/acme', env=env)
         self.cli('decline', 'github.com/acme/other', env=env)
         requests.clear()
-        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), own)
+        self.assertEqual(made(self.cli('build', env=env), 'app@1.0.0', self.work), own)
         (settings / 'six/publishers').write_text('trust github.com/acme\n')
-        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), original)
+        self.assertEqual(made(self.cli('build', env=env), 'app@1.0.0', self.work), original)
         self.assertEqual(requests, [])
         self.assertIn('trust github.com/acme/tools 7 ', (settings / 'six/publishers').read_text())
 
@@ -620,7 +727,7 @@ class Six(unittest.TestCase):
         registry[real.replace(':', '-')] = index
         # Neither does another file, even one with the right name.
         snapshot = json.loads(registry[real])['config']['digest']
-        blobs = [f'sha256:{output["blob"]}' for action in json.loads(registry[snapshot])['actions'] if action['name'].startswith('//p:') for output in action['outputs']]
+        blobs = [f'sha256:{output["blob"]}' for action in json.loads(registry[snapshot])['actions'] if action['name'].startswith(('//app@', '//lib@')) for output in action['outputs']]
         self.assertEqual(len(blobs), 2)
         for name in (snapshot, *blobs):
             fresh()
@@ -628,7 +735,7 @@ class Six(unittest.TestCase):
             refuses('UntrustedResult')
             registry[name] = kept
         fresh()
-        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), original)
+        self.assertEqual(made(self.cli('build', env=env), 'app@1.0.0', self.work), original)
         fresh()
         shutil.rmtree(settings)
 
@@ -663,10 +770,10 @@ class Six(unittest.TestCase):
         self.assertEqual(code, 0, shown)
         self.assertEqual(shown.count(b'Download the prebuilt results of github.com/acme/tools? [yes/no]'), 2)
         self.assertNotIn(b'compiling', shown)
-        self.assertEqual(made(self.cli('build', env=env), 'acme/app@1.0.0', self.work), original)
+        self.assertEqual(made(self.cli('build', env=env), 'app@1.0.0', self.work), original)
         # A cache that is gone does not matter until something is missing.
         lost = env | {'CURL_CA_BUNDLE': '/dev/null'}
-        self.assertEqual(made(self.cli('build', env=lost), 'acme/app@1.0.0', self.work), original)
+        self.assertEqual(made(self.cli('build', env=lost), 'app@1.0.0', self.work), original)
 
     def test_job_limit(self):
         for value in ['0', '257', 'auto']:
@@ -1414,9 +1521,9 @@ fi
 
         # An offer of prebuilt results fails the build, and says how to answer there.
         data = io.BytesIO()
-        recipe = 'Recipe.new({ name: "app", version: "1.0.0", directory: "", build: { toolchain: "node.lock", argv: ["/bin/true"], sources: ["text"] } })'
+        packed = 'Package.new({ name: "app", version: "1.0.0", build: |_| Build.task("//made", "package", Run({ toolchain: "node.lock", argv: ["/bin/true"], env: [], inputs: [Build.source("text", "text")], outputs: [Build.output("result", "result")] })) })'
         with tarfile.open(fileobj=data, mode='w:gz') as tar:
-            for name, text in {'text': '', 'Recipes.roc': f'import pf.Recipe\n\nRecipes := [].{{\n\tall : Str -> List(Recipe)\n\tall = |_| [{recipe}]\n}}\n',
+            for name, text in {'text': '', 'plan.roc': self.exporting, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : Str -> List(Package)\n\tall = |_| [{packed}]\n}}\n',
                                'six.cache': '{"from":"ghcr.io/acme/tools/six","github":7,"workflow":"acme/six/.github/workflows/publish.yml","ref":"refs/heads/main"}'}.items():
                 info = tarfile.TarInfo(f'top/{name}')
                 info.size = len(text)

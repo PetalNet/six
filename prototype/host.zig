@@ -106,6 +106,14 @@ fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
     };
 }
 
+fn copyWorkspace(value: anytype) !?engine.Workspace {
+    const files = try copyString(value.files);
+    if (files.len == 0) return null;
+    const uses = try context.allocator.alloc(engine.Workspace.Use, value.uses.length);
+    for (value.uses.items(), uses) |use, *dest| dest.* = .{ .name = try copyString(use.name), .task = try copyString(use.task) };
+    return .{ .files = files, .directory = try copyString(value.directory), .plan = try copyString(value.plan), .uses = uses };
+}
+
 fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]const engine.Task {
     const tasks = try context.allocator.alloc(engine.Task, values.length);
     for (values.items(), tasks) |value, *task| task.* = .{
@@ -119,7 +127,7 @@ fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]const engine.Ta
         .origins = try copyStrings(value.origins),
         .fetch = try copyFetch(value.action),
         .from = try copyStrings(value.from),
-        .offers = value.offers,
+        .workspace = try copyWorkspace(value.workspace),
     };
     return tasks;
 }
@@ -205,20 +213,26 @@ fn readTexts(io: std.Io, allocator: std.mem.Allocator, kind: []const u8) ![]cons
 
 /// `six-configure FILE` writes the plan to FILE. An action runs
 /// `six-configure --expand FILE` for the graph that choices lead to: `names`
-/// holds their names, and `data` all that they read.
+/// holds their names, and `data` all that they read. `--copy FROM TO` turns a
+/// text of the plan into an output, for which not every toolchain has a tool.
 fn run(process_args: std.process.Args) !c_int {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
     const args = try process_args.toSlice(allocator);
+    const copy = args.len == 4 and std.mem.eql(u8, args[1], "--copy");
     const expand = args.len == 3 and std.mem.eql(u8, args[1], "--expand");
-    if (args.len != 2 and !expand) {
+    if (args.len != 2 and !expand and !copy) {
         std.debug.print("six-configure is run by the executor; use `.out/six build [GROUP]`\n", .{});
         return 2;
     }
     var threaded = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing });
     defer threaded.deinit();
     const io = threaded.io();
+    if (copy) {
+        try std.Io.Dir.cwd().copyFile(args[2], std.Io.Dir.cwd(), args[3], io, .{});
+        return 0;
+    }
     const trail: Trail = if (expand) .{ .names = try readTexts(io, allocator, "names"), .data = try readTexts(io, allocator, "data") } else .{};
     var ctx = Context{
         .io = io,

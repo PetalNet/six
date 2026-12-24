@@ -18,7 +18,9 @@ Host := [].{
 		expands : List(Str),
 		origins : List(Str),
 		from : List(Str),
-		offers : Bool,
+
+		## Another project whose plan chooses the graph, or empty names.
+		workspace : Build.Workspace,
 	}
 
 	## The choices on the way to the graph being chosen, and all the data they
@@ -100,7 +102,19 @@ remember = |seen, tasks, path| tasks.fold(
 lower : Path, Build.Task -> Host.Task
 lower = |path, task| {
 	run = |spec, stdout, directory| Run({ toolchain: spec.toolchain, argv: spec.argv, env: spec.env, inputs: spec.inputs, outputs: spec.outputs, stdout, directory })
-	plain = |action| { action, chooses: Bool.False, expands: [], origins: [], deps: task.deps }
+	here = { files: "", directory: "", plan: "", uses: [] }
+	plain = |action| { action, chooses: Bool.False, expands: [], origins: [], deps: task.deps, workspace: here }
+	expand = |inputs| run(
+		{
+			toolchain: "bootstrap.lock",
+			argv: [Build.input_path("six-configure"), "--expand", Build.output_path("graph.json")],
+			env: [],
+			inputs,
+			outputs: [Build.output("graph.json", "graph.json")],
+		},
+		"",
+		"",
+	)
 	lowered = match task.action {
 		Aggregate => plain(Aggregate)
 		Act(Run(spec)) => plain(run(spec, "", ""))
@@ -130,17 +144,7 @@ lower = |path, task| {
 				},
 			)
 			{
-				action: run(
-					{
-						toolchain: "bootstrap.lock",
-						argv: [Build.input_path("six-configure"), "--expand", Build.output_path("graph.json")],
-						env: [],
-						inputs: [Build.source(".out/six-configure", "six-configure")].concat(whole.map_with_index(|{ name, .. }, i| Build.text(name, "names/${i.to_str()}"))).concat(data),
-						outputs: [Build.output("graph.json", "graph.json")],
-					},
-					"",
-					"",
-				),
+				action: expand([Build.source(".out/six-configure", "six-configure")].concat(whole.map_with_index(|{ name, .. }, i| Build.text(name, "names/${i.to_str()}"))).concat(data)),
 				chooses: Bool.True,
 				expands: outputs,
 				origins,
@@ -150,7 +154,16 @@ lower = |path, task| {
 						Checkout(_) => []
 					},
 				).join(),
+				workspace: here,
 			}
+		}
+		Enter({ entry, outputs, workspace }) => {
+			action: expand([Build.artifact({ producer: workspace.plan }, "six-configure", "six-configure"), Build.text(entry, "names/0")]),
+			chooses: Bool.True,
+			expands: outputs,
+			origins: [],
+			deps: task.deps,
+			workspace,
 		}
 	}
 	{
@@ -162,6 +175,6 @@ lower = |path, task| {
 		expands: lowered.expands,
 		origins: lowered.origins,
 		from: task.from,
-		offers: task.offers,
+		workspace: lowered.workspace,
 	}
 }

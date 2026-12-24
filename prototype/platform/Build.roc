@@ -139,17 +139,9 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	}
 
 	## Says that the tasks of a build compile code from other people, which these
-	## URLs serve. Six then tells the user before it runs them. If their recipes
-	## come from the archive of another `Project`, that may also offer to download
-	## their results.
-	from : Build(a), [Project({ built : Built, url : Str, downloads : List(Str) }), Downloads(List(Str))] -> Build(a)
-	from = |build, code| {
-		mark = match code {
-			Project({ built, url, downloads }) => |one| { ..one, from: [url].concat(downloads), offers: Bool.True, deps: one.deps.append(built.producer) }
-			Downloads(urls) => |one| { ..one, from: urls }
-		}
-		{ work: build.work.map(mark), state: build.state }
-	}
+	## URLs serve. Six then tells the user before it runs them.
+	from : Build(a), List(Str) -> Build(a)
+	from = |build, urls| { work: build.work.map(|one| { ..one, from: urls }), state: build.state }
 
 	source : Str, Str -> Input
 	source = |src, path| Source({ source: src, path, exclude: [] })
@@ -208,6 +200,22 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	)
 
 	# The rest is for the platform.
+
+	## Waits for nothing. The graph that a choice of it leads to starts with the
+	## build's first tasks and reads, even if that can use no data yet.
+	later : Build(a) -> Build(a)
+	later = |build| { work: [], state: Waiting({ reads: [], origins: [], chooses: Bool.True, parts: [], next: |_| build }) }
+
+	## Another project: the task that fetches its archive, the directory of its
+	## plan there, the task that compiles the plan, and the tasks that its
+	## builds may use, by the names that they have for them.
+	Workspace : { files : Str, directory : Str, plan : Str, uses : List({ name : Str, task : Str }) }
+
+	## Names the build that another project's plan calls `entry`, like `target`.
+	## Its tasks read that project's files in place of the user's.
+	enter : { name : Str, group : Str, outputs : List(Str), entry : Str, workspace : Workspace } -> Build(Built)
+	enter = |{ name, group: group_name, outputs, entry, workspace }| single(name, group_name, [workspace.files, workspace.plan].concat(workspace.uses.map(|use| use.task)), Enter({ entry, outputs, workspace }))
+
 	Data : [Output({ producer : Str, output : Str }), Checkout(Str)]
 	State(value, build) : [
 		Ready(value),
@@ -230,13 +238,13 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 			Act(Action),
 			Fetch({ url : Str, digest : Digest, unpack : Unpack }),
 			Choose({ reads : List(Data), origins : List(Str), outputs : List(Str) }),
+			Enter({ entry : Str, outputs : List(Str), workspace : Workspace }),
 			Aggregate,
 		],
 		later : [Never, Later(Choice, Step)],
 
 		## What `Build.from` says.
 		from : List(Str),
-		offers : Bool,
 	}
 
 	## The task that waits for a step's data, after one for each part.
@@ -256,13 +264,12 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 			action: Choose({ reads, origins, outputs: choice.outputs }),
 			later: Later(choice, step),
 			from: [],
-			offers: Bool.False,
 		})
 	}
 }
 
 single : Str, Str, List(Str), _ -> Build(Build.Built)
-single = |name, group, deps, action| { work: [{ name, group, deps, action, later: Never, from: [], offers: Bool.False }], state: Ready({ producer: name }) }
+single = |name, group, deps, action| { work: [{ name, group, deps, action, later: Never, from: [] }], state: Ready({ producer: name }) }
 
 waiting : Build.Data, (Str -> Try(a, Str)) -> Build(a)
 waiting = |data, decode| {
