@@ -1,0 +1,11 @@
+# The start of a full-source bootstrap: a C compiler from a seed of 181 bytes
+# that a person can check by hand. README.md has the stages.
+app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+import Mes
+import Stage0
+import Tcc
+import pf.Plan
+
+plan : Plan
+plan = { outputs: Stage0.builds.concat(Mes.builds).concat(Tcc.builds) }

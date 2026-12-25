@@ -209,12 +209,15 @@ assemble() (
   # The time says that it is in use, for cleanup.zig.
   [[ ! -f "$base/.complete" ]] || { touch "$base/.complete"; exit 0; }
   echo "Provisioning ${1##*/} in $PWD/$base" >&2
-  mkdir -p "$staging"/root/{proc,dev,tmp}
+  # A lock that pins nothing has no archive to make the scratch directory.
+  mkdir -p "$staging"/root/{proc,dev,tmp,.six-scratch}
   # Downloading, decompressing and writing files take the longest, so the
   # archives do those side by side. A later archive can replace an earlier
   # one's files, so they join the toolchain one at a time, in the lock's order.
   local pids=() names=() archive i
   while read -r checksum url || [[ -n $checksum ]]; do
+    # A lock of one empty line pins nothing, and its actions see only their inputs.
+    [[ -n $checksum ]] || continue
     [[ $checksum =~ ^[0-9a-f]{64}$ && $url == https://* ]] || exit 1
     archive=$staging/archive.${#pids[@]}
     (fetch "$checksum" "$url" && sandboxed inflate "${url##*/}") &

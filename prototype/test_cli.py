@@ -959,6 +959,22 @@ class Six(unittest.TestCase):
             self.assertEqual(subprocess.check_output([repo / 'result/lua', '-e', 'print(_VERSION, 7 // 2)'], text=True), 'Lua 5.4\t3\n')
             self.assertNotIn('building //', self.cli('build', cwd=repo, env=env))
 
+    def test_bootstrap(self):
+        # A seed of 181 bytes runs where no toolchain has put a file, and the tools
+        # that it leads to have the hashes that stage0-posix publishes for them.
+        example = self.work / 'bootstrap'
+        shutil.copytree(ROOT / 'examples/bootstrap', example, ignore=shutil.ignore_patterns('.out', 'result'))
+        self.cli('build', 'stage0', cwd=example)
+        answers = (example / 'result/answers').read_text().splitlines()
+        self.assertEqual(len(answers), 19)
+        self.assertEqual([line for line in answers if not line.endswith(': OK')], [])
+        root = TOOLCHAINS / hashlib.sha256(b'\n').hexdigest() / 'root'
+        self.assertEqual(sorted(path.name for path in root.iterdir()), ['dev', 'proc', 'tmp'])
+        seed, = (self.shared / 'sources').glob('*/POSIX/x86/hex0-seed')
+        built, = (self.shared / 'store').glob('*/hex0')
+        self.assertEqual(len(built.read_bytes()), 181)
+        self.assertEqual(built.read_bytes(), seed.read_bytes())
+
     def test_job_limit(self):
         for value in ['0', '257', 'auto']:
             self.assertIn('InvalidJobLimit', self.cli('build', env=dict(os.environ, SIX_JOBS=value), code=1))

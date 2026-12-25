@@ -210,6 +210,11 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	tree : Str, Str -> Output
 	tree = |name, mount| { name, path: name, mount, tree: Bool.True }
 
+	## A toolchain without files. The action sees only its inputs, so its
+	## program is one of them and needs no loader, as the seed of a bootstrap.
+	no_toolchain : Str
+	no_toolchain = "\n"
+
 	input_path : Str -> Str
 	input_path = |path| "/tmp/work/${path}"
 	output_path : Str -> Str
