@@ -2729,7 +2729,8 @@ fi
                 mod tests {
                     #[test]
                     fn adds() {
-                        assert!(cfg!(debug_assertions));
+                        let debug = cfg!(debug_assertions);
+                        assert!(debug);
                         assert_eq!(super::show(cases::ONE, 1), "2");
                     }
                 }
@@ -2798,7 +2799,15 @@ fi
         source.write_text(text + '\npub fn same(x: i32) -> bool {\n    x == x\n}\n')
         self.cli('build', 'format')
         self.assertIn('clippy::eq_op', self.cli('build', 'clippy', code=1))
+        # A warning fails too, unless the manifest allows the lint.
         manifest = root / 'Cargo.toml'
+        source.write_text(re.sub(r'(itoa.*)', r'return \1;', text, count=1))
+        self.cli('build', 'format')
+        self.assertIn('error: unneeded `return` statement', self.cli('build', 'clippy', code=1))
+        before = manifest.read_text()
+        manifest.write_text(before + '[lints.clippy]\nneedless_return = "allow"\n')
+        self.cli('build', 'clippy')
+        manifest.write_text(before)
         source.write_text(text)
         manifest.write_text(manifest.read_text() + '[lints.clippy]\nunwrap_used = "deny"\n')
         log = self.cli('build', 'clippy', code=1)

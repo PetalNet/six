@@ -86,8 +86,9 @@ Cargo := [].{
 		.and_then(|graph| Build.all(graph.roots.map(|root| root.check)))
 		.and_then(|checks| Build.group("${member.name}:test", "cargo", checks))
 
-	## Does what `cargo clippy --all-targets` does for the member, on the
-	## libraries that `test` builds. Only lints at the level `deny` fail.
+	## Does what `cargo clippy --all-targets -- -D warnings` does for the member,
+	## on the libraries that `test` builds. Any warning fails, so a package that
+	## does not want a lint sets it to `allow`.
 	clippy : Member -> Build(Build.Built)
 	clippy = |member| located(
 		whole(member),
@@ -1369,7 +1370,7 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 	(argv, outputs) = match tool {
 		Rustc if crate.kind == Lib or crate.kind == SharedLib or crate.kind == ProcMacro => ([rustc_path].concat(compiled("link", lints)).concat(["-o", library_file(crate), source]), [Build.tree("library", library_place(crate))])
 		Rustc => ([rustc_path].concat(compiled("link", lints)).concat(["-o", Build.output_path(crate.output), source]), [Build.output(crate.output, crate.output)])
-		Clippy(levels) => (logged(["/usr/local/bin/clippy-driver"].concat(compiled("metadata", levels.concat(own.map(|{ checks, .. }| checks).join()))).concat(["--out-dir", "/tmp", source])), [Build.output("log", "log")])
+		Clippy(levels) => (logged(["/usr/local/bin/clippy-driver"].concat(compiled("metadata", levels.concat(own.map(|{ checks, .. }| checks).join()).concat(["-D", "warnings"]))).concat(["--out-dir", "/tmp", source])), [Build.output("log", "log")])
 		Rustdoc => (logged(["/usr/local/bin/rustdoc", "--test", "--crate-type", "lib"].concat(common).concat([linker].concat(crate.lto).map(|option| "-C${option}")).append(source)), [Build.output("log", "log")])
 	}
 	Run({

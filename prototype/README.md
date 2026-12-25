@@ -529,8 +529,8 @@ build scripts. These builds need Linux, because Six on Windows gives actions no
 file that large.
 
 `Cargo.format`, `Cargo.clippy`, `Cargo.build` and `Cargo.test` check one package the
-way `cargo fmt --check`, `cargo clippy --all-targets`, `cargo build` and `cargo test`
-do. `Cargo.ci_defaults` is a job of all four, named after the package:
+way `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build` and
+`cargo test` do. `Cargo.ci_defaults` is a job of all four, named after the package:
 
 ```roc
 core = { name: "//core", root: "core", sources: ["src", "tests"], member: "core", features: [] }
