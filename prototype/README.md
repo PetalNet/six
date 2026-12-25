@@ -1438,6 +1438,8 @@ each action that the store lacks, and gives it what each new action made:
 The archive is a `.tar.gz` that holds every output of the action in `outputs`, and their
 digests and the key in `record`. Six hashes what it unpacks, and runs the action itself if the
 archive is damaged. If the server stops answering, the build goes on without it.
+An action that waits for the server does not hold up a compiler: up to `SIX_DOWNLOADS`
+more actions than `SIX_JOBS` can wait at once.
 
 Six gives the server only what it built itself, and not what came from a
 [publisher](#download-prebuilt-results-instead), which that cache already holds. In Docker by

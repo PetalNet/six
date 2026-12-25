@@ -1781,6 +1781,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     const receipt = try inCache(allocator, "actions/{s}", .{key});
     // Another graph or workspace may be running this action. Then its result is
     // this one's too. The first receipt stays, so that everyone sees one result.
+    // Never wait for this lock during a turn: whoever holds it may wait for one.
+    job.endTurn(io);
     const lock_file = try lockCache(io, allocator, &key);
     defer lock_file.close(io);
     // What this repository published before counts only here: elsewhere the user
@@ -1818,6 +1820,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         try job.prebuilt.explain(io, log, task.package.?, task.name, task.from[0], publisher);
         return error.NotCompiled;
     }
+    try job.takeTurn(io);
     if (task.from.len > 0 and !task.configures()) try job.compiling(io, task);
 
     // A miss gets fresh scratch space, including after an interruption.
@@ -2344,6 +2347,8 @@ pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, ta
 pub const Options = struct {
     /// How many actions run at once.
     jobs: usize,
+    /// How many downloads run at once, and how many more actions than `jobs` can
+    /// wait for the cache server.
     downloads: usize,
     /// Start nothing more after a failure.
     fail_fast: bool = false,
@@ -2383,6 +2388,8 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         job.locking = options.locking;
         job.group = group;
         job.prebuilt = &published;
+        job.turns = &scheduler.turns;
+        job.fail_fast = options.fail_fast;
         job.notices = &scheduler.workers.queue;
         if (report != null) job.messages = &scheduler.workers.queue;
     }
@@ -2775,6 +2782,12 @@ pub const Scheduler = struct {
     /// Tasks that share a limit. Downloads wait for the network and actions for
     /// the CPU, so neither takes the other's place.
     const Lane = struct { jobs: []Job, ready: std.ArrayList(usize) = .empty, head: usize = 0 };
+    /// Which actions may use the CPU. One that waits for a cache lets another in.
+    const Turns = struct {
+        free: std.Io.Semaphore,
+        /// Set after a failure if nothing more may start.
+        stopped: std.atomic.Value(bool) = .init(false),
+    };
     io: std.Io,
     allocator: std.mem.Allocator,
     log: *std.Io.Writer,
@@ -2791,6 +2804,7 @@ pub const Scheduler = struct {
     jobs: []Job,
     actions: Lane,
     downloads: Lane,
+    turns: Turns,
     batches: std.ArrayList(*download.Batch) = .empty,
     /// The place in `downloads.ready` of the last batch's first item.
     batch_start: usize = 0,
@@ -2803,7 +2817,7 @@ pub const Scheduler = struct {
         @memset(results, null);
         const nodes = try a.alloc(Node, capacity);
         @memset(nodes, .{});
-        const actions = @min(capacity, options.jobs);
+        const actions = @min(capacity, options.jobs + if (prebuilt.server.len > 0) options.downloads else 0);
         const jobs = try a.alloc(Job, actions + @min(capacity, options.downloads));
         @memset(jobs, .{});
         return .{
@@ -2820,6 +2834,7 @@ pub const Scheduler = struct {
             .jobs = jobs,
             .actions = .{ .jobs = jobs[0..actions] },
             .downloads = .{ .jobs = jobs[actions..] },
+            .turns = .{ .free = .{ .permits = options.jobs } },
             .workers = .init(io, try a.alloc(Message, jobs.len)),
         };
     }
@@ -3088,6 +3103,7 @@ pub const Scheduler = struct {
         try self.log.writeAll(job.output.written());
         try self.log.flush();
         const built = job.result catch |err| {
+            if (err == error.NotStarted) return null;
             try self.fail(tasks, job.index, err, job.logs);
             return null;
         };
@@ -3181,6 +3197,9 @@ pub const Job = struct {
     /// Takes what the user must see at once, with events or without.
     notices: *std.Io.Queue(Scheduler.Message) = undefined,
     prebuilt: *prebuilt.Session = undefined,
+    turns: *Scheduler.Turns = undefined,
+    has_turn: bool = false,
+    fail_fast: bool = false,
     begun: ?std.Io.Timestamp = null,
     duration_ms: u64 = 0,
     bytes: ?u64 = null,
@@ -3191,6 +3210,19 @@ pub const Job = struct {
         job.begun = .now(io, .awake);
         job.stats.misses += 1;
         if (job.messages) |queue| queue.putOneUncancelable(io, .{ .started = @intCast(job.index) }) catch {};
+    }
+
+    /// Waits until this action may use the CPU.
+    fn takeTurn(job: *Job, io: std.Io) error{NotStarted}!void {
+        job.turns.free.waitUncancelable(io);
+        job.has_turn = true;
+        if (job.turns.stopped.load(.acquire)) return error.NotStarted;
+    }
+
+    fn endTurn(job: *Job, io: std.Io) void {
+        if (!job.has_turn) return;
+        job.has_turn = false;
+        job.turns.free.post(io);
     }
 
     /// Names other people's code before a tool compiles it.
@@ -3228,8 +3260,13 @@ pub const Job = struct {
         job.output = .init(a);
         job.result = if (task.fetch) |source|
             runFetch(io, a, &job.output.writer, job, task.name, source)
-        else
-            runAction(io, a, &job.output.writer, job, tasks, deps, results, task, task.action.?);
+        else if (job.takeTurn(io))
+            runAction(io, a, &job.output.writer, job, tasks, deps, results, task, task.action.?)
+        else |err|
+            err;
+        // Before the turn ends, so that a waiting action sees it.
+        if (job.fail_fast) if (job.result) |_| {} else |_| job.turns.stopped.store(true, .release);
+        job.endTurn(io);
         return job;
     }
 

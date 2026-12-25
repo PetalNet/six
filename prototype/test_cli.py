@@ -2051,8 +2051,9 @@ fi
                 log = self.cli('build', cwd=self.workspace('across', many('across')), env=env)
                 self.assertEqual(len(ran(log)), 12)
 
-    def cache_server(self):
-        """A server that keeps results, whose archives `broken` can damage."""
+    def cache_server(self, wait=lambda: None):
+        """A server that keeps results, whose archives `broken` can damage. It
+        answers a request for one after `wait`."""
         kept, seen, broken = {}, [], []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -2064,6 +2065,7 @@ fi
 
             def do_GET(self):
                 seen.append(('GET', self.path))
+                wait()
                 found = kept.get(self.path)
                 self.answer(200 if found else 404, broken[0](found) if found and broken else found or b'')
 
@@ -2168,6 +2170,21 @@ fi
         for wrong in ('https://127.0.0.1:1', 'http://example.com:80', 'http://127.0.0.1:0/', 'http://127.0.0.1:1/a?b', 'http://127.0.0.1:80@example.com/'):
             log = self.cli('build', cwd=first, env=dict(os.environ, SIX_CACHE_SERVER=wrong), code=1)
             self.assertIn('InvalidCacheServer', log)
+
+    def test_cache_server_waits(self):
+        # Four actions ask before the server answers any, though one runs at a time.
+        together = threading.Barrier(4)
+        url, *_ = self.cache_server(lambda: together.wait(60))
+        repo = self.workspace('repo', [(f'//t{i}', 'runtime', f'echo {i} > text{i}; sleep 0.2; exit 1', [f'Build.output("text{i}", "text{i}")']) for i in range(4)])
+        env = dict(os.environ, SIX_CACHE_SERVER=url, SIX_JOBS='1', SIX_DOWNLOADS='3')
+        events = [json.loads(line) for line in self.cli('build', '--json', cwd=repo, env=env, code=1, brief=True).splitlines() if line.startswith('{')]
+        self.assertFalse(together.broken)
+        self.assertEqual([e['event'] for e in events if e['event'] in ('started', 'finished')], ['started', 'finished'] * 4)
+        # Those that wait for their turn do not start after a failure.
+        log = self.cli('build', '--fail-fast', cwd=repo, env=env, code=1)
+        self.assertFalse(together.broken)
+        self.assertEqual(log.count('building //t'), 1, log)
+        self.assertIn('3 more did not start', log)
 
     def test_result_link(self):
         text, mark = 'Build.output("text", "text")', 'Build.output("mark", "mark")'

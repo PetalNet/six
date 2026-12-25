@@ -746,7 +746,7 @@ const Record = struct { version: u32 = 1, key: Str, outputs: []const engine.Stor
 const max_unpacked = 16 * 1024 * 1024 * 1024;
 
 /// The server's URL, or empty if there is none. `openServer` sets it.
-var server: Str = "";
+pub var server: Str = "";
 
 pub fn openServer(a: Allocator, env: std.process.Environ) !void {
     const url = env.getAlloc(a, "SIX_CACHE_SERVER") catch |err| switch (err) {
