@@ -517,6 +517,11 @@ cross_env = |target| if (target == Host) [] else [
 manifests : Placed -> List(Build.Input)
 manifests = |{ root, directory, sources, .. }| ["Cargo.toml", "Cargo.lock"].map(|file| under(directory, file)).concat(sources).map(|path| Build.source(under(root, path), path))
 
+## Cargo plans from the manifests and from which files there are, so an edit to
+## code leaves a plan, and all that follows from it, as it was.
+outlines : Placed -> List(Build.Input)
+outlines = |{ root, directory, sources, .. }| ["Cargo.toml", "Cargo.lock"].map(|file| under(directory, file)).map(|path| Build.source(under(root, path), path)).concat(sources.map(|path| Build.outline(under(root, path), path, ["Cargo.toml", "Cargo.lock", ".cargo"])))
+
 command = |root, sources, inputs, args, outputs, extra_env| Run({
 	toolchain,
 	argv: [cargo].concat(args),
@@ -603,7 +608,7 @@ plan_action = |workspace, verb, selection, pins| Capture({
 	argv: vendoring(workspace.directory, cargo_command(workspace, verb.concat(["--unit-graph", "-Zunstable-options"]), selection, pins)),
 	# The toolchain is pinned, so its unstable plan format is too.
 	env: cargo_env.append({ name: "RUSTC_BOOTSTRAP", value: "1" }),
-	inputs: manifests(workspace).concat(vendored(pins)),
+	inputs: outlines(workspace).concat(vendored(pins)),
 	output: "units.json",
 })
 
@@ -630,7 +635,7 @@ lint_levels = |workspace| Build.read_source(lockfile(workspace), locked).and_the
 				{ name: "CARGO_TARGET_DIR", value: "/tmp/target" },
 				{ name: "RUSTC_WRAPPER", value: Build.input_path(".six/rustc") },
 			]),
-			inputs: manifests(workspace).concat(vendored(pins)).append(Build.text(recorder, ".six/rustc")),
+			inputs: outlines(workspace).concat(vendored(pins)).append(Build.text(recorder, ".six/rustc")),
 			outputs: [Build.output("levels", "levels")],
 		}),
 	),
@@ -689,7 +694,7 @@ metadata_action = |workspace, pins| Capture({
 	toolchain,
 	argv: vendoring(workspace.directory, [cargo, "metadata", "--format-version", "1", "--offline", "--locked"].concat(if (pins.is_empty()) [] else replace_registry)),
 	env: cargo_env,
-	inputs: manifests(workspace).concat(vendored(pins)),
+	inputs: outlines(workspace).concat(vendored(pins)),
 	output: "metadata.json",
 })
 

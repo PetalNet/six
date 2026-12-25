@@ -54,6 +54,33 @@ pub const Input = struct {
     /// the tree itself, so it lands inside a copied source directory, such as
     /// a member's generated `src/typegen.d.ts`. Its files shadow copied ones.
     overlay: bool = false,
+    /// Names that keep the bytes of the files in a source directory: of a file
+    /// itself, or of a directory above it. Every other file is empty, and
+    /// counts toward the key by its path alone, for a tool that only asks which
+    /// files there are.
+    keep: ?[]const []const u8 = null,
+
+    /// Leaves an unused `keep` out, so it is not part of other actions' keys.
+    pub fn jsonStringify(self: Input, w: anytype) !void {
+        try w.beginObject();
+        inline for (@typeInfo(Input).@"struct".field_names) |field| {
+            if (!std.mem.eql(u8, field, "keep") or self.keep != null) {
+                try w.objectField(field);
+                try w.write(@field(self, field));
+            }
+        }
+        try w.endObject();
+    }
+
+    /// Whether the file at `path` of this directory has its own bytes.
+    fn keeps(self: Input, path: []const u8) bool {
+        const names = self.keep orelse return true;
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| for (names) |name| {
+            if (std.mem.eql(u8, part, name)) return true;
+        };
+        return false;
+    }
 };
 pub const Output = struct {
     name: []const u8,
@@ -1695,6 +1722,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             if (!input.overlay and !previous.overlay and std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
         }
         for (input.exclude) |skip| try checkPath(skip);
+        if (input.keep != null and input.source == null) return error.InvalidInput;
         if (input.script) |bytes| {
             if (input.source != null or input.producer != null or input.digest != null) return error.InvalidInput;
             const tree = Tree{ .directory = false, .files = try allocator.dupe(Tree.File, &.{.{ .path = "", .executable = true }}) };
@@ -1758,6 +1786,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             }
             hashBytes(&hash, file.path);
             hashBytes(&hash, if (file.executable) "x" else "-");
+            // The names it keeps are in the key above, so they settle this.
+            if (tree.directory and !input.keeps(file.path)) {
+                blob.* = "";
+                continue;
+            }
             const from = try tree.join(allocator, path, file);
             if (stored[i] != null) {
                 blob.* = "";
@@ -2816,6 +2849,8 @@ const Graph = struct {
                     try deps.append(self.a, project_plan);
                 } else {
                     input.producer = project_files;
+                    // These files never change, so hiding their bytes gains nothing.
+                    input.keep = null;
                     input.output = try std.mem.join(self.a, "/", if (project.directory.len > 0) &.{ "source", project.directory, source } else &.{ "source", source });
                 }
             }

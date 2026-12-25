@@ -78,6 +78,10 @@ fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
                 const source = input.payload_source();
                 break :blk .{ .source = try copyString(source.source), .path = try copyString(source.path), .exclude = try copyStrings(source.exclude) };
             },
+            .Outline => blk: {
+                const outline = input.payload_outline();
+                break :blk .{ .source = try copyString(outline.source), .path = try copyString(outline.path), .keep = try copyStrings(outline.keep) };
+            },
             .Text => blk: {
                 const text = input.payload_text();
                 break :blk .{ .script = try copyString(text.text), .path = try copyString(text.path) };

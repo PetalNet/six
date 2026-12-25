@@ -2693,10 +2693,10 @@ fi
         shutil.rmtree(self.shared / 'sources')
         self.assertIn('SourceFetchFailed', self.cli('build', 'crates', env=offline, code=1))
 
-        # An unselected crate changes Cargo's input but not its plan.
+        # Cargo plans from manifests and file names, so the code of an unselected crate changes nothing.
         casual = self.work / 'examples/cargo/casual/src/lib.rs'
         casual.write_text(casual.read_text().replace('Hey', 'Hiya'))
-        self.assertEqual(sorted(re.findall('building (//.*?) ', self.cli('build', 'crates'))), ['//cargo:app:metadata', '//cargo:app:plan'])
+        self.assertNotIn('building //', self.cli('build', 'crates'))
 
         # The discovered dependency decides what runs; the shared crate stays cached.
         manifest, locked = app.read_text(), lock.read_text()
@@ -3134,6 +3134,8 @@ fi
         log = self.cli('build', 'test', code=1)
         self.assertIn('test/test/file/run', ran(log))
         self.assertNotIn('building //cargo:cases@', log)
+        # Cargo plans from manifests and file names, so not again for this.
+        self.assertNotIn('building //sum:', log)
         self.assertIn('assertion `left == right` failed', log)
         (root / 'tests/file.txt').write_text('42')
 
@@ -3491,6 +3493,46 @@ fi
         # An overlay must not write through a link on the host.
         self.assertIn('NonRegularFile', self.cli('build', 'escape', code=1))
         self.assertEqual((self.work / 'src/f1').read_text(), 'stale')
+
+    def test_outlines(self):
+        # An outline has every file, and the bytes of those that it keeps.
+        src = self.work / 'src'
+        files = {'Cargo.toml': 'manifest', 'main.rs': 'code', 'sub/Cargo.toml': 'inner', 'sub/lib.rs': 'more', 'sub/.cargo/config.toml': 'config'}
+        for path, text in files.items():
+            (src / path).parent.mkdir(parents=True, exist_ok=True)
+            (src / path).write_text(text)
+        (src / 'link').symlink_to('main.rs')
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            plan : Plan
+            plan = { outputs: [Build.task("//list", "list", Capture({
+                toolchain: "node.lock",
+                argv: ["/bin/sh", "-ec", "cd src; for file in \\$(find . -type f | sort); do echo \\"\\$file=\\$(cat \\$file)\\"; done; readlink link"],
+                env: [{ name: "PATH", value: "/bin:/usr/bin" }],
+                inputs: [Build.outline("src", "src", ["Cargo.toml", ".cargo"])],
+                output: "text",
+            }))] }
+            """))
+
+        def listed():
+            log = self.cli('build', 'list')
+            return 'building //list' in log, (self.work / 'result/text').read_text().split()
+
+        kept = ['./Cargo.toml=manifest', './main.rs=', './sub/.cargo/config.toml=config', './sub/Cargo.toml=inner', './sub/lib.rs=', 'main.rs']
+        self.assertEqual(listed(), (True, kept))
+        for path in ('main.rs', 'sub/lib.rs'):
+            (src / path).write_text('edited')
+        self.assertEqual(listed(), (False, kept))
+        (src / 'sub/Cargo.toml').write_text('other')
+        kept[3] = './sub/Cargo.toml=other'
+        self.assertEqual(listed(), (True, kept))
+        (src / 'sub/new.rs').write_text('new')
+        kept.insert(5, './sub/new.rs=')
+        self.assertEqual(listed(), (True, kept))
 
     def test_source_links(self):
         # A source's links reach the sandbox as links. Nothing on the host follows one.
@@ -4772,6 +4814,7 @@ exec {shutil.which('bwrap')} "$@"
                     Source({ path, .. }) => path
                     Artifact({ path, .. }) => path
                     Text({ path, .. }) => path
+                    Outline({ path, .. }) => path
                 })),
                 env: [],
                 inputs,

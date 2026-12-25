@@ -30,6 +30,10 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		## `exclude` lists paths inside a directory that the action must not see.
 		Source({ source : Str, path : Str, exclude : List(Str) }),
 
+		## A directory with every file empty, except those that `keep` names and
+		## those beneath a directory that it names.
+		Outline({ source : Str, path : Str, keep : List(Str) }),
+
 		## `overlay` places each file of an output directory among the files that
 		## other inputs put at `path`.
 		Artifact({ producer : Str, output : Str, path : Str, overlay : Bool }),
@@ -172,6 +176,14 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	## A directory without the paths in `exclude`, which are relative to it.
 	source_without : Str, Str, List(Str) -> Input
 	source_without = |src, path, exclude| Source({ source: src, path, exclude })
+
+	## A directory for a tool that only asks which files there are. Each file is
+	## empty unless `keep` has its name or that of a directory above it, as in
+	## `["Cargo.toml", ".cargo"]`. Editing the others does not repeat the action.
+	## A package from another project gets the directory whole, since its files
+	## do not change.
+	outline : Str, Str, List(Str) -> Input
+	outline = |src, path, keep| Outline({ source: src, path, keep })
 
 	## Puts a task's output at `path`, or a file or directory inside it, such as
 	## `source/src`. Editing what else is there does not repeat the action.
