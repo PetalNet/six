@@ -216,8 +216,9 @@ assemble() (
   # one's files, so they join the toolchain one at a time, in the lock's order.
   local pids=() names=() archive i
   while read -r checksum url || [[ -n $checksum ]]; do
-    # A lock of one empty line pins nothing, and its actions see only their inputs.
-    [[ -n $checksum ]] || continue
+    # A lock of one empty line, or of a comment such as `# root inputs`, pins
+    # nothing, and its actions see only their inputs.
+    [[ -n $checksum && $checksum != '#'* ]] || continue
     [[ $checksum =~ ^[0-9a-f]{64}$ && $url == https://* ]] || exit 1
     archive=$staging/archive.${#pids[@]}
     (fetch "$checksum" "$url" && sandboxed inflate "${url##*/}") &

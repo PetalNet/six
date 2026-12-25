@@ -974,6 +974,29 @@ class Six(unittest.TestCase):
         built, = (self.shared / 'store').glob('*/hex0')
         self.assertEqual(len(built.read_bytes()), 181)
         self.assertEqual(built.read_bytes(), seed.read_bytes())
+        # With the inputs as the root, a tool is at the path that it was built for
+        # and the action starts in `/`. Six keeps `/tmp` for itself.
+        (example / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import Stage0
+            import pf.Build
+            import pf.Plan
+
+            sum = |name, path| Build.task("//${name}", name, Capture({
+                toolchain: Build.inputs_as_root,
+                argv: ["/usr/bin/sha256sum", "etc/words"],
+                env: [],
+                inputs: [Stage0.file("x86/bin/sha256sum", "usr/bin/sha256sum"), Build.text("six\\n", "etc/words"), Build.text("", path)],
+                output: name,
+            }))
+
+            plan : Plan
+            plan = { outputs: Stage0.builds.concat([sum("rooted", "usr/share/empty"), sum("hidden", "tmp/empty")]) }
+            """))
+        self.cli('build', 'rooted', cwd=example)
+        self.assertEqual((example / 'result/rooted').read_text(), f"{hashlib.sha256(b'six' + bytes([10])).hexdigest()}  etc/words\n")
+        self.assertIn('InvalidPath', self.cli('build', 'hidden', cwd=example, code=1))
 
     def test_job_limit(self):
         for value in ['0', '257', 'auto']:

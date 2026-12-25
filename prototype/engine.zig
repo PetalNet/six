@@ -1098,6 +1098,11 @@ pub fn lockHost(text: []const u8) !?Platform {
     };
 }
 
+/// A lock that pins nothing, and whose actions see their inputs as the root of
+/// the sandbox in place of `/tmp/work`. A tool that an earlier action built
+/// then finds its files at the paths that it was built for, such as `/usr/lib`.
+pub const inputs_root = "# root inputs\n";
+
 pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) !?Platform {
     try checkPath(lock);
     return lockHost(try std.Io.Dir.cwd().readFileAlloc(io, lock, allocator, .limited(2048)));
@@ -1653,6 +1658,15 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         return error.ToolchainNeedsLinuxHost;
     }
     const expected = if (lock_host) |platform| @tagName(platform) else native;
+    const rooted = std.mem.eql(u8, toolchain, inputs_root);
+    // WSL's script binds the toolchain as the root.
+    if (rooted and windows) return error.UnsupportedPlatform;
+    // Where the sandbox has the inputs.
+    const top: []const u8 = if (rooted) "" else "/tmp/work";
+    // Six mounts these itself, over anything that an input put there.
+    if (rooted) for (action.inputs) |input| inline for (.{ "proc", "dev", "tmp" }) |taken| {
+        if (std.mem.eql(u8, input.path, taken) or nested(taken, input.path)) return error.InvalidPath;
+    };
     if (lock_host != null and lock_host != default_target) return error.ToolchainNeedsWindowsHost;
     if (!std.mem.eql(u8, task.host, expected)) return error.UnsupportedPlatform;
     // A hit still counts as a use of the toolchain, which keeps it from cleanup.
@@ -1955,7 +1969,8 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             "six",                            rootfs, try bindPath(allocator, args_path), try std.fmt.allocPrint(allocator, "{s}.inputs", .{try bindPath(allocator, work)}), try std.fmt.allocPrint(allocator, "/tmp/six-{s}", .{key}),
         });
     } else {
-        try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", rootfs, "/" });
+        try command.appendSlice(allocator, &.{ "bwrap", "--die-with-parent", "--unshare-all" });
+        if (!rooted) try command.appendSlice(allocator, &.{ "--ro-bind", rootfs, "/" });
     }
     const options_start = command.items.len;
     // Tools can record who built and where, so that is the same on every machine.
@@ -2006,11 +2021,9 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             try materialize(io, place, input);
         }
     }
-    try command.appendSlice(allocator, &.{
-        "--proc",    "/proc", "--dev",  "/dev",
-        "--tmpfs",   "/tmp",  "--bind", if (windows) try std.fmt.allocPrint(allocator, "{s}/work", .{skeleton}) else skeleton,
-        "/tmp/work",
-    });
+    if (rooted) try command.appendSlice(allocator, &.{ "--bind", skeleton, "/" });
+    try command.appendSlice(allocator, &.{ "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp" });
+    if (!rooted) try command.appendSlice(allocator, &.{ "--bind", if (windows) try std.fmt.allocPrint(allocator, "{s}/work", .{skeleton}) else skeleton, "/tmp/work" });
     // Mount outer directories before the inputs inside them.
     const order = try allocator.alloc(usize, action.inputs.len);
     for (order, 0..) |*slot, i| slot.* = i;
@@ -2026,7 +2039,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         if (input.overlay != pass) continue;
         const entry = trees[i];
         const blobs = contents[i];
-        const destination = try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{input.path});
+        const destination = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ top, input.path });
         if (placed[i]) if (containers[i]) |j| {
             // Inside a copied tree: on Linux, write it into that tree's copy.
             if (!windows) {
@@ -2099,7 +2112,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
                 continue;
             }
             // Never write through a link that another input placed there.
-            const place = try hostPlace(allocator, action.inputs, trees, snapshots, inside["/tmp/work/".len..]);
+            const place = try hostPlace(allocator, action.inputs, trees, snapshots, inside[top.len + 1 ..]);
             if (statEntry(io, place)) |stat| {
                 if (stat.kind == .directory) return error.OverlappingInputPath;
                 try cwd.deleteFile(io, place);
@@ -2136,14 +2149,14 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             try tarEntry(skeleton_tar, '5', out, "", 0o755, "");
             try archived.print(allocator, "{d} {s}\n", .{ i, try bindPath(allocator, host) });
             try cwd.createDirPath(io, std.fs.path.dirnamePosix(host).?);
-            try command.appendSlice(allocator, &.{ "--bind", try std.fmt.allocPrint(allocator, "{s}/{s}", .{ skeleton, out }), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
+            try command.appendSlice(allocator, &.{ "--bind", try std.fmt.allocPrint(allocator, "{s}/{s}", .{ skeleton, out }), try std.fmt.allocPrint(allocator, "{s}/{s}", .{ top, dir }) });
             continue;
         }
         try cwd.createDirPath(io, host);
-        try command.appendSlice(allocator, &.{ "--bind", try bindPath(allocator, host), try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{dir}) });
+        try command.appendSlice(allocator, &.{ "--bind", try bindPath(allocator, host), try std.fmt.allocPrint(allocator, "{s}/{s}", .{ top, dir }) });
     };
     if (action.directory) |directory| try checkPath(directory);
-    const start = if (action.directory) |directory| try std.fmt.allocPrint(allocator, "/tmp/work/{s}", .{directory}) else "/tmp/work";
+    const start = if (action.directory) |directory| try std.fmt.allocPrint(allocator, "{s}/{s}", .{ top, directory }) else if (rooted) "/" else top;
     try command.appendSlice(allocator, &.{
         "--bind", try bindPath(allocator, work), "/tmp/out", "--chdir", start, "--clearenv",
     });

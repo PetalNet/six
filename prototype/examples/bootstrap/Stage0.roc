@@ -51,6 +51,28 @@ Stage0 := [].{
 			outputs: [Build.output(output, output)],
 		}),
 	)
+
+	## Unpacks the `.tar.bz2` that `archive` fetched as a file, with `unbz2` and
+	## `untar`. Six unpacks only `.tar.gz`. The output `source` has the
+	## archive's entries.
+	unpack : { name : Str, group : Str, archive : Build.Built } -> Build(Build.Built)
+	unpack = |{ name, group, archive }| Build.task(
+		name,
+		group,
+		Run({
+			toolchain: Build.no_toolchain,
+			argv: ["./bin/kaem", "--verbose", "--strict", "--file", "unpack.kaem"],
+			env: [{ name: "PATH", value: "/tmp/work/bin" }],
+			inputs: [
+				Stage0.file("x86/bin/kaem", "bin/kaem"),
+				Stage0.file("x86/bin/unbz2", "bin/unbz2"),
+				Stage0.file("x86/bin/untar", "bin/untar"),
+				Build.artifact(archive, "source", "archive.tar.bz2"),
+				Build.text("unbz2 --file archive.tar.bz2 --output archive.tar\ncd source\nuntar --file ../archive.tar\n", "unpack.kaem"),
+			],
+			outputs: [Build.mounted("source", "source")],
+		}),
+	)
 }
 
 ## The repositories that stage0-posix 1.9.1 holds as submodules, by where they

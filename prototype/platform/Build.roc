@@ -215,6 +215,14 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	no_toolchain : Str
 	no_toolchain = "\n"
 
+	## Like `no_toolchain`, but the inputs are the root of the sandbox instead of
+	## `/tmp/work`: the input `usr/bin/cc` is the program `/usr/bin/cc`, and the
+	## action starts in `/`. This is for tools that look for their files at fixed
+	## paths, as a compiler that an earlier action built does for its libraries.
+	## No input can be in `proc`, `dev` or `tmp`.
+	inputs_as_root : Str
+	inputs_as_root = "# root inputs\n"
+
 	input_path : Str -> Str
 	input_path = |path| "/tmp/work/${path}"
 	output_path : Str -> Str

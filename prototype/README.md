@@ -1333,7 +1333,11 @@ A task's `toolchain` can also be the text of a lock, which is what
 so the program that they start is one of those, and needs no loader.
 [examples/bootstrap](examples/bootstrap) starts that way from a seed of 181 bytes, and
 builds the first C compilers of Guix's full-source bootstrap, one sandboxed action for
-each command.
+each command. `Build.inputs_as_root` also pins nothing, and makes the inputs the root of
+the sandbox in place of `/tmp/work`: the input `usr/bin/cc` is the program
+`/usr/bin/cc`, and the action starts in `/`. That is for a tool that looks for its
+files at fixed paths, as a compiler that an earlier action built does. No input can
+be in `proc`, `dev` or `tmp`, and Windows has no such actions.
 
 The same plan runs on ARM64 Linux, where `NAME.lock` means its ARM64 sibling
 `NAME-aarch64.lock`. Six carries siblings for `bootstrap.lock`, `node.lock` and
