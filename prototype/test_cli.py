@@ -880,6 +880,39 @@ class Six(unittest.TestCase):
         lost = env | {'CURL_CA_BUNDLE': '/dev/null'}
         self.assertEqual(made(self.cli('build', env=lost), 'app@1.0.0', self.work), original)
 
+    def test_package_repository(self):
+        # A repository of other people's packages builds Lua by itself, and for a
+        # plan elsewhere that names it by commit. Lua's own has no files for Six.
+        self.reuse_libc()
+        example = self.work / 'packages-repository'
+        shutil.copytree(ROOT / 'examples/packages', example, ignore=shutil.ignore_patterns('.out', 'result'))
+        reader = self.work / 'reader'
+        reader.mkdir()
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:gz') as tar:
+            for path in example.iterdir():
+                tar.add(path, f'packages-COMMIT/{path.name}')
+        _, env, origin, _ = self.https({'/packages/tar.gz/COMMIT': data.getvalue()})
+        # The packages come from this test's server, and Lua from GitHub.
+        with open(env['CURL_CA_BUNDLE'], 'a') as bundle:
+            bundle.write(Path('/etc/ssl/certs/ca-certificates.crt').read_text())
+        (reader / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Package
+            import pf.Plan
+
+            lua = Package.use({ from: Archive("others", "ORIGIN/packages/tar.gz/COMMIT"), name: "lua", origins: ["https://codeload.github.com"] })
+
+            plan : Plan
+            plan = { outputs: [lua] }
+            """).replace('ORIGIN', origin))
+        self.cli('lock', cwd=reader, env=env)
+        for repo in (example, reader):
+            self.cli('build', cwd=repo, env=env)
+            self.assertEqual(subprocess.check_output([repo / 'result/lua', '-e', 'print(_VERSION, 7 // 2)'], text=True), 'Lua 5.4\t3\n')
+            self.assertNotIn('building //', self.cli('build', cwd=repo, env=env))
+
     def test_job_limit(self):
         for value in ['0', '257', 'auto']:
             self.assertIn('InvalidJobLimit', self.cli('build', env=dict(os.environ, SIX_JOBS=value), code=1))

@@ -691,10 +691,27 @@ program = library.and_then(|built| Zig.executable({
 }))
 ```
 
+`Zig.c_program` compiles and links a C program with `zig cc`. `files` are the ones to
+compile, and `inputs` has them and what they include:
+
+```roc
+tool = Zig.c_program({
+	name: "//app:tool",
+	group: "app",
+	files: ["src/main.c"],
+	inputs: [Build.source("src", "src")],
+	flags: ["-DNDEBUG", "-lm"],
+	output: "tool",
+})
+```
+
+If the code is someone else's, `from` takes the URLs it comes from, so that Six says so
+before it compiles it. The [Lua package](examples/packages/Lua.roc) does that.
+
 Zig compiles its C library for each target that a program links it for, which takes
-half a minute or more. So that is a task of its own, which every `Zig.executable` with
-`c` in `system` shares. `Zig.with_libc` does the same for an action of yours that runs
-`zig cc`, given the flags that choose the library:
+half a minute or more. So that is a task of its own, which every `Zig.c_program`, and
+every `Zig.executable` with `c` in `system`, shares. `Zig.with_libc` does the same for an
+action of yours that runs `zig cc`, given the flags that choose the library:
 
 ```roc
 program = Zig.with_libc(
@@ -1020,6 +1037,8 @@ others.
 
 A project need not hold its packages' own files. Its builds can download other
 people's releases, for software that has no plan of its own.
+[examples/packages](examples/packages) is such a project, and builds Lua from its GitHub
+repository.
 
 The library keeps four things apart:
 

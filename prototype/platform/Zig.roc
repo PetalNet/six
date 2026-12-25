@@ -92,6 +92,46 @@ Zig := [].{
 		),
 	)
 
+	## A C program that `Zig.c_program` compiles.
+	C := {
+		name : Str,
+		group : Str,
+
+		## The C files to compile, each of them among `inputs`.
+		files : List(Str),
+		inputs : List(Build.Input),
+
+		## More flags of `zig cc`, such as `-DNDEBUG`, `-Iinclude` or `-lm`. They
+		## come after `-O2`, so `-Os` replaces it.
+		flags : List(Str) ?? [],
+
+		## Where other people's code among `inputs` comes from, as in `Build.from`.
+		from : List(Str) ?? [],
+
+		## The program's file, and the name of the task's output.
+		output : Str,
+	}
+
+	## Compiles and links a C program.
+	c_program : C -> Build(Build.Built)
+	c_program = |{ name, group, files, inputs, flags, from, output }| Build.targeted.and_then(
+		|target| {
+			for_target = ["-target", Zig.triple(target)]
+			action = Run({
+				toolchain,
+				argv: [zig, "cc"].concat(for_target).append("-O2").concat(flags).concat(files).concat(["-o", Build.output_path(output)]),
+				env,
+				inputs,
+				outputs: [Build.output(output, output)],
+			})
+			choosing = ["-s", "-Os", "-pie", "-shared", "-lc++"].keep_if(|flag| flags.contains(flag))
+
+			# Only this task compiles the code in `from`, and not the one for the C
+			# library, which other programs share.
+			Zig.with_libc(action, for_target.concat(choosing)).and_then(|linking| Build.task(name, group, linking).from(from))
+		},
+	)
+
 	## Lets an action's command, such as `/zig cc`, link the C library that Zig
 	## supplies without compiling it first, which takes half a minute. One task does
 	## that for every action with the same toolchain and `flags`.
