@@ -91,7 +91,13 @@ pub const Live = struct {
         const fallback: Size = .{ .cols = 80, .rows = 24 };
         if (@import("builtin").os.tag == .windows) return fallback;
         var window: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
-        const answer = self.io.operate(.{ .device_io_control = .{ .file = self.file, .code = std.posix.T.IOCGWINSZ, .arg = &window } }) catch return fallback;
+        const answer = self.io.operate(.{ .device_io_control = .{ .file = self.file, .code = std.posix.T.IOCGWINSZ, .arg = &window } }) catch |err| switch (err) {
+            // `tick` has yet to see that it must stop.
+            error.Canceled => {
+                self.io.recancel();
+                return fallback;
+            },
+        };
         if (answer.device_io_control < 0 or window.row == 0 or window.col == 0) return fallback;
         return .{ .cols = window.col, .rows = window.row };
     }
