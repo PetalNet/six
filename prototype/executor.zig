@@ -719,8 +719,9 @@ fn lockWorkspace(io: std.Io) !?std.Io.File {
     };
     try std.Io.Dir.cwd().createDirPath(io, ".out");
     if (windows) {
-        // OPEN_ALWAYS with no sharing: closing the handle releases the lock.
-        const lock_handle = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral(lock_path), 0x40000000, 0, null, 4, 0, null);
+        // OPEN_ALWAYS, for writing, while others may only read: `refuseLinks` does.
+        // Closing the handle releases the lock.
+        const lock_handle = CreateFileW(std.unicode.utf8ToUtf16LeStringLiteral(lock_path), 0x40000000, 1, null, 4, 0, null);
         if (lock_handle == std.os.windows.INVALID_HANDLE_VALUE) {
             if (std.os.windows.GetLastError() == .SHARING_VIOLATION) return null;
             return error.WorkspaceLockFailed;
