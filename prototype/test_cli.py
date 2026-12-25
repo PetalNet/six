@@ -568,6 +568,7 @@ class Six(unittest.TestCase):
         return attest
 
     def test_prebuilt_results(self):
+        self.share_results()
         attest = self.authority()
         platform = 'linux-x86_64'
         # A registry like GHCR: it wants a token, and sends blobs from another host,
@@ -714,8 +715,6 @@ class Six(unittest.TestCase):
         wrapper.write_text(f'#!/bin/bash\n[[ "$*" != *--hostname* ]] || exit 1\nexec {shutil.which("bwrap")} "$@"\n')
         wrapper.chmod(0o755)
         self.assertIn('HostNameNotFixed', self.cli('export', 'layout', code=1, env=by_them | {'PATH': f'{wrapper.parent}:{os.environ["PATH"]}'}, cwd=theirs))
-        if not self.names_host():
-            self.skipTest('this machine cannot export results, so only what needs none was checked')
         self.assertIn('has no public results yet', self.cli('export', 'layout', env=by_them, cwd=theirs))
         log = self.cli('build', env=by_them, cwd=theirs)
         original = made(log, 'app@1.0.0', theirs)
@@ -2127,6 +2126,7 @@ fi
         return f'http://127.0.0.1:{server.server_port}/s3cret', server, kept, seen, broken
 
     def test_cache_server(self):
+        self.share_results()
         url, server, kept, seen, broken = self.cache_server()
         ran = lambda log: re.findall(r'^building (\S+)', log, re.M)
         tasks = [('//make', 'runtime', 'cat /proc/sys/kernel/random/uuid > text; echo run > tool; chmod +x tool; mkdir -p tree/d; echo x > tree/d/x; ln -s d/x tree/link',
@@ -2213,6 +2213,7 @@ fi
             self.assertIn('InvalidCacheServer', log)
 
     def test_cache_server_on_demand(self):
+        self.share_results()
         # Large files come only once a tool or `result` needs them.
         data = random.Random(1).randbytes(200_000)
         files = {'/data': data}
@@ -2413,6 +2414,27 @@ fi
     def names_host(self):
         # Docker's default system call filter lets no sandbox set its host name.
         return subprocess.run(['bwrap', '--unshare-all', '--ro-bind', '/', '/', '--hostname', 'localhost', 'true'], stderr=subprocess.DEVNULL).returncode == 0
+
+    def share_results(self):
+        """Lets Six share results on a machine where it otherwise would not, since
+        its actions see the host name. Call this before copying `os.environ`, and
+        only if no action looks at the name."""
+        if self.names_host():
+            return
+        wrapper = self.work / 'sharing/bwrap'
+        wrapper.parent.mkdir()
+        wrapper.write_text(textwrap.dedent(f"""\
+            #!/bin/bash
+            args=()
+            while (( $# )); do
+              if [[ $1 == --hostname ]]; then shift 2; else args+=("$1"); shift; fi
+            done
+            exec {shutil.which('bwrap')} "${{args[@]}}"
+            """))
+        wrapper.chmod(0o755)
+        patch = mock.patch.dict(os.environ, PATH=f'{wrapper.parent}:{os.environ["PATH"]}')
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_same_identity(self):
         # An action sees nothing of who builds it, or where.
