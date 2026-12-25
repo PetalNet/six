@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import random
 import re
 import shutil
 import socket
@@ -2086,7 +2087,8 @@ fi
 
     def cache_server(self, wait=lambda: None):
         """A server that keeps results, whose archives `broken` can damage. It
-        answers a request for one after `wait`."""
+        answers a request for one after `wait`. `seen` has PEEK for the start of
+        an archive. Those in `server.gone` have no more than that."""
         kept, seen, broken = {}, [], []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -2097,10 +2099,15 @@ fi
                 self.wfile.write(payload)
 
             def do_GET(self):
-                seen.append(('GET', self.path))
+                end = re.fullmatch(r'bytes=0-(\d*)', self.headers['Range'])[1]
+                seen.append(('PEEK' if end else 'GET', self.path))
                 wait()
                 found = kept.get(self.path)
-                self.answer(200 if found else 404, broken[0](found) if found and broken else found or b'')
+                if not end and self.path in server.gone:
+                    found = None
+                if found and broken:
+                    found = broken[0](found)
+                self.answer(206 if found else 404, found[:int(end) + 1] if found and end else found or b'')
 
             def do_PUT(self):
                 seen.append(('PUT', self.path))
@@ -2114,6 +2121,7 @@ fi
                 pass
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        server.gone = set()
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return f'http://127.0.0.1:{server.server_port}/s3cret', server, kept, seen, broken
@@ -2145,7 +2153,7 @@ fi
         self.assertTrue(os.access(second / 'result/tool', os.X_OK))
         self.assertFalse(os.access(second / 'result/text', os.X_OK))
         self.assertEqual((second / 'result/tree/link').readlink(), Path('d/x'))
-        self.assertEqual([way for way, _ in seen], ['GET', 'PUT', 'GET'])
+        self.assertEqual([way for way, _ in seen], ['PEEK', 'PUT', 'PEEK'])
         # The machine keeps it, and does not ask again.
         env = dict(os.environ, XDG_CACHE_HOME=str(self.work / 'caches' / second.name), SIX_CACHE_SERVER=url)
         self.assertEqual(ran(self.cli('build', cwd=second, env=env)), [])
@@ -2203,6 +2211,109 @@ fi
         for wrong in ('https://127.0.0.1:1', 'http://example.com:80', 'http://127.0.0.1:0/', 'http://127.0.0.1:1/a?b', 'http://127.0.0.1:80@example.com/'):
             log = self.cli('build', cwd=first, env=dict(os.environ, SIX_CACHE_SERVER=wrong), code=1)
             self.assertIn('InvalidCacheServer', log)
+
+    def test_cache_server_on_demand(self):
+        # Large files come only once a tool or `result` needs them.
+        data = random.Random(1).randbytes(200_000)
+        files = {'/data': data}
+        _, secure, origin, downloads = self.https(files)
+        url, server, kept, seen, broken = self.cache_server()
+        machines = iter(range(100))
+
+        def build(*args, knob='a', code=0, brief=False, **extra):
+            """Builds as a new machine, and returns the log, what ran, and which
+            archives came whole."""
+            repo = self.work / f'machine{next(machines)}'
+            (repo / '.out').mkdir(parents=True)
+            (repo / 'knob').write_text(knob)
+            cache = self.work / 'caches' / repo.name
+            self.user_cache(cache)
+            (repo / 'plan.roc').write_text(textwrap.dedent("""\
+                app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+                import pf.Build
+                import pf.Ci
+                import pf.Plan
+
+                sh = |name, group, script, inputs| Build.task(name, group, Run({
+                    toolchain: "node.lock", argv: ["/bin/sh", "-ec", script], env: [{ name: "PATH", value: "/bin" }], inputs, outputs: [Build.output("big", "big"), Build.output("dir", "dir")],
+                }))
+                make = |name, group, inputs| sh(name, group, "mkdir /tmp/out/dir; cat in* > /tmp/out/big; echo ${name} >> /tmp/out/big; cp /tmp/out/big /tmp/out/dir/leaf", inputs)
+
+                data = Build.fetch({ name: "//data", group: "other", url: "ORIGIN/data", digest: Sha256("DIGEST"), unpack: File })
+                one = data.and_then(|file| make("//one", "other", [Build.artifact(file, "source", "in")]))
+                two = one.and_then(|built| make("//two", "other", [Build.artifact(built, "big", "in")]))
+                side = one.and_then(|built| make("//side", "runtime", [Build.artifact(built, "big", "in")]))
+                three = two.and_then(|built| make("//three", "runtime", [Build.artifact(built, "big", "in"), Build.source("knob", "in2")]))
+                part = two.and_then(|built| make("//part", "part", [Build.artifact(built, "dir/leaf", "in")]))
+
+                plan : Plan
+                plan = { outputs: [side, three, part], workflows: [Ci.workflow("ci", { on: [Push("main")], jobs: [Ci.job("all", [side, three])] })] }
+                """).replace('ORIGIN', origin).replace('DIGEST', hashlib.sha256(data).hexdigest()))
+            seen.clear()
+            downloads.clear()
+            log = self.cli(*(args or ('build',)), cwd=repo, env=secure | dict(XDG_CACHE_HOME=str(cache), SIX_CACHE_SERVER=url, **extra), code=code, brief=brief)
+            return log, re.findall(r'^building //(\S+)', log, re.M), sorted(names.get(path, path) for way, path in seen if way == 'GET'), repo
+
+        names = {}
+        _, ran, _, first = build()
+        self.assertCountEqual(ran, ['one', 'two', 'side', 'three'])
+        _, ran, _, _ = build('build', 'part')
+        self.assertEqual(ran, ['part'])
+        for path, archive in kept.items():
+            text = tarfile.open(fileobj=io.BytesIO(archive)).extractfile('outputs/big').read()
+            names[path] = text.rsplit(b'//', 1)[1].decode().strip()
+        self.assertCountEqual(names.values(), ['one', 'two', 'side', 'three', 'part'])
+
+        # Without changes, only what `result` links comes.
+        log, ran, whole, repo = build()
+        self.assertEqual((ran, whole, downloads), ([], ['side', 'three'], []), log)
+        self.assertEqual(sorted(path.read_bytes() for path in repo.glob('result/**/big')), sorted(path.read_bytes() for path in first.glob('result/**/big')))
+        # CI only has to know that it builds, and its events name no missing file.
+        events = [json.loads(line) for line in build('ci', 'push', 'main', '--json')[0].splitlines()]
+        self.assertEqual([way for way, _ in seen], ['PEEK'] * 4)
+        self.assertEqual({(e['event'], tuple(e['outputs'])) for e in events if e['event'] in ('cached', 'finished')}, {('cached', ())})
+        self.assertEqual((events[-1]['ran'], events[-1]['cached']), (0, 5))
+        # A tool that runs brings what it reads, and nothing before that.
+        before = dict(kept)
+
+        def forget():
+            """Leaves the server only what the first builds made."""
+            for path in kept.keys() - before.keys():
+                del kept[path]
+            kept.update(before)
+
+        for option in ([], ['--fail-fast']):
+            log, ran, whole, _ = build('build', *option, knob='b')
+            self.assertEqual((ran, whole, downloads), (['three'], ['side', 'two'], []), log)
+            forget()
+        # Six reads a part of an output to know what depends on it.
+        log, ran, whole, _ = build('build', 'part')
+        self.assertEqual((ran, whole, downloads), ([], ['part', 'two'], []), log)
+
+        # Six runs what the server loses after the build relied on it.
+        paths = {name: path for path, name in names.items()}
+        for damage in (False, True):
+            for lost in (['two'], ['one', 'two']):
+                archives = [before[paths[name]] for name in lost]
+                if damage:
+                    broken[:] = [lambda archive: archive[:-5000] if archive in archives else archive]
+                else:
+                    server.gone = {paths[name] for name in lost}
+                log, ran, whole, _ = build('build', knob='b')
+                self.assertEqual((ran, downloads), ([*lost, 'three'], ['/data'] if 'one' in lost else []), log)
+                self.assertEqual(whole, ['one', 'side', 'two'], log)
+                self.assertIn('no longer has //two', log)
+                broken.clear()
+                server.gone = set()
+                forget()
+        # If that fails too, the build says what it could not run again.
+        del files['/data']
+        server.gone = {paths['one'], paths['two']}
+        events = [json.loads(line) for line in build('build', '--json', knob='b', code=1, brief=True)[0].splitlines()]
+        tasks = {e['id']: e['name'] for e in events if e['event'] == 'task'}
+        self.assertEqual([(tasks[e['id']], tasks[e['needs']]) for e in events if e['event'] == 'skipped'], [('//one', '//data'), ('//two', '//data'), ('//three', '//data')])
+        self.assertEqual(events[-1]['error'], 'BuildFailed')
 
     def test_cache_server_waits(self):
         # Four actions ask before the server answers any, though one runs at a time.

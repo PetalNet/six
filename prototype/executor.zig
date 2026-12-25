@@ -591,7 +591,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             report = .{ .sink = q.sink.?, .detail = q.detail };
             try q.sink.?.emit(.{ .ready = .{ .jobs = state.jobs, .downloads = state.downloads } });
         }
-        const outcome = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items, .remote = state.results != null });
+        const outcome = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .outputs = kind != .ci, .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items, .remote = state.results != null });
         done.results = outcome.results;
         if (state.results) |file| try remote.list(io, scratch, file, outcome);
         // `result` is for people, who start builds and not events.

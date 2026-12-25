@@ -248,6 +248,8 @@ pub const Built = struct {
     outputs: []const Stored = &.{},
     /// The action's key.
     key: []const u8 = "",
+    /// Whether the files are elsewhere, and only their digests are known.
+    absent: bool = false,
 
     /// Where the output `name`, or a path inside it, is.
     fn find(self: Built, a: std.mem.Allocator, name: []const u8) ![]const u8 {
@@ -1585,15 +1587,27 @@ pub fn toolchainLock(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, name
 const tree_pin = "tree:sha256:";
 
 fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *Job, tasks: []const Task, deps: []const u32, results: []const ?Built, task: Task, declared: Action) !Built {
+    // `results` are those of `deps`, in the same order.
     // A fetched source is pinned like a package's download: its digest stands
     // for its bytes, and the action mounts it in place.
     var action = declared;
     const inputs_built = try allocator.dupe(Input, declared.inputs);
-    for (inputs_built) |*input| {
+    // Outputs that are copied to the action whole. Their digests stand for them,
+    // so nothing reads them until it runs.
+    const artifacts = try allocator.alloc(?Stored, declared.inputs.len);
+    @memset(artifacts, null);
+    // Entering a project reads its archive, even if the choice is cached.
+    if (task.workspace) |workspace| for (task.deps, deps, results) |name, dep, built| {
+        if (std.mem.eql(u8, name, workspace.files) and built.?.absent) try job.missing.append(allocator, dep);
+    };
+    for (inputs_built, artifacts) |*input, *artifact| {
         if (input.digest != null) return error.InvalidInput;
         if (input.producer == null) continue;
         const producer = try Plan.producerOf(tasks, deps, task, input.*);
-        const built = results[producer] orelse return error.DependencyNotBuilt;
+        const built = results[std.mem.findScalar(u32, deps, @intCast(producer)).?] orelse return error.DependencyNotBuilt;
+        for (built.outputs) |output| if (output.tree == null and input.exclude.len == 0 and std.mem.eql(u8, output.name, input.output.?)) {
+            artifact.* = output;
+        };
         for (built.outputs) |output| if (output.tree) |digest| if (std.mem.eql(u8, output.name, input.output.?)) {
             if (input.overlay) return error.InvalidInput;
             input.* = .{ .path = input.path, .source = try output.path(allocator), .digest = try std.fmt.allocPrint(allocator, "{s}{s}", .{ tree_pin, digest }) };
@@ -1625,9 +1639,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     const expected = if (lock_host) |platform| @tagName(platform) else native;
     if (lock_host != null and lock_host != default_target) return error.ToolchainNeedsWindowsHost;
     if (!std.mem.eql(u8, task.host, expected)) return error.UnsupportedPlatform;
-    if (!windows or lock_host != null) try provision(io, allocator, log, lock);
+    // A hit still counts as a use of the toolchain, which keeps it from cleanup.
+    if (!job.lazy and (!windows or lock_host != null)) try provision(io, allocator, log, lock);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hashBytes(&hash, "six-action-v7"); // writable private copies keeping the execute bit; the same user, host name and umask everywhere
+    hashBytes(&hash, "six-action-v8"); // writable private copies keeping the execute bit; the same user, host name and umask everywhere
     // The key covers what the tool can see. Names of tasks, locks and files
     // outside the sandbox only say where that came from, and exclusions only
     // shape the trees hashed below.
@@ -1674,12 +1689,16 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             continue;
         }
         if (input.digest) |digest| {
-            const source = input.source.?;
-            if (!isCached(source)) return error.InvalidInput;
-            const kind = (try statEntry(io, source)).kind;
-            if (kind != .file and kind != .directory) return error.NonRegularFile;
+            if (!isCached(input.source.?)) return error.InvalidInput;
             hashBytes(&hash, "pinned");
             hashBytes(&hash, digest);
+            trees[i] = null;
+            contents[i] = &.{};
+            continue;
+        }
+        if (artifacts[i]) |output| {
+            hashBytes(&hash, "output");
+            hashBytes(&hash, output.entry);
             trees[i] = null;
             contents[i] = &.{};
             continue;
@@ -1690,7 +1709,13 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             break :blk source;
         } else blk: {
             const producer = try Plan.producerOf(tasks, deps, task, input);
-            break :blk results[producer].?.find(allocator, input.output.?) catch |err| {
+            const built = results[std.mem.findScalar(u32, deps, @intCast(producer)).?].?;
+            // Only the files say what a part of an output holds.
+            if (built.absent) {
+                try job.missing.append(allocator, @intCast(producer));
+                continue;
+            }
+            break :blk built.find(allocator, input.output.?) catch |err| {
                 try log.print("{s} supplies no output {s}, which {s} needs\n", .{ input.producer.?, input.output.?, task.name });
                 return err;
             };
@@ -1730,6 +1755,102 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             hashBytes(&hash, blob.*);
         }
     }
+    if (job.missing.items.len > 0) return error.FilesNeeded;
+    for (action.outputs, 0..) |output, i| {
+        try checkPath(output.name);
+        try checkPath(output.path);
+        if (output.mount) |dir| {
+            try checkPath(dir);
+        }
+        for (action.outputs[0..i]) |previous| {
+            if (std.mem.eql(u8, previous.name, output.name)) return error.DuplicateOutputName;
+        }
+    }
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    const key = std.fmt.bytesToHex(digest, .lower);
+    const receipt = try inCache(allocator, "actions/{s}", .{key});
+    // Another graph or workspace may be running this action. Then its result is
+    // this one's too. The first receipt stays, so that everyone sees one result.
+    // Never wait for this lock during a turn: whoever holds it may wait for one.
+    job.endTurn(io);
+    const lock_file = try lockCache(io, allocator, &key);
+    defer lock_file.close(io);
+    // What this repository published before counts only here: elsewhere the user
+    // has not said to trust its results.
+    const republished = try std.fmt.allocPrint(allocator, ".out/actions/{s}", .{key});
+    // A publisher's results fit each other, so they come before the user's own.
+    const publisher: prebuilt.Place = if (task.package == null or task.configures()) .compile else for (deps, results) |dep, built| {
+        const source = tasks[dep].fetch orelse continue;
+        if (!std.mem.eql(u8, source.url, task.from[0])) continue;
+        if (built.?.absent) {
+            try job.missing.append(allocator, dep);
+            return error.FilesNeeded;
+        }
+        break try job.prebuilt.place(io, log, source.url, built.?.path, task.host);
+    } else return error.DependencyNotBuilt;
+    const work = try inCache(allocator, "work/{s}", .{key});
+    const found = switch (publisher) {
+        .ready => |ready| try prebuilt.obtain(io, allocator, log, ready.offer, ready.snapshot, &key, action.outputs, work),
+        else => if (job.prebuilt.base) |base| published: {
+            // Bytes that others may have come before any made on this machine.
+            if (task.chooses) break :published null;
+            const made = try prebuilt.obtain(io, allocator, log, base.offer, base.snapshot, &key, action.outputs, work) orelse break :published null;
+            try writeReceipt(io, allocator, republished, made);
+            break :published made;
+        } else null,
+    } orelse try recall(io, allocator, republished) orelse try recall(io, allocator, receipt) orelse shared: {
+        // A result from the server must not hide that the user has to answer.
+        if (publisher != .compile and !job.prebuilt.allows(task.package.?)) break :shared null;
+        if (job.missed) break :shared null;
+        // Six reads a choice at once.
+        const made = try prebuilt.receive(job.prebuilt, io, allocator, log, &key, action.outputs, work, task.chooses or !job.lazy) orelse {
+            job.missed = true;
+            break :shared null;
+        };
+        if (made.absent) {
+            try log.print("cache hit {s}\n", .{task.name});
+            job.stats.hits += 1;
+            return .{ .outputs = made.outputs, .key = try allocator.dupe(u8, &key), .absent = true };
+        }
+        try writeReceipt(io, allocator, receipt, made.outputs);
+        break :shared made.outputs;
+    };
+    if (found) |made| {
+        try log.print("cache hit {s}:\n", .{task.name});
+        try logOutputs(allocator, log, task, made);
+        job.stats.hits += 1;
+        return .{ .outputs = made, .key = try allocator.dupe(u8, &key) };
+    }
+    if (publisher != .compile and !job.prebuilt.allows(task.package.?)) {
+        try job.prebuilt.explain(io, log, task.package.?, task.name, task.from[0], publisher);
+        return error.NotCompiled;
+    }
+    for (declared.inputs) |input| if (input.producer != null) {
+        const producer = std.mem.findScalar(u32, deps, @intCast(try Plan.producerOf(tasks, deps, task, input))).?;
+        if (results[producer].?.absent and std.mem.findScalar(u32, job.missing.items, deps[producer]) == null) try job.missing.append(allocator, deps[producer]);
+    };
+    if (job.missing.items.len > 0) return error.FilesNeeded;
+    try job.takeTurn(io);
+    if (job.lazy) try provision(io, allocator, log, lock);
+    for (action.inputs, artifacts, 0..) |input, artifact, i| {
+        if (input.digest != null) {
+            const kind = (try statEntry(io, input.source.?)).kind;
+            if (kind != .file and kind != .directory) return error.NonRegularFile;
+        }
+        const path = try (artifact orelse continue).path(allocator);
+        const tree = try Tree.list(io, allocator, path, &.{});
+        trees[i] = tree;
+        if (!windows) stored[i] = path;
+        const blobs = try allocator.alloc([]const u8, tree.files.len);
+        contents[i] = blobs;
+        for (tree.files, blobs) |file, *blob| {
+            blob.* = "";
+            if (!windows) continue;
+            blob.* = try cwd.readFileAlloc(io, try tree.join(allocator, path, file), inputs.allocator(), .limited(remaining));
+            remaining -= blob.len;
+        }
+    }
     // An input may sit inside a directory input that has no files there;
     // bwrap then creates its mount point or link in that directory's copy,
     // or, for a pinned tree, beside its entries (see `mountSplit`).
@@ -1761,66 +1882,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         };
         if (!copy.directory or copy.holds(sub) or copy.linked(sub)) return error.OverlappingInputPath;
     };
-    for (action.outputs, 0..) |output, i| {
-        try checkPath(output.name);
-        try checkPath(output.path);
-        if (output.mount) |dir| {
-            try checkPath(dir);
-            // Never create the output's directory through a source's link.
-            for (action.inputs, trees) |input, tree| if (tree) |copy| {
-                if (nested(input.path, dir) and copy.linked(dir[input.path.len + 1 ..])) return error.OverlappingInputPath;
-            };
-        }
-        for (action.outputs[0..i]) |previous| {
-            if (std.mem.eql(u8, previous.name, output.name)) return error.DuplicateOutputName;
-        }
-    }
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    const key = std.fmt.bytesToHex(digest, .lower);
-    const receipt = try inCache(allocator, "actions/{s}", .{key});
-    // Another graph or workspace may be running this action. Then its result is
-    // this one's too. The first receipt stays, so that everyone sees one result.
-    // Never wait for this lock during a turn: whoever holds it may wait for one.
-    job.endTurn(io);
-    const lock_file = try lockCache(io, allocator, &key);
-    defer lock_file.close(io);
-    // What this repository published before counts only here: elsewhere the user
-    // has not said to trust its results.
-    const republished = try std.fmt.allocPrint(allocator, ".out/actions/{s}", .{key});
-    // A publisher's results fit each other, so they come before the user's own.
-    const publisher: prebuilt.Place = if (task.package == null or task.configures()) .compile else for (deps) |dep| {
-        const source = tasks[dep].fetch orelse continue;
-        if (std.mem.eql(u8, source.url, task.from[0])) break try job.prebuilt.place(io, log, source.url, results[dep].?.path, task.host);
-    } else return error.DependencyNotBuilt;
-    const work = try inCache(allocator, "work/{s}", .{key});
-    const found = switch (publisher) {
-        .ready => |ready| try prebuilt.obtain(io, allocator, log, ready.offer, ready.snapshot, &key, action.outputs, work),
-        else => if (job.prebuilt.base) |base| published: {
-            // Bytes that others may have come before any made on this machine.
-            if (task.chooses) break :published null;
-            const made = try prebuilt.obtain(io, allocator, log, base.offer, base.snapshot, &key, action.outputs, work) orelse break :published null;
-            try writeReceipt(io, allocator, republished, made);
-            break :published made;
-        } else null,
-    } orelse try recall(io, allocator, republished) orelse try recall(io, allocator, receipt) orelse shared: {
-        // A result from the server must not hide that the user has to answer.
-        if (publisher != .compile and !job.prebuilt.allows(task.package.?)) break :shared null;
-        const made = try prebuilt.receive(job.prebuilt, io, allocator, log, &key, action.outputs, work) orelse break :shared null;
-        try writeReceipt(io, allocator, receipt, made);
-        break :shared made;
+    // Never create an output's directory through a source's link.
+    for (action.outputs) |output| if (output.mount) |dir| for (action.inputs, trees) |input, tree| if (tree) |copy| {
+        if (nested(input.path, dir) and copy.linked(dir[input.path.len + 1 ..])) return error.OverlappingInputPath;
     };
-    if (found) |made| {
-        try log.print("cache hit {s}:\n", .{task.name});
-        try logOutputs(allocator, log, task, made);
-        job.stats.hits += 1;
-        return .{ .outputs = made, .key = try allocator.dupe(u8, &key) };
-    }
-    if (publisher != .compile and !job.prebuilt.allows(task.package.?)) {
-        try job.prebuilt.explain(io, log, task.package.?, task.name, task.from[0], publisher);
-        return error.NotCompiled;
-    }
-    try job.takeTurn(io);
     if (task.from.len > 0 and !task.configures()) try job.compiling(io, task);
 
     // A miss gets fresh scratch space, including after an interruption.
@@ -2360,6 +2425,9 @@ pub const Options = struct {
     snapshot: ?[]const u8 = null,
     /// Whether another machine asked for this build.
     remote: bool = false,
+    /// Whether anyone wants the files that the group makes, or only to know that
+    /// it builds.
+    outputs: bool = true,
 };
 
 /// What a group built.
@@ -2390,6 +2458,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         job.prebuilt = &published;
         job.turns = &scheduler.turns;
         job.fail_fast = options.fail_fast;
+        job.lazy = scheduler.lazy;
         job.notices = &scheduler.workers.queue;
         if (report != null) job.messages = &scheduler.workers.queue;
     }
@@ -2425,6 +2494,12 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     }
     while (try scheduler.next(graph.tasks.items)) |i| {
         if (graph.tasks.items[i].chooses) graph.expand(@intCast(i)) catch |err| try scheduler.fail(graph.tasks.items, i, err, &.{});
+    }
+    if (scheduler.lazy and !scheduler.failed) {
+        for ((try scheduler.outcome(graph.tasks.items, plan.tasks.len, group)).results) |result| for (result.parts) |part| {
+            if (options.outputs or graph.tasks.items[part].fetch != null) try scheduler.bring(graph.tasks.items, part);
+        };
+        while (try scheduler.next(graph.tasks.items)) |_| {}
     }
     if (scheduler.failed) {
         // Events have said so.
@@ -2778,6 +2853,15 @@ pub const Scheduler = struct {
         consumers: std.ArrayList(usize) = .empty,
         /// The task whose outputs stand in for this one's, once chosen.
         result: ?u32 = null,
+        /// Whether its absent files are on their way, and how many tasks' files
+        /// it still waits for. `waiters` run once its own are here.
+        coming: bool = false,
+        waiting: usize = 0,
+        waiters: std.ArrayList(u32) = .empty,
+        /// Whether the cache server has no result for its key.
+        missed: bool = false,
+        /// Whether the server lost the files, so that the task runs after all.
+        lost: bool = false,
     };
     /// Tasks that share a limit. Downloads wait for the network and actions for
     /// the CPU, so neither takes the other's place.
@@ -2811,6 +2895,9 @@ pub const Scheduler = struct {
     running: usize = 0,
     fail_fast: bool,
     failed: bool = false,
+    /// Whether files that a cache holds come only once something reads them.
+    /// Others rely on what these builds leave in the store.
+    lazy: bool,
 
     pub fn init(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, stats: *Stats, capacity: usize, options: Options) !Scheduler {
         const results = try a.alloc(?Built, capacity);
@@ -2827,6 +2914,7 @@ pub const Scheduler = struct {
             .stats = stats,
             .times = try .load(io, a),
             .fail_fast = options.fail_fast,
+            .lazy = prebuilt.server.len > 0 and !options.remote and !options.locking and options.snapshot == null,
             .results = results,
             .nodes = nodes,
             // A choosing task is ready twice: to choose, then to take its result.
@@ -2903,6 +2991,7 @@ pub const Scheduler = struct {
         var outputs: std.ArrayList(events.Output) = .empty;
         if (made.digest != null) try outputs.append(self.allocator, .{ .name = "source", .path = made.path });
         for (made.outputs) |output| try outputs.append(self.allocator, .{ .name = output.name, .path = try output.path(self.allocator) });
+        if (made.absent) outputs.clearRetainingCapacity();
         try r.sink.emit(if (self.latest.cached) .{ .cached = .{ .id = @intCast(i), .outputs = outputs.items } } else .{ .finished = .{
             .id = @intCast(i),
             .duration_ms = self.latest.duration_ms,
@@ -2996,6 +3085,86 @@ pub const Scheduler = struct {
         return if (place - self.batch_start < batch.items.len) &batch.items[place - self.batch_start] else null;
     }
 
+    fn enqueue(self: *Scheduler, tasks: []const Task, i: usize) !void {
+        try (if (tasks[i].fetch != null) &self.downloads else &self.actions).ready.append(self.allocator, i);
+    }
+
+    /// Completes a download without its file, which its pin names. Returns
+    /// whether it could.
+    fn postpone(self: *Scheduler, tasks: []const Task, i: usize) !bool {
+        const source = tasks[i].fetch orelse return false;
+        if (!self.lazy or source.unlocked) return false;
+        self.results[i] = .{
+            .path = source.sourcePath(self.allocator) catch return false,
+            .digest = source.identity(self.allocator) catch return false,
+            .absent = true,
+        };
+        self.stats.hits += 1;
+        self.latest = .{ .cached = true };
+        self.complete(i);
+        try self.succeed(i);
+        return true;
+    }
+
+    /// The task whose files `i` stands for.
+    fn origin(self: *Scheduler, i: u32) u32 {
+        var at = i;
+        while (self.nodes[at].result) |result| at = result;
+        return at;
+    }
+
+    /// Fetches a finished task's files, unless they are here or on their way.
+    fn bring(self: *Scheduler, tasks: []const Task, i: u32) !void {
+        const node = &self.nodes[i];
+        if (node.coming or node.failure != null or !(self.results[i] orelse return).absent) return;
+        node.coming = true;
+        try self.enqueue(tasks, i);
+    }
+
+    /// Runs `i` again once the files of `missing` are here.
+    fn await(self: *Scheduler, tasks: []const Task, i: u32, missing: []const u32) !void {
+        const node = &self.nodes[i];
+        for (missing) |dep| {
+            const from = self.origin(dep);
+            self.results[dep] = self.results[from];
+            if (self.nodes[from].failure != null) return self.block(i, from);
+            if (self.nodes[from].blocker) |failure| return self.block(i, failure);
+            if (!self.results[from].?.absent) continue;
+            try self.bring(tasks, from);
+            try self.nodes[from].waiters.append(self.allocator, i);
+            node.waiting += 1;
+        }
+        if (node.waiting == 0) try self.enqueue(tasks, i);
+    }
+
+    /// Marks `i` as one that cannot run, because `failure` did not give its files.
+    fn block(self: *Scheduler, i: u32, failure: u32) std.Io.Writer.Error!void {
+        const node = &self.nodes[i];
+        if (node.blocker != null) return;
+        node.blocker = failure;
+        try self.emit(.{ .skipped = .{ .id = i, .needs = failure } });
+        try self.skip(i, failure);
+    }
+
+    /// Takes the files of a task that had finished without them.
+    fn arrive(self: *Scheduler, tasks: []const Task, i: u32, changed: bool) !void {
+        const node = &self.nodes[i];
+        node.coming = false;
+        node.lost = false;
+        for (node.waiters.items) |waiter| {
+            const other = &self.nodes[waiter];
+            for (other.deps) |dep| if (self.origin(dep) == i) {
+                self.results[dep] = self.results[i];
+            };
+            // Its key has changed too.
+            if (changed) other.missed = false;
+            other.waiting -= 1;
+            if (other.waiting == 0 and other.blocker == null) try self.enqueue(tasks, waiter);
+        }
+        node.waiters.clearRetainingCapacity();
+        try self.succeed(i);
+    }
+
     pub fn next(self: *Scheduler, tasks: []const Task) !?usize {
         try self.log.flush();
         while (true) {
@@ -3005,8 +3174,8 @@ pub const Scheduler = struct {
                 if (self.nodes[i].result) |result| self.results[i] = self.results[result];
                 if ((tasks[i].action == null and tasks[i].fetch == null) or self.nodes[i].result != null)
                     self.complete(i)
-                else
-                    try (if (tasks[i].fetch != null) &self.downloads else &self.actions).ready.append(self.allocator, i);
+                else if (!try self.postpone(tasks, i))
+                    try self.enqueue(tasks, i);
             }
             if (!(self.failed and self.fail_fast)) for ([_]*Lane{ &self.actions, &self.downloads }) |lane| {
                 while (lane.head < lane.ready.items.len) {
@@ -3018,7 +3187,13 @@ pub const Scheduler = struct {
                     job.shared = if (lane == &self.downloads) self.sharedItem(lane.head) else null;
                     lane.head += 1;
                     job.index = i;
-                    try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, self.nodes[i].deps, self.results });
+                    const node = &self.nodes[i];
+                    job.missed = node.missed;
+                    job.brings = if (node.coming and !node.lost) self.results[i] else null;
+                    // Its own copy, as a lost result can change while it runs.
+                    const built = try job.arena.allocator().alloc(?Built, node.deps.len);
+                    for (node.deps, built) |dep, *copy| copy.* = self.results[dep];
+                    try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, node.deps, built });
                     job.busy = true;
                     self.running += 1;
                 }
@@ -3064,6 +3239,9 @@ pub const Scheduler = struct {
 
     /// Marks what waits for `i`, which `failure` keeps from finishing.
     fn skip(self: *Scheduler, i: usize, failure: u32) std.Io.Writer.Error!void {
+        for (self.nodes[i].waiters.items) |waiter| try self.block(waiter, failure);
+        // Its other consumers went on without its files.
+        if (self.nodes[i].done) return;
         for (self.nodes[i].consumers.items) |consumer| {
             const node = &self.nodes[consumer];
             if (node.blocker != null) continue;
@@ -3096,9 +3274,26 @@ pub const Scheduler = struct {
         self.running -= 1;
         job.busy = false;
         defer _ = job.arena.reset(.free_all);
-        self.stats.hits += job.stats.hits;
+        const i: u32 = @intCast(job.index);
+        const node = &self.nodes[i];
+        if (job.result) |_| {} else |err| if (err == error.FilesNeeded) {
+            node.missed = job.missed;
+            try self.log.writeAll(job.output.written());
+            try self.await(tasks, i, job.missing.items);
+            return null;
+        } else if (err == error.ResultLost) {
+            // Whatever `i` needs comes first, as for any other task that runs.
+            try self.log.writeAll(job.output.written());
+            try self.log.print("the cache server no longer has {s}, so Six runs it\n", .{tasks[i].name});
+            node.lost = true;
+            node.missed = true;
+            try self.enqueue(tasks, i);
+            return null;
+        }
+        // One without its files has counted as cached.
+        if (!node.coming) self.stats.hits += job.stats.hits else self.stats.hits -= job.stats.misses;
         self.stats.misses += job.stats.misses;
-        self.latest = .{ .cached = job.stats.hits > 0, .duration_ms = job.duration_ms, .bytes = job.bytes };
+        self.latest = .{ .cached = job.stats.misses == 0, .duration_ms = job.duration_ms, .bytes = job.bytes };
         if (self.report) |r| r.detail.clearRetainingCapacity();
         try self.log.writeAll(job.output.written());
         try self.log.flush();
@@ -3109,6 +3304,7 @@ pub const Scheduler = struct {
         };
         const task = tasks[job.index];
         if (task.action != null and job.begun != null) try self.times.add(task.name, job.duration_ms);
+        const before = self.results[i];
         // The job's arena goes with the job.
         const outputs = try self.allocator.alloc(Stored, built.outputs.len);
         for (built.outputs, outputs) |output, *copy| copy.* = .{
@@ -3121,7 +3317,19 @@ pub const Scheduler = struct {
             .path = try self.allocator.dupe(u8, built.path),
             .digest = if (built.digest) |digest| try self.allocator.dupe(u8, digest) else null,
             .key = try self.allocator.dupe(u8, built.key),
+            .absent = built.absent,
         };
+        if (node.coming) {
+            const changed = for (before.?.outputs, outputs) |old, new| {
+                if (!std.mem.eql(u8, old.entry, new.entry)) break true;
+            } else false;
+            // A task that ran after all can have its result elsewhere again.
+            if (built.absent) {
+                node.lost = false;
+                try self.enqueue(tasks, i);
+            } else try self.arrive(tasks, i, changed);
+            return null;
+        }
         // A choosing task stays incomplete until its chosen result is built.
         if (!task.chooses) {
             self.complete(job.index);
@@ -3200,6 +3408,14 @@ pub const Job = struct {
     turns: *Scheduler.Turns = undefined,
     has_turn: bool = false,
     fail_fast: bool = false,
+    /// As in the scheduler.
+    lazy: bool = false,
+    /// For a finished task, its result, whose files this job fetches.
+    brings: ?Built = null,
+    /// Tasks whose files the action needs first.
+    missing: std.ArrayList(u32) = .empty,
+    /// Whether the cache server has no result for the action.
+    missed: bool = false,
     begun: ?std.Io.Timestamp = null,
     duration_ms: u64 = 0,
     bytes: ?u64 = null,
@@ -3254,20 +3470,39 @@ pub const Job = struct {
         job.duration_ms = 0;
         job.bytes = null;
         job.logs = &.{};
+        job.missing = .empty;
         defer if (job.begun) |begun| {
             job.duration_ms = @intCast(begun.durationTo(.now(io, .awake)).toMilliseconds());
         };
         job.output = .init(a);
         job.result = if (task.fetch) |source|
             runFetch(io, a, &job.output.writer, job, task.name, source)
+        else if (job.brings) |made|
+            restore(io, a, &job.output.writer, job, task.action.?, made)
         else if (job.takeTurn(io))
             runAction(io, a, &job.output.writer, job, tasks, deps, results, task, task.action.?)
         else |err|
             err;
         // Before the turn ends, so that a waiting action sees it.
-        if (job.fail_fast) if (job.result) |_| {} else |_| job.turns.stopped.store(true, .release);
+        if (job.fail_fast) if (job.result) |_| {} else |err| switch (err) {
+            error.FilesNeeded, error.ResultLost => {},
+            else => job.turns.stopped.store(true, .release),
+        };
         job.endTurn(io);
         return job;
+    }
+
+    /// Brings the files of an action's result from the cache server.
+    fn restore(io: std.Io, a: std.mem.Allocator, log: *std.Io.Writer, job: *Job, action: Action, made: Built) !Built {
+        const lock_file = try lockCache(io, a, made.key);
+        defer lock_file.close(io);
+        const receipt = try inCache(a, "actions/{s}", .{made.key});
+        const outputs = try recall(io, a, receipt) orelse brought: {
+            const found = try prebuilt.receive(job.prebuilt, io, a, log, made.key, action.outputs, try inCache(a, "work/{s}", .{made.key}), true) orelse return error.ResultLost;
+            try writeReceipt(io, a, receipt, found.outputs);
+            break :brought found.outputs;
+        };
+        return .{ .outputs = outputs, .key = made.key };
     }
 
     /// Runs on the host, outside the sandbox, because it needs the network.

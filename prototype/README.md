@@ -1450,13 +1450,24 @@ count toward the 64 MiB limit. They can add entries beside them, such as
 keeps results for later machines, such as one that a CI action starts. Six asks it for
 each action that the store lacks, and gives it what each new action made:
 
-- `GET PATH/actions/KEY` answers 200 with an archive, or 404.
+- `GET PATH/actions/KEY` answers 200 with an archive, or 404. It can also honor a `Range`
+  header with 206, which lets Six leave large files there.
 - `PUT PATH/actions/KEY` takes that archive. Six waits for the answer, so a server should
   answer before it sends the archive on.
 
-The archive is a `.tar.gz` that holds every output of the action in `outputs`, and their
-digests and the key in `record`. Six hashes what it unpacks, and runs the action itself if the
-archive is damaged. If the server stops answering, the build goes on without it.
+The archive is a `.tar.gz` that starts with `record`, which has the key and the digests of
+the outputs, and then holds every output of the action in `outputs`. Six hashes what it
+unpacks, and runs the action itself if the archive is damaged. If the server stops answering,
+the build goes on without it.
+
+Six first asks for the first 64 KiB. That is all of a small archive. Of a larger one it is
+enough to know the digests, which the keys of later actions need. The rest comes once a tool
+that runs reads the files, or for `result`. `six ci` makes no such link, so when nothing
+changed it brings no large file. A pinned download and a toolchain also wait until a tool
+needs them. If the server has lost the files by then, Six runs that action after all.
+An action that uses only a part of another's output, such as one file of a directory, needs
+the files to compute its key.
+
 An action that waits for the server does not hold up a compiler: up to `SIX_DOWNLOADS`
 more actions than `SIX_JOBS` can wait at once.
 

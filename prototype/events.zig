@@ -17,6 +17,9 @@
 //!   also fail without `started`, such as when a lock is missing or when Six
 //!   refuses what it chose.
 //! - `skipped`, if something that it needs failed.
+//! - with a cache server, `cached` without outputs if only the server has them.
+//!   If the build then needs them, another `cached` or the events of a task that
+//!   runs follow, or `skipped` if it cannot run.
 //! - nothing, if it is a group, which does no work, or if `--fail-fast` ended the
 //!   build first.
 //!

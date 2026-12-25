@@ -763,17 +763,22 @@ pub fn openServer(a: Allocator, env: std.process.Environ) !void {
     server = std.mem.trimEnd(u8, url, "/");
 }
 
-/// Sends or receives the archive of the action `key`. The status is 0 if the
-/// server did not answer.
-fn exchange(io: std.Io, a: Allocator, key: Str, way: enum { get, put }, file: Str) !u16 {
+/// How much of an archive Six asks for first. Its record is at the start, and
+/// many archives are no larger.
+const head_size = 64 * 1024;
+
+/// Sends or receives the archive of the action `key`, or with `peek` its first
+/// `head_size` bytes. The status is 0 if the server did not answer.
+fn exchange(io: std.Io, a: Allocator, key: Str, way: enum { get, peek, put }, file: Str) !u16 {
+    const head = std.fmt.comptimePrint("0-{d}", .{head_size - 1});
     const result = try download.output(io, a, &.{
-        try engine.systemTool(a, "curl"),                               "-q",                             "-s",
-        "--globoff",                                                    "--proto",                        "=http",
-        "--noproxy",                                                    "*",                              "--connect-timeout",
-        "5",                                                            "--speed-limit",                  "1000",
-        "--speed-time",                                                 "60",                             "--write-out",
-        "%{http_code}",                                                 "-o",                             if (way == .get) file else "/dev/null",
-        if (way == .get) "--request" else "-T",                         if (way == .get) "GET" else file, "--",
+        try engine.systemTool(a, "curl"),                               "-q",                                                        "-s",
+        "--globoff",                                                    "--proto",                                                   "=http",
+        "--noproxy",                                                    "*",                                                         "--connect-timeout",
+        "5",                                                            "--speed-limit",                                             "1000",
+        "--speed-time",                                                 "60",                                                        "--write-out",
+        "%{http_code}",                                                 "-o",                                                        if (way == .put) "/dev/null" else file,
+        if (way == .put) "-T" else "--range",                           if (way == .put) file else if (way == .peek) head else "0-", "--",
         try std.fmt.allocPrint(a, "{s}/actions/{s}", .{ server, key }),
     }, "") orelse return error.CurlUnavailable;
     return if (result.ok) std.fmt.parseInt(u16, result.text, 10) catch 0 else 0;
@@ -783,11 +788,16 @@ fn unanswered(session: *Session, log: *std.Io.Writer) !void {
     if (!session.silent.swap(true, .monotonic)) try log.print("The cache server at {s} does not answer, so Six goes on without it.\n", .{server});
 }
 
+/// What the cache server has for an action. If the outputs are `absent` from the
+/// store, only their digests came.
+pub const Found = struct { outputs: []const engine.Stored, absent: bool = false };
+
 /// Brings an action's outputs from the cache server into the store, or returns
-/// null if it has none that Six can use. `work` is scratch space.
-pub fn receive(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, key: Str, outputs: []const engine.Output, work: Str) !?[]const engine.Stored {
+/// null if it has none that Six can use. Unless Six needs the outputs `whole`,
+/// those of a large archive stay there. `work` is scratch space.
+pub fn receive(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, key: Str, outputs: []const engine.Output, work: Str, whole: bool) !?Found {
     if (server.len == 0 or session.publishing or session.silent.load(.monotonic)) return null;
-    return unpackAction(session, io, a, log, key, outputs, work) catch |err| switch (err) {
+    return unpackAction(session, io, a, log, key, outputs, work, whole) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => return err,
         else => {
             try log.print("cannot use what the cache server has for {s}: {s}\n", .{ key, @errorName(err) });
@@ -796,15 +806,49 @@ pub fn receive(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer,
     };
 }
 
-fn unpackAction(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, key: Str, outputs: []const engine.Output, work: Str) !?[]const engine.Stored {
+/// What the record at the start of an archive says that the action `key` made.
+/// The rest of the archive may be missing.
+fn readRecord(io: std.Io, a: Allocator, archive: Str, key: Str, outputs: []const engine.Output) ![]const engine.Stored {
+    const file = try std.Io.Dir.cwd().openFile(io, archive, .{});
+    defer file.close(io);
+    var read_buffer: [64 * 1024]u8 = undefined;
+    var reader = file.readerStreaming(io, &read_buffer);
+    var gzip = std.compress.flate.Decompress.init(&reader.interface, .gzip, try a.alloc(u8, std.compress.flate.max_window_len));
+    var names: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var targets: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var entries = std.tar.Iterator.init(&gzip.reader, .{ .file_name_buffer = &names, .link_name_buffer = &targets });
+    const entry = try entries.next() orelse return error.DamagedResult;
+    if (entry.kind != .file or !std.mem.eql(u8, entry.name, "record") or entry.size > max_text) return error.DamagedResult;
+    var text: std.Io.Writer.Allocating = .init(a);
+    try entries.streamRemaining(entry, &text.writer);
+    const record = try std.json.parseFromSliceLeaky(Record, a, text.written(), .{});
+    if (record.version != 1 or !std.mem.eql(u8, record.key, key)) return error.OtherResult;
+    if (record.outputs.len != outputs.len) return error.DamagedResult;
+    // Entries become paths, and later actions key on them.
+    for (record.outputs, outputs) |sent, wanted| {
+        if (!std.mem.eql(u8, sent.name, wanted.name) or (sent.tree != null) != wanted.tree) return error.DamagedResult;
+        if (!isDigest(sent.entry) or !isDigest(sent.tree orelse sent.entry) or !sent.matches()) return error.DamagedResult;
+    }
+    return record.outputs;
+}
+
+fn unpackAction(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, key: Str, outputs: []const engine.Output, work: Str, whole: bool) !?Found {
     const cwd = std.Io.Dir.cwd();
     try cwd.deleteTree(io, work);
     try cwd.createDirPath(io, work);
     defer cwd.deleteTree(io, work) catch {};
     const archive = try std.fmt.allocPrint(a, "{s}.blob", .{work});
     defer cwd.deleteFile(io, archive) catch {};
-    switch (try exchange(io, a, key, .get, archive)) {
+    switch (try exchange(io, a, key, if (whole) .get else .peek, archive)) {
         200 => {},
+        206 => if (!whole and (try cwd.statFile(io, archive, .{})).size >= head_size) {
+            const sent = readRecord(io, a, archive, key, outputs) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => return err,
+                // The whole archive may still do, and says so if not.
+                else => return unpackAction(session, io, a, log, key, outputs, work, true),
+            };
+            return .{ .outputs = sent, .absent = true };
+        },
         0 => {
             try unanswered(session, log);
             return null;
@@ -823,7 +867,7 @@ fn unpackAction(session: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer
     for (record.outputs, kept) |sent, got| {
         if (!std.mem.eql(u8, sent.name, got.name) or !std.mem.eql(u8, sent.entry, got.entry) or !std.mem.eql(u8, sent.tree orelse "", got.tree orelse "")) return error.DamagedResult;
     }
-    return kept;
+    return .{ .outputs = kept };
 }
 
 /// Gives the cache server what an action made. A failure costs only a later
