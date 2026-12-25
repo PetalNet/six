@@ -551,6 +551,9 @@ what its tool printed, which Six shows when the tool fails. Tests also get a
 loopback network and the certificate authorities in `toolchain.lock`. `Cargo.test`
 refuses the integration tests of a package that also has programs.
 
+A test program runs one test per CPU at once. If your tests mostly wait, let more run
+with `Cargo.test_with(core, { threads: 8 })`.
+
 Six finds the crates that `Cargo.toml` names as path dependencies, `[patch]` entries or
 workspace members, and those that they name in turn, so a plan need not list them. It
 does not find members that `Cargo.toml` gives as a pattern, such as `crates/*`; list

@@ -76,7 +76,7 @@ Cargo := [].{
 	## Does what `cargo build` does for the member, without optimizing it.
 	build : Member -> Build(Build.Built)
 	build = |member| located(whole(member), |placed| plan_target(placed, "${member.name}:build", ["build"], []))
-		.and_then(|graph| Build.all(graph.roots.map(|root| root.check)))
+		.and_then(|graph| Build.all(graph.roots.map(|root| root.unit.build)))
 		.and_then(|built| Build.group("${member.name}:build", "cargo", built))
 
 	## Does what `cargo test` does for the member: builds its libraries and
@@ -84,9 +84,12 @@ Cargo := [].{
 	## Each crate and each test program is a cached action. A test sees the
 	## member's `sources` and no network but its own loopback.
 	test : Member -> Build(Build.Built)
-	test = |member| located(whole(member), |placed| plan_units(placed, "${member.name}:test", ["test"], []))
-		.and_then(|graph| Build.all(graph.roots.map(|root| root.check)))
-		.and_then(|checks| Build.group("${member.name}:test", "cargo", checks))
+	test = |member| checked_with(member, [])
+
+	## Like `test`, but each test program runs `threads` tests at once instead of
+	## one per CPU. More helps tests that mostly wait.
+	test_with : Member, { threads : U64 } -> Build(Build.Built)
+	test_with = |member, { threads }| checked_with(member, [{ name: "RUST_TEST_THREADS", value: threads.to_str() }])
 
 	## Does what `cargo clippy --all-targets -- -D warnings` does for the member,
 	## on the libraries that `test` builds. Any warning fails, so a package that
@@ -281,9 +284,15 @@ place = |{ name, root, sources, member, features, .. }| {
 ## workspace members.
 Planning : { units : List(Cargo.Unit), roots : List(Checked), members : List(Checked) }
 
-## `check` runs a unit's tests, or only builds it when it has none. `lint` takes
-## the lint levels of the package in `directory`.
-Checked : { directory : Str, unit : Cargo.Unit, check : Build(Build.Built), lint : (List(Str) -> Build(Build.Built)) }
+## Runs the member's tests with `env`.
+checked_with : Cargo.Member, List(Build.Env) -> Build(Build.Built)
+checked_with = |member, env| located(whole(member), |placed| plan_units(placed, "${member.name}:test", ["test"], []))
+	.and_then(|graph| Build.all(graph.roots.map(|root| (root.check)(env))))
+	.and_then(|checks| Build.group("${member.name}:test", "cargo", checks))
+
+## `check` runs a unit's tests with more variables, or only builds it when it has
+## none. `lint` takes the lint levels of the package in `directory`.
+Checked : { directory : Str, unit : Cargo.Unit, check : (List(Build.Env) -> Build(Build.Built)), lint : (List(Str) -> Build(Build.Built)) }
 
 only_root : Planning -> Build(Cargo.UnitGraph)
 only_root = |{ units, roots, .. }| match roots {
@@ -921,7 +930,7 @@ Context : { crates : List(Crate), cfg : Conditions }
 ## The CARGO_CFG_ variables of build scripts.
 Conditions : { host : List(Build.Env), target : List(Build.Env) }
 
-Assembled : { build : Build(Build.Built), link : (List(Cargo.Linked) -> Build(Build.Built)), check : Build(Build.Built), lint : (List(Str) -> Build(Build.Built)) }
+Assembled : { build : Build(Build.Built), link : (List(Cargo.Linked) -> Build(Build.Built)), check : (List(Build.Env) -> Build(Build.Built)), lint : (List(Str) -> Build(Build.Built)) }
 
 Builds : Dict(U64, Assembled)
 
@@ -949,10 +958,10 @@ assemble = |context, start, i| if start.contains(i) {
 	}
 	work = if crate.kind == BuildScriptRun {
 		program = at(needs.map_try(|need| at(context.crates, need))?.keep_if(|need| need.kind == BuildScript), 0)?
-		|name, _, told, _| cargo_task(name, Bool.True, run_script(context.cfg, crate, program, runs, told))
+		|name, _, told, _, _| cargo_task(name, Bool.True, run_script(context.cfg, crate, program, runs, told))
 	} else {
-		|name, tool, told, libraries| {
-			action = with_libraries(rustc(tool, crate, externs, linked, runs, inherited, told), libraries)
+		|name, tool, told, libraries, env| {
+			action = with_env(with_libraries(rustc(tool, crate, externs, linked, runs, inherited, told), libraries), env)
 
 			# rustc runs by itself, and rustdoc in a script that keeps its log.
 			scripted = match tool {
@@ -981,9 +990,14 @@ assemble = |context, start, i| if start.contains(i) {
 		_ => [crate.output]
 	}
 	tool = if (crate.kind == Doctest) Rustdoc else Rustc
-	link = |libraries| step(crate.task, outputs, |name, told| work(name, tool, told, libraries))
+	making = |libraries, env| step(crate.task, outputs, |name, told| work(name, tool, told, libraries, env))
+	link = |libraries| making(libraries, [])
 	build = link([])
-	check = if (crate.kind == Test) build.and_then(|_| step("${crate.task}/run", ["log"], |name, told| Oils.task(name, "cargo", run_tests(crate, runs, told)))) else build
+	check = |env| match crate.kind {
+		Test => build.and_then(|_| step("${crate.task}/run", ["log"], |name, told| Oils.task(name, "cargo", with_env(run_tests(crate, runs, told), env))))
+		Doctest => making([], env)
+		_ => build
+	}
 	lint = |levels| step("${crate.task}/clippy", ["log"], |name, told| Oils.task(name, "cargo", rustc(Clippy(levels), crate, externs, linked, runs, inherited, told)))
 	Ok(done.insert(i, { build, link, check, lint }))
 }
@@ -996,6 +1010,13 @@ with_libraries = |action, libraries| match action {
 		argv: spec.argv.append("-Lnative=link").concat(libraries.map(|{ output, .. }| "-lstatic=${output.drop_prefix("lib").drop_suffix(".a")}")),
 		inputs: spec.inputs.concat(libraries.map(|{ built, output }| Build.artifact(built, output, "link/${output}"))),
 	})
+	_ => action
+}
+
+with_env : Build.Action, List(Build.Env) -> Build.Action
+with_env = |action, env| match action {
+	Run(spec) => Run({ ..spec, env: spec.env.concat(env) })
+	RunIn(spec) => RunIn({ ..spec, env: spec.env.concat(env) })
 	_ => action
 }
 

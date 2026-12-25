@@ -3110,7 +3110,7 @@ fi
 
             plan : Plan
             plan = {
-                outputs: [check("test", Cargo.test(sum)), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum))],
+                outputs: [check("test", Cargo.test(sum)), check("three", Cargo.test_with(sum, { threads: 3 })), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum))],
                 workflows: [Ci.workflow("ci", { on: [], jobs: [Cargo.ci_defaults(sum)] })],
             }
             """))
@@ -3175,6 +3175,16 @@ fi
         self.assertIn('pkg/tests/file.rs:3', log)
         source.write_text(text.replace('a + b', 'a+b'))
         self.assertIn('format(a + b)', self.cli('build', 'format', code=1))
+
+        # Only `test_with` chooses how many tests run at once.
+        manifest.write_text(before)
+        source.write_text(text.replace('/// assert', '/// assert_eq!(std::env::var("RUST_TEST_THREADS").unwrap(), "3");\n/// assert'))
+        file = root / 'tests/file.rs'
+        file.write_text(file.read_text().replace('fn reads() {', 'fn reads() {\n    assert_eq!(std::env::var("RUST_TEST_THREADS").unwrap(), "3");'))
+        self.cli('build', 'three')
+        log = self.cli('build', 'test', code=1)
+        self.assertIn('src/lib.rs - show (line 1) ... FAILED', log)
+        self.assertIn('test reads ... FAILED', log)
 
     def test_zig(self):
         for path, text in {
