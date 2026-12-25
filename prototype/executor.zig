@@ -234,6 +234,8 @@ const State = struct {
     totals: engine.Stats = .{},
     /// The file that a remote build lists its final outputs in.
     results: ?[]const u8 = null,
+    /// Whether tools may reuse what their last runs left.
+    resumes: bool = false,
 };
 
 fn forwardLog(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer) !void {
@@ -597,7 +599,7 @@ fn run(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state: *S
             report = .{ .sink = q.sink.?, .detail = q.detail };
             try q.sink.?.emit(.{ .ready = .{ .jobs = state.jobs, .downloads = state.downloads } });
         }
-        const outcome = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .outputs = kind != .ci, .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items, .remote = state.results != null });
+        const outcome = try engine.build(io, scratch, log, &stats, &state.plan.?, first, report, .{ .outputs = kind != .ci, .jobs = state.jobs, .downloads = state.downloads, .fail_fast = options.fail_fast, .compile = compile.items, .remote = state.results != null, .resumes = state.resumes });
         done.results = outcome.results;
         if (state.results) |file| try remote.list(io, scratch, file, outcome);
         // `result` is for people, who start builds and not events.
@@ -762,7 +764,7 @@ fn serve(io: std.Io, gpa: std.mem.Allocator, env: std.process.Environ) !void {
         server.deinit(io);
         std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
     }
-    var state: State = .{ .jobs = jobs, .downloads = downloads, .plan_arena = std.heap.ArenaAllocator.init(gpa) };
+    var state: State = .{ .jobs = jobs, .downloads = downloads, .plan_arena = std.heap.ArenaAllocator.init(gpa), .resumes = mayResume(env) };
     defer state.plan_arena.deinit();
     std.debug.print("six: executor pid {d} serving {s}\n", .{ linux.getpid(), socket_path });
     // One request at a time: they share `.out` and the plan.
@@ -825,6 +827,15 @@ fn variable(env: std.process.Environ, a: std.mem.Allocator, comptime name: []con
         else => return err,
     };
     return if (value.len > 0) value else null;
+}
+
+/// Whether tools may reuse what their last runs left. A result can then depend on
+/// earlier builds, so it is only for a person's own: not in CI, whose services set
+/// `CI`, nor where a cache server passes results on.
+fn mayResume(env: std.process.Environ) bool {
+    if (windows or prebuilt.server.len > 0) return false;
+    const ci = env.getPosix("CI") orelse "";
+    return ci.len == 0 or std.mem.eql(u8, ci, "false");
 }
 
 /// Whether to draw a build as it runs. Windows consoles rarely show UTF-8.
@@ -1047,7 +1058,7 @@ fn perform(io: std.Io, gpa: std.mem.Allocator, kind: Kind, options: Options, jso
     try engine.openCache(io, std.heap.page_allocator, env);
     const results = env.getAlloc(gpa, "SIX_RESULTS") catch |err| if (err == error.EnvironmentVariableMissing) null else return err;
     defer if (results) |path| gpa.free(path);
-    var state: State = .{ .jobs = try jobLimit(env), .downloads = try downloadLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa), .results = results };
+    var state: State = .{ .jobs = try jobLimit(env), .downloads = try downloadLimit(env), .plan_arena = std.heap.ArenaAllocator.init(gpa), .results = results, .resumes = results == null and mayResume(env) };
     defer state.plan_arena.deinit();
     const code = runLogged(io, gpa, &state, kind, options, group, &stdout.interface, sink);
     try screen.report.write(io);

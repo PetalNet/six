@@ -138,6 +138,8 @@ const Cleanup = struct {
         // `trees` holds what WSL unpacked for a Windows host.
         try self.others("trees", "");
         try self.others(".out/toolchains", "/.complete");
+        // What `RunAgain` keeps for the next run.
+        try self.others("incremental", "");
         // What `--remote` left here for other machines: copies of Six, and of
         // workspaces.
         try self.others("remote", "/lock");

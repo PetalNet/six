@@ -44,6 +44,13 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		## Starts the tool in one of its input directories, and saves its
 		## standard output as `stdout` beside the other outputs.
 		RunIn({ directory : Str, stdout : Str, toolchain : Str, argv : List(Str), env : List(Env), inputs : List(Input), outputs : List(Output) }),
+
+		## Like `Run`, for a tool that is faster when it finds what its last run
+		## left. On a person's own machine, `argv` also gets `again`, and
+		## `state_path` is a directory that stays between runs with the same
+		## `state` in this workspace. The tool must cope with one that is empty,
+		## in use, or left by a run that was cut short. In CI it is a plain `Run`.
+		RunAgain({ state : Str, again : List(Str), toolchain : Str, argv : List(Str), env : List(Env), inputs : List(Input), outputs : List(Output) }),
 	]
 	Unpack : [File, TarGz({ strip : U8 })]
 
@@ -70,6 +77,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 			Run(spec) => spec.inputs
 			Capture(spec) => spec.inputs
 			RunIn(spec) => spec.inputs
+			RunAgain(spec) => spec.inputs
 		}
 		deps = inputs.map(
 			|input| match input {
@@ -194,6 +202,10 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	input_path = |path| "/tmp/work/${path}"
 	output_path : Str -> Str
 	output_path = |path| "/tmp/out/${path}"
+
+	## What `RunAgain` keeps.
+	state_path : Str
+	state_path = "/tmp/state"
 
 	## A word of a shell command.
 	quoted : Str -> Str

@@ -36,6 +36,7 @@ Oils := [].{
 				Run(spec) => Run({ ..spec, env: envs(spec.env), inputs: inputs(spec.inputs) })
 				Capture(spec) => Capture({ ..spec, env: envs(spec.env), inputs: inputs(spec.inputs) })
 				RunIn(spec) => RunIn({ ..spec, env: envs(spec.env), inputs: inputs(spec.inputs) })
+				RunAgain(spec) => RunAgain({ ..spec, env: envs(spec.env), inputs: inputs(spec.inputs) })
 			}
 		},
 	)

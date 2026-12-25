@@ -554,6 +554,11 @@ refuses the integration tests of a package that also has programs.
 A test program runs one test per CPU at once. If your tests mostly wait, let more run
 with `Cargo.test_with(core, { threads: 8 })`.
 
+On your own machine, rustc and Clippy reuse their work from the last build of each
+workspace member, as in Cargo, unless the profile sets `incremental = false`. The first
+build of a member takes longer, and the state can take a gigabyte for a large one.
+[CI does without it](#a-tool-can-reuse-its-last-run).
+
 Six finds the crates that `Cargo.toml` names as path dependencies, `[patch]` entries or
 workspace members, and those that they name in turn, so a plan need not list them. It
 does not find members that `Cargo.toml` gives as a pattern, such as `crates/*`; list
@@ -1447,6 +1452,25 @@ call filter forbids setting the host name, so actions there see the container's.
 a miss the executor mounts private, writable copies of the bytes it hashed, so tools
 may write beside their sources, and gives the action fresh output space.
 
+#### A tool can reuse its last run
+
+`RunAgain` is `Run` for a tool that is faster when it finds what its last run left, such as
+a compiler. `Build.state_path` is then a directory that stays between runs with the same
+`state` in this workspace, and `argv` gets the arguments in `again`:
+
+```roc
+RunAgain({ state: "app", again: ["--cache", Build.state_path], toolchain, argv, env, inputs, outputs })
+```
+
+The result can depend on what the workspace built before, so nobody else gets it. It has
+a key of its own, and Six prefers a result that was made without state. `RunAgain` is a
+plain `Run` where others rely on the results: if `CI` is set to anything but `false`, with a
+cache server, in `six export`, in a `--remote` build, and in code from other projects.
+It is one on Windows too.
+
+If a tool trips over its state, delete `incremental` in the user cache. With `CI=1` before
+the command, Six builds without it.
+
 ### All repositories share one store
 
 The store is in Six's user cache, `${XDG_CACHE_HOME:-~/.cache}/six`, or
@@ -1467,11 +1491,10 @@ first result for a key stays. Scratch space is in the cache too, so your reposit
 be on another file system.
 
 Six cleans up its cache by itself, at the end of a build and at most once a day. It
-deletes each output, download, toolchain and copy of a remote workspace that no build has
-used for 30 days, and says
-how much space that freed. A build uses whatever it finds in the cache, even if it runs
-nothing. Whatever a `result` link leads to stays, however old it is, until you delete the
-link.
+deletes each output, download, toolchain, tool's state and copy of a remote workspace that
+no build has used for 30 days, and says how much space that freed. A build uses whatever
+it finds in the cache, even if it runs nothing. Whatever a `result` link leads to stays,
+however old it is, until you delete the link.
 
 If the disk has less than 5 GiB free, or a twentieth of a small disk, any build also
 deletes what was used least recently until twice that is free. It keeps what builds used

@@ -67,7 +67,8 @@ class Six(unittest.TestCase):
         roc = os.environ.get('ROC_CACHE_DIR') or Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'roc'
         self.cache = self.work / 'cache'
         self.shared = self.user_cache(self.cache)
-        patch = mock.patch.dict(os.environ, XDG_CACHE_HOME=str(self.cache), ROC_CACHE_DIR=str(roc))
+        # In CI, tools would not reuse what their last runs left.
+        patch = mock.patch.dict(os.environ, XDG_CACHE_HOME=str(self.cache), ROC_CACHE_DIR=str(roc), CI='')
         patch.start()
         self.addCleanup(patch.stop)
         # Six reports to these, and the tests can run in GitHub Actions themselves.
@@ -2162,13 +2163,14 @@ fi
         (self.shared / 'trash/old/locked').mkdir(parents=True)
         (self.shared / 'trash/old/locked/file').touch()
         (self.shared / 'trash/old/locked').chmod(0o555)
-        for name in ('dead', 'live'):
-            (self.shared / 'work' / name).mkdir(parents=True)
-        os.utime(self.shared / 'work/dead', (0, 0))
+        for place in ('work', 'incremental'):
+            for name in ('dead', 'live'):
+                (self.shared / place / name).mkdir(parents=True)
+            os.utime(self.shared / place / 'dead', (0, 0))
         build('kept', '--no-link')
         self.assertFalse((self.shared / 'trash').exists())
-        self.assertFalse((self.shared / 'work/dead').exists())
-        self.assertTrue((self.shared / 'work/live').exists())
+        for place in ('work', 'incremental'):
+            self.assertEqual([path.name for path in (self.shared / place).iterdir()], ['live'])
         self.assertEqual((self.work / 'result/three').read_text(), 'three\n')
         self.assertIn('0 run', build('pair', '--no-link'))
         age(400)
@@ -3185,6 +3187,69 @@ fi
         log = self.cli('build', 'test', code=1)
         self.assertIn('src/lib.rs - show (line 1) ... FAILED', log)
         self.assertIn('test reads ... FAILED', log)
+
+        # rustc reuses its work on the workspace's members, but not in CI.
+        states = lambda: {path.name.rsplit('-', 1)[0] for path in (self.shared / 'incremental').glob('*/*')}
+        self.assertEqual(states(), {'sum', 'hello', 'file'})
+        shutil.rmtree(self.shared / 'incremental')
+        source.write_text(source.read_text() + '\npub fn more() {}\n')
+        self.assertIn('building //cargo:sum@0.1.0 ', self.cli('build', 'three', env=dict(os.environ, CI='true')))
+        self.assertFalse((self.shared / 'incremental').exists())
+
+    def test_reused_state(self):
+        url, _, kept, _, _ = self.cache_server()
+        repo = self.work / 'repo'
+        repo.mkdir()
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            plan : Plan
+            plan = {
+                outputs: [
+                    Build.task(
+                        "//again",
+                        "runtime",
+                        RunAgain({
+                            state: "again",
+                            again: ["${Build.state_path}/runs"],
+                            toolchain: "node.lock",
+                            argv: ["/bin/sh", "-c", "[ ! -d /tmp/state ] || echo run >>/tmp/state/runs; cat in \\"\\$@\\" >/tmp/out/text", "sh"],
+                            env: [],
+                            inputs: [Build.source("in", "in")],
+                            outputs: [Build.output("text", "text")],
+                        }),
+                    ),
+                ],
+            }
+            """))
+
+        def build(text, **extra):
+            """What the action made, and whether it ran."""
+            (repo / 'in').write_text(text + '\n')
+            log = self.cli('build', cwd=repo, env=dict(os.environ, **extra))
+            return (repo / 'result/text').read_text().split(), 'building //again' in log
+
+        self.assertEqual(build('a'), (['a', 'run'], True))
+        self.assertEqual(build('b'), (['b', 'run', 'run'], True))
+        self.assertEqual(build('a'), (['a', 'run'], False))
+        # What depends on earlier builds is not for others.
+        self.assertEqual(build('a', CI='true'), (['a'], True))
+        self.assertEqual(build('b', SIX_CACHE_SERVER=url), (['b'], True))
+        self.assertEqual(len(kept), 1)
+        build('c')
+        # A result that others can rely on comes first here too.
+        self.assertEqual(build('b'), (['b'], False))
+        self.assertEqual(build('d'), (['d'] + ['run'] * 4, True))
+        # Another repository could have put anything in its state.
+        other = self.work / 'other'
+        other.mkdir()
+        for name in ('plan.roc', 'in'):
+            shutil.copy(repo / name, other)
+        self.cli('build', cwd=other)
+        self.assertEqual((other / 'result/text').read_text(), 'd\nrun\n')
 
     def test_zig(self):
         for path, text in {

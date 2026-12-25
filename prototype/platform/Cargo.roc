@@ -707,6 +707,7 @@ Planned : {
 		lto : Str,
 		codegen_units : Try(U32, [Null]),
 		debuginfo : Str,
+		incremental : Bool,
 		debug_assertions : Bool,
 		overflow_checks : Bool,
 		panic : Str,
@@ -776,7 +777,7 @@ parse_units = |workspace, artifact, units_json, metadata_json, cfg| {
 			describe(workspace, checkouts, if (metadata.workspace_members.contains(unit.pkg_id)) outside else [], unit, info, targeted.contains(i), on_host.contains(i), artifact and plan.roots.contains(i))
 		},
 	)?
-	context = { crates, cfg }
+	context = { crates, cfg, members: metadata.workspace_members }
 	builds = crates.map_with_index(|_, i| i).fold_try(Dict.empty(), |done, i| assemble(context, done, i))?
 	checked = crates.map_with_index(|crate, i| (crate, i)).map_try(
 		|(crate, i)| {
@@ -925,7 +926,7 @@ describe = |workspace, checkouts, outside, unit, package_info, targeted, on_host
 has_programs : Planned, Package -> Bool
 has_programs = |unit, package_info| unit.target.kind == ["test"] and package_info.builds.any(|{ kind }| kind == ["bin"])
 
-Context : { crates : List(Crate), cfg : Conditions }
+Context : { crates : List(Crate), cfg : Conditions, members : List(Str) }
 
 ## The CARGO_CFG_ variables of build scripts.
 Conditions : { host : List(Build.Env), target : List(Build.Env) }
@@ -968,7 +969,8 @@ assemble = |context, start, i| if start.contains(i) {
 				Rustc => Bool.False
 				_ => Bool.True
 			}
-			if (told.any(|asked| asked.libraries.contains(cxx_library))) standard_cxx(crate.target).and_then(|library| cargo_task(name, scripted, with_cxx(action, library))) else cargo_task(name, scripted, action)
+			run = |whole_action| cargo_task(name, scripted, incremental(context.members, crate, tool, linked, whole_action))
+			if (told.any(|asked| asked.libraries.contains(cxx_library))) standard_cxx(crate.target).and_then(|library| run(with_cxx(action, library))) else run(action)
 		}
 	}
 	ready = Build.all(built.map(|need| need.build))
@@ -998,7 +1000,7 @@ assemble = |context, start, i| if start.contains(i) {
 		Doctest => making([], env)
 		_ => build
 	}
-	lint = |levels| step("${crate.task}/clippy", ["log"], |name, told| Oils.task(name, "cargo", rustc(Clippy(levels), crate, externs, linked, runs, inherited, told)))
+	lint = |levels| step("${crate.task}/clippy", ["log"], |name, told| Oils.task(name, "cargo", incremental(context.members, crate, Clippy(levels), linked, rustc(Clippy(levels), crate, externs, linked, runs, inherited, told))))
 	Ok(done.insert(i, { build, link, check, lint }))
 }
 
@@ -1017,6 +1019,31 @@ with_env : Build.Action, List(Build.Env) -> Build.Action
 with_env = |action, env| match action {
 	Run(spec) => Run({ ..spec, env: spec.env.concat(env) })
 	RunIn(spec) => RunIn({ ..spec, env: spec.env.concat(env) })
+	_ => action
+}
+
+## Lets rustc reuse its work on the workspace's members, where Cargo would. Other
+## crates with a path, such as patched ones, rarely change, and state would only
+## slow their first build and keep CI from sharing what uses them.
+##
+## One crate can link others with different features, and rustc reuses little
+## between those, so each such build has a state of its own. Cargo lists crates in
+## no fixed order, so a sum tells the features apart. If two agree, rustc copes.
+incremental : List(Str), Crate, [Rustc, Clippy(List(Str)), Rustdoc], List(Crate), Build.Action -> Build.Action
+incremental = |members, crate, tool, linked, action| match action {
+	Run({ toolchain: lock, argv, env, inputs, outputs }) if members.contains(crate.package_info.id) and crate.unit.profile.incremental and tool != Rustdoc => {
+		verb = if (tool == Rustc) "build" else "clippy"
+		features = linked.fold(0, |sum, one| one.unit.features.fold(sum, |total, feature| feature.to_utf8().fold(total, |bytes, byte| bytes + byte.to_u64())))
+		RunAgain({
+			state: Str.join_with([verb, crate.task, crate.directory, crate.unit.profile.name, features.to_str()].concat(crate.unit.features), "\n"),
+			again: ["-Cincremental=${Build.state_path}"],
+			toolchain: lock,
+			argv,
+			env,
+			inputs,
+			outputs,
+		})
+	}
 	_ => action
 }
 

@@ -88,12 +88,22 @@ pub const Action = struct {
     stdout: ?[]const u8 = null,
     /// The input directory the tool starts in, instead of the one above them.
     directory: ?[]const u8 = null,
+    /// What a tool can reuse from its last run, if the build `resumes`.
+    state: ?State = null,
 
-    /// Leaves an unused directory out, so it is not part of other actions' keys.
+    /// `name` is the workspace's name for a directory that stays between runs as
+    /// `/tmp/state`, and `again` the arguments that make the tool use it.
+    pub const State = struct { name: []const u8, again: []const []const u8 };
+
+    /// Leaves unused later fields out, so they are not part of other actions' keys.
     pub fn jsonStringify(self: Action, w: anytype) !void {
         try w.beginObject();
         inline for (@typeInfo(Action).@"struct".field_names) |field| {
-            if (!std.mem.eql(u8, field, "directory") or self.directory != null) {
+            const unused = if (std.mem.eql(u8, field, "directory"))
+                self.directory == null
+            else
+                std.mem.eql(u8, field, "state") and self.state == null;
+            if (!unused) {
                 try w.objectField(field);
                 try w.write(@field(self, field));
             }
@@ -1120,6 +1130,7 @@ pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) 
 /// All of the user's workspaces share what is here:
 /// - `store/DIGEST/NAME` holds outputs, and `actions/KEY` lists those of an action.
 /// - `sources` holds verified downloads.
+/// - `incremental` holds what tools reuse from their last runs.
 /// - `work` holds scratch space, so that a rename can move it to the store.
 /// - `locks` has a file for each lock, and `roots` one for each `result` link.
 /// - `lock` is for cleanups, which cleanup.zig explains with `cleaned` and `trash`.
@@ -1652,6 +1663,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     // shape the trees hashed below.
     var keyed = action;
     keyed.toolchain = "";
+    keyed.state = null;
     const keyed_inputs = try allocator.dupe(Input, action.inputs);
     for (keyed_inputs) |*input| {
         input.exclude = &.{};
@@ -1774,6 +1786,14 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     hash.final(&digest);
     const key = std.fmt.bytesToHex(digest, .lower);
     const receipt = try inCache(allocator, "actions/{s}", .{key});
+    // What a tool makes from its last run's state can depend on that, so it gets
+    // a key of its own, which is only for that state and never leaves this
+    // machine. Another repository could have put anything in its state. A result
+    // that others can rely on comes first. Other people's code gets no state.
+    const state = if (job.resumes and task.package == null) action.state else null;
+    const state_id = if (state) |s| try stateId(io, allocator, s.name) else undefined;
+    const resumed_key = if (state) |s| resumedKey(&key, &state_id, s.again) else key;
+    const resumed = try inCache(allocator, "actions/{s}", .{resumed_key});
     // Another graph or workspace may be running this action. Then its result is
     // this one's too. The first receipt stays, so that everyone sees one result.
     // Never wait for this lock during a turn: whoever holds it may wait for one.
@@ -1820,11 +1840,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         try writeReceipt(io, allocator, receipt, made.outputs);
         break :shared made.outputs;
     };
-    if (found) |made| {
+    if (found orelse if (state != null) try recall(io, allocator, resumed) else null) |made| {
         try log.print("cache hit {s}:\n", .{task.name});
         try logOutputs(allocator, log, task, made);
         job.stats.hits += 1;
-        return .{ .outputs = made, .key = try allocator.dupe(u8, &key) };
+        return .{ .outputs = made, .key = try allocator.dupe(u8, if (found != null) &key else &resumed_key) };
     }
     if (publisher != .compile and !job.prebuilt.allows(task.package.?)) {
         try job.prebuilt.explain(io, log, task.package.?, task.name, task.from[0], publisher);
@@ -2126,6 +2146,12 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         "--bind", try bindPath(allocator, work), "/tmp/out", "--chdir", start, "--clearenv",
     });
     for (action.env) |entry| try command.appendSlice(allocator, &.{ "--setenv", entry.name, entry.value });
+    if (state != null) {
+        const kept_state = try inCache(allocator, "incremental/{s}", .{state_id});
+        try cwd.createDirPath(io, kept_state);
+        try cleanup.use(io, allocator, kept_state);
+        try command.appendSlice(allocator, &.{ "--bind", kept_state, "/tmp/state" });
+    }
     if (windows) {
         try skeleton_tar.splatByteAll(0, 1024);
         try skeleton_tar.flush();
@@ -2146,8 +2172,27 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     defer if (windows) cwd.deleteFile(io, args_path) catch {};
     try command.append(allocator, "--");
     try command.appendSlice(allocator, action.argv);
+    if (state) |s| try command.appendSlice(allocator, s.again);
     try runTool(io, allocator, log, job, task, action, work, command.items, "pinned toolchain, network off, declared workspace files only", null);
-    return .{ .outputs = try publishResults(io, allocator, log, job, task, action, work, receipt), .key = try allocator.dupe(u8, &key) };
+    return .{ .outputs = try publishResults(io, allocator, log, job, task, action, work, resumed), .key = try allocator.dupe(u8, &resumed_key) };
+}
+
+/// The key of an action that uses its last run's state.
+fn resumedKey(key: []const u8, state_id: []const u8, again: []const []const u8) [64]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hashBytes(&hash, "six-resumed-v1");
+    hashBytes(&hash, key);
+    hashBytes(&hash, state_id);
+    for (again) |arg| hashBytes(&hash, arg);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
+}
+
+/// What the state `name` of this workspace is called in the user cache.
+fn stateId(io: std.Io, allocator: std.mem.Allocator, name: []const u8) ![64]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hashBytes(&hash, try std.process.currentPathAlloc(io, allocator));
+    hashBytes(&hash, name);
+    return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
 /// How a native Windows tool starts: in its input copies, with its own environment.
@@ -2432,6 +2477,9 @@ pub const Options = struct {
     /// Whether anyone wants the files that the group makes, or only to know that
     /// it builds.
     outputs: bool = true,
+    /// Whether tools may reuse what their last runs left. Only for results that
+    /// stay on this machine.
+    resumes: bool = false,
 };
 
 /// What a group built.
@@ -2462,6 +2510,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         job.prebuilt = &published;
         job.turns = &scheduler.turns;
         job.fail_fast = options.fail_fast;
+        job.resumes = options.resumes;
         job.lazy = scheduler.lazy;
         job.notices = &scheduler.workers.queue;
         if (report != null) job.messages = &scheduler.workers.queue;
@@ -3449,6 +3498,7 @@ pub const Job = struct {
     turns: *Scheduler.Turns = undefined,
     has_turn: bool = false,
     fail_fast: bool = false,
+    resumes: bool = false,
     /// As in the scheduler.
     lazy: bool = false,
     /// For a finished task, its result, whose files this job fetches.

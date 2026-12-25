@@ -95,9 +95,11 @@ fn copyAction(value: abi.AggregateOrFetchOrRun) !?engine.Action {
     }
     const stdout = try copyString(spec.stdout);
     const directory = try copyString(spec.directory);
+    const state = try copyString(spec.state);
     return .{
         .stdout = if (stdout.len > 0) stdout else null,
         .directory = if (directory.len > 0) directory else null,
+        .state = if (state.len > 0) .{ .name = state, .again = try copyStrings(spec.again) } else null,
         .toolchain = try copyString(spec.toolchain),
         .argv = try copyStrings(spec.argv),
         .env = env,

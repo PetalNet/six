@@ -7,7 +7,7 @@ Host := [].{
 		group : Str,
 		deps : List(Str),
 		action : [
-			Run({ toolchain : Str, argv : List(Str), env : List(Build.Env), inputs : List(Build.Input), outputs : List(Build.Output), stdout : Str, directory : Str }),
+			Run({ toolchain : Str, argv : List(Str), env : List(Build.Env), inputs : List(Build.Input), outputs : List(Build.Output), stdout : Str, directory : Str, state : Str, again : List(Str) }),
 			Fetch({ url : Str, digest : Str, unpack : Str, strip : U8 }),
 			Aggregate,
 		],
@@ -106,7 +106,8 @@ remember = |seen, tasks, path| tasks.fold(
 # this same program again on the data that led to it.
 lower : Str, Path, Build.Task -> Host.Task
 lower = |target, path, task| {
-	run = |spec, stdout, directory| Run({ toolchain: spec.toolchain, argv: spec.argv, env: spec.env, inputs: spec.inputs, outputs: spec.outputs, stdout, directory })
+	run = |spec, { stdout, directory, state, again }| Run({ toolchain: spec.toolchain, argv: spec.argv, env: spec.env, inputs: spec.inputs, outputs: spec.outputs, stdout, directory, state, again })
+	usual = { stdout: "", directory: "", state: "", again: [] }
 	here = { files: "", directory: "", plan: "", uses: [] }
 	plain = |action| { action, chooses: Bool.False, expands: [], origins: [], deps: task.deps, workspace: here }
 	expand = |inputs| run(
@@ -117,16 +118,16 @@ lower = |target, path, task| {
 			inputs: inputs.append(Build.text(target, "target")),
 			outputs: [Build.output("graph.json", "graph.json")],
 		},
-		"",
-		"",
+		usual,
 	)
 	lowered = match task.action {
 		Aggregate => plain(Aggregate)
-		Act(Run(spec)) => plain(run(spec, "", ""))
+		Act(Run(spec)) => plain(run(spec, usual))
+		Act(RunAgain(spec)) => plain(run(spec, { ..usual, state: spec.state, again: spec.again }))
 		Act(Capture({ toolchain, argv, env, inputs, output })) => plain(
-			run({ toolchain, argv, env, inputs, outputs: [Build.output(output, output)] }, output, ""),
+			run({ toolchain, argv, env, inputs, outputs: [Build.output(output, output)] }, { ..usual, stdout: output }),
 		)
-		Act(RunIn(spec)) => plain(run({ ..spec, outputs: spec.outputs.append(Build.output(spec.stdout, spec.stdout)) }, spec.stdout, spec.directory))
+		Act(RunIn(spec)) => plain(run({ ..spec, outputs: spec.outputs.append(Build.output(spec.stdout, spec.stdout)) }, { ..usual, stdout: spec.stdout, directory: spec.directory }))
 		Fetch({ url, digest: expected, unpack }) => {
 			digest = match expected {
 				Sha256(hex) => "sha256:${hex}"

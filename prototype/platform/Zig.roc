@@ -149,6 +149,7 @@ Zig := [].{
 			Run(spec) => libc(spec.toolchain, flags).map(|built| Run({ ..spec, argv: argv(spec.argv), env: envs(spec.env), inputs: inputs(spec.inputs, built) }))
 			Capture(spec) => libc(spec.toolchain, flags).map(|built| Capture({ ..spec, argv: argv(spec.argv), env: envs(spec.env), inputs: inputs(spec.inputs, built) }))
 			RunIn(spec) => libc(spec.toolchain, flags).map(|built| RunIn({ ..spec, argv: argv(spec.argv), env: envs(spec.env), inputs: inputs(spec.inputs, built) }))
+			RunAgain(spec) => libc(spec.toolchain, flags).map(|built| RunAgain({ ..spec, argv: argv(spec.argv), env: envs(spec.env), inputs: inputs(spec.inputs, built) }))
 		}
 	}
 
