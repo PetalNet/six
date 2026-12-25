@@ -40,6 +40,12 @@ EOF
   chmod +x "$1/dart"
 }
 
+# Decompresses the archive /six/archive, whose URL ends in $1, if that is most
+# of the work of unpacking it. Runs in the sandbox, where several do at once.
+inflate() {
+  case $1 in *.tar.xz) xz -dc /six/archive > /six/scratch/plain ;; esac
+}
+
 # Adds the archive /six/archive, whose URL ends in $1, to /six/root. Runs in the
 # sandbox, because it runs installers and an archive's links can lead anywhere.
 unpack() {
@@ -80,14 +86,14 @@ unpack() {
     ZigGlue.roc) cp "$archive" "$root/ZigGlue.roc" ;;
     node-v*-linux-*.tar.xz)
       mkdir -p "$root/usr/local"
-      tar -xJf "$archive" -C "$root/usr/local" --strip-components=1 ;;
+      tar -xf "$archive" -C "$root/usr/local" --strip-components=1 ;;
     flutter_linux_*.tar.xz)
       # Without .git, the tool reads its version from a file instead of
       # asking git. It makes the package list that goes in .dart_tool on its
       # first run, which here is an action, so later ones find it there.
       ios=$root/opt/flutter/bin/cache/artifacts
       mkdir -p "$ios"/lib{imobiledevice,usbmuxd} "$root"/usr/{bin,lib}
-      tar -xJf "$archive" -C "$root/opt" --exclude=flutter/{.git,packages/flutter_tools/.dart_tool}
+      tar -xf "$archive" -C "$root/opt" --exclude=flutter/{.git,packages/flutter_tools/.dart_tool}
       ln -s /tmp/work/.six/flutter/config "$root/opt/flutter/packages/flutter_tools/.dart_tool"
       ln -s /opt/flutter/bin/cache/dart-sdk "$root/usr/lib/dart"
       offline_plugins "$root/opt/flutter/bin/cache/dart-sdk/bin"
@@ -110,27 +116,30 @@ unpack() {
         done < "$root/etc/busybox-paths.d/busybox"
       fi ;;
     *.tar.xz)
-      tar -xJf "$archive"
+      tar -xf "$archive"
       (cd "${name%.tar.xz}" && ./install.sh --destdir="$root" --prefix=/usr/local --disable-ldconfig >/dev/null) ;;
     *) echo "unsupported toolchain archive: $name" >&2; exit 1 ;;
   esac
 }
 
-# Runs unpack with the host's own tools, and without its other files or network.
-sandboxed_unpack() {
-  local system=() dir
+# Runs the function $1 on $archive, whose URL ends in $2, with the host's own
+# tools, and without its other files or network. Only unpack sees the toolchain.
+sandboxed() {
+  local system=() dir root=()
   for dir in /bin /sbin /lib /lib32 /lib64; do
     if [[ -L $dir ]]; then system+=(--symlink "$(readlink "$dir")" "$dir")
     elif [[ -d $dir ]]; then system+=(--ro-bind "$dir" "$dir"); fi
   done
-  mkdir "$staging/scratch"
+  [[ $1 != unpack ]] || root=(--bind "$staging/root" /six/root)
+  mkdir "$archive.scratch"
   bwrap --die-with-parent --unshare-all --new-session --clearenv --setenv PATH /usr/local/bin:/usr/bin:/bin \
     --ro-bind /usr /usr "${system[@]}" --ro-bind-try /etc/alternatives /etc/alternatives \
     --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --proc /proc --dev /dev --tmpfs /tmp \
-    --ro-bind "$staging/lock" /six/lock --ro-bind "$staging/archive" /six/archive \
-    --bind "$staging/root" /six/root --bind "$staging/scratch" /six/scratch --chdir /six/scratch \
-    -- bash -euo pipefail -c "$(declare -f offline_plugins unpack); unpack \"\$1\"" unpack "$1" </dev/null 9>&-
-  rm -rf "$staging/scratch"
+    --ro-bind "$staging/lock" /six/lock --ro-bind "$archive" /six/archive \
+    "${root[@]}" --bind "$archive.scratch" /six/scratch --chdir /six/scratch \
+    -- bash -euo pipefail -c "$(declare -f offline_plugins inflate unpack); $1 \"\$1\"" "$1" "$2" </dev/null 9>&-
+  [[ ! -e $archive.scratch/plain ]] || mv "$archive.scratch/plain" "$archive"
+  rm -rf "$archive.scratch"
 }
 
 # A copy of https://ziglang.org/download/community-mirrors.txt for when that is
@@ -154,7 +163,7 @@ https://zig.vortan.dev/zig
 https://pkg.alexrp.com/zig
 '
 
-# Downloads $2, whose digest is $1, to $staging/archive. Zig asks automated
+# Downloads $2, whose digest is $1, to $archive. Zig asks automated
 # downloads to use its community's mirrors, because ziglang.org is one slow
 # machine. The digest makes any mirror safe. The mirrors' speed limit is high so
 # that a slow one gives way to the next, and ziglang.org's is only for stalls.
@@ -166,15 +175,15 @@ fetch() {
       mirrors=$(shuf <<< "$zig_mirrors")
     while read -r mirror; do
       if curl --proto '=https' -fsSL --connect-timeout 5 --speed-limit 500000 --speed-time 10 --max-time 180 \
-        "$mirror/${url##*/}?source=six" -o "$staging/archive" && verify "$checksum"; then return; fi
+        "$mirror/${url##*/}?source=six" -o "$archive" && verify "$checksum"; then return; fi
       echo "Zig mirror $mirror failed" >&2
     done < <(grep '^https://' <<< "$mirrors")
   fi
-  curl --compressed --retry 3 --proto '=https' -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 30 "$url" -o "$staging/archive"
+  curl --compressed --retry 3 --proto '=https' -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 30 "$url" -o "$archive"
   verify "$checksum"
 }
 
-verify() { echo "$1  $staging/archive" | sha256sum -c --quiet; }
+verify() { echo "$1  $archive" | sha256sum -c --quiet; }
 
 assemble() (
   staging=$(mktemp -d .out/toolchains/.stage.XXXXXX)
@@ -185,12 +194,22 @@ assemble() (
   [[ ! -f "$base/.complete" ]] || { touch "$base/.complete"; exit 0; }
   echo "Provisioning ${1##*/} in $PWD/$base" >&2
   mkdir -p "$staging"/root/{proc,dev,tmp}
+  # Downloading and decompressing take the longest, so the archives do both
+  # side by side. A later archive can replace an earlier one's files, so they
+  # join the toolchain one at a time, in the lock's order.
+  local pids=() names=() archive i
   while read -r checksum url || [[ -n $checksum ]]; do
     [[ $checksum =~ ^[0-9a-f]{64}$ && $url == https://* ]] || exit 1
-    fetch "$checksum" "$url"
-    sandboxed_unpack "${url##*/}"
-    rm "$staging/archive"
+    archive=$staging/archive.${#pids[@]}
+    (fetch "$checksum" "$url" && sandboxed inflate "${url##*/}") &
+    pids+=($!) names+=("${url##*/}")
   done < "$staging/lock"
+  for i in "${!pids[@]}"; do
+    archive=$staging/archive.$i
+    wait "${pids[i]}"
+    sandboxed unpack "${names[i]}"
+    rm "$archive"
+  done
   cmp "$1" "$staging/lock"
   touch "$staging/.complete"
   mv -T "$staging" "$base"

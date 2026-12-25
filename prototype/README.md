@@ -401,7 +401,8 @@ Linux do not see each other's lock on `.out`, and each has a store of its own.
 ## The seed builds a sandboxed copy of six
 
 [`provision.sh`](provision.sh) verifies each download against a SHA-256 pin
-before extraction, and unpacks it in a sandbox. It gets Zig from
+before extraction, and unpacks it in a sandbox. It downloads and decompresses a lock's
+archives side by side, and unpacks them in the lock's order. It gets Zig from
 up to four random [community mirrors](https://ziglang.org/download/community-mirrors/),
 leaving any that sends less than 500 KB/s for 10 seconds, and then from ziglang.org.
 If ziglang.org does not send its list of mirrors within 10 seconds, the script tries every mirror in the copy it carries.
