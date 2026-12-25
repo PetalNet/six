@@ -1440,7 +1440,12 @@ It reuses that snapshot only for the same declared plan values; this is an
 analysis cache, not an action result. The selected group and its prerequisites
 determine which actions run. Six runs one action per available CPU, up to
 eight by default. Set `SIX_JOBS` to a number from 1 through 256 to override
-that limit. Downloads have a limit of their own, 16 or `SIX_DOWNLOADS`, so a slow one
+that limit. When more actions are ready than may run, the one that the longest chain of
+work waits for goes first, by the times in `.out/times.json`. Until a choice is made,
+that chain counts how long what it chose took in earlier builds. On Linux it also keeps the
+CPU: while its tool runs, the tools of actions with less behind them get a lower
+priority, so they use what that one leaves. A tool keeps the lower priority until it
+ends. Downloads have a limit of their own, 16 or `SIX_DOWNLOADS`, so a slow one
 does not hold up a compiler. Retries, and downloads that become ready later, can briefly
 exceed it. For a persistent executor, set both when starting `six serve` and
 check them with `six status`. Each action has separate input snapshots

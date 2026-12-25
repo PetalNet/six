@@ -2311,6 +2311,8 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
             .environ_map = if (native_run) |n| n.env else null,
             .start_suspended = native_run != null,
             .create_no_window = native_run != null,
+            // A group of its own lets the scheduler reach all that the tool starts.
+            .pgid = if (windows) null else 0,
         }) catch |err| {
             if (windows and native_run == null and err == error.FileNotFound) return error.WslUnavailable;
             return err;
@@ -2326,6 +2328,16 @@ fn runTool(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job: *
                 return error.JobObjectFailed;
             }
             break :blk try child.wait(io);
+        }
+        // A choice is quick, and nobody knows what waits for it.
+        const ranked = !windows and job.urgency == job.rank;
+        const group = child.id.?;
+        if (ranked) job.turns.began(io, job.rank, group);
+        defer if (ranked) job.turns.ended(io, group);
+        // bwrap starts the sandbox's first process about now.
+        if (ranked) {
+            try std.Io.sleep(io, .fromMilliseconds(50), .awake);
+            job.turns.again(io);
         }
         break :blk try child.wait(io);
     };
@@ -2962,15 +2974,81 @@ pub const Scheduler = struct {
         missed: bool = false,
         /// Whether the server lost the files, so that the task runs after all.
         lost: bool = false,
+        /// What `rank` found, until the graph changes.
+        rank: ?u64 = null,
+        /// When a choosing task chose something that was still to build.
+        chose: ?std.Io.Timestamp = null,
     };
     /// Tasks that share a limit. Downloads wait for the network and actions for
     /// the CPU, so neither takes the other's place.
     const Lane = struct { jobs: []Job, ready: std.ArrayList(usize) = .empty, head: usize = 0 };
     /// Which actions may use the CPU. One that waits for a cache lets another in.
+    /// The most urgent action goes first.
     const Turns = struct {
-        free: std.Io.Semaphore,
+        mutex: std.Io.Mutex = .init,
+        freed: std.Io.Condition = .init,
+        free: usize,
+        /// How urgent each action is that waits for a turn.
+        waiting: std.ArrayList(u64),
+        /// The tools that run, other than choices.
+        running: std.ArrayList(Tool),
         /// Set after a failure if nothing more may start.
         stopped: std.atomic.Value(bool) = .init(false),
+
+        fn top(ranks: []const u64) u64 {
+            var best: u64 = 0;
+            for (ranks) |one| best = @max(best, one);
+            return best;
+        }
+
+        fn remove(ranks: *std.ArrayList(u64), one: u64) void {
+            _ = ranks.swapRemove(std.mem.findScalar(u64, ranks.items, one).?);
+        }
+
+        /// A tool, in a process group of its own, and its action's rank.
+        const Tool = struct { chain: u64, group: std.posix.pid_t, yields: bool };
+
+        /// The tool that the rest of the build waits for longest keeps the CPU,
+        /// and the others take what it leaves. Nobody without privileges can
+        /// give a tool the CPU back, so a tool that yields does so until it ends.
+        fn began(turns: *Turns, io: std.Io, chain: u64, group: std.posix.pid_t) void {
+            turns.mutex.lockUncancelable(io);
+            defer turns.mutex.unlock(io);
+            var yields = false;
+            for (turns.running.items) |*other| {
+                if (other.chain > chain) yields = true else if (other.chain < chain) other.yields = true;
+            }
+            turns.running.appendAssumeCapacity(.{ .chain = chain, .group = group, .yields = yields });
+            turns.settle();
+        }
+
+        fn ended(turns: *Turns, io: std.Io, group: std.posix.pid_t) void {
+            turns.mutex.lockUncancelable(io);
+            defer turns.mutex.unlock(io);
+            for (turns.running.items, 0..) |tool, at| if (tool.group == group) {
+                _ = turns.running.swapRemove(at);
+                break;
+            };
+            turns.settle();
+        }
+
+        fn again(turns: *Turns, io: std.Io) void {
+            turns.mutex.lockUncancelable(io);
+            defer turns.mutex.unlock(io);
+            turns.settle();
+        }
+
+        /// Lowers the priority of every thread of the tools that yield, and so
+        /// of what those start. A process or thread that was only starting
+        /// during an earlier call kept its priority, so every call repeats
+        /// this for all of them. A tool that left its group runs as it used to.
+        fn settle(turns: *Turns) void {
+            if (windows) return;
+            const PRIO_PGRP = 1;
+            for (turns.running.items) |tool| {
+                if (tool.yields) _ = std.os.linux.syscall3(.setpriority, PRIO_PGRP, @intCast(tool.group), 10);
+            }
+        }
     };
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -2995,6 +3073,8 @@ pub const Scheduler = struct {
     running: usize = 0,
     fail_fast: bool,
     failed: bool = false,
+    /// Whether a task has more consumers than when `rank` last looked.
+    stale: bool = false,
     /// Whether files that a cache holds come only once something reads them.
     /// Others rely on what these builds leave in the store.
     lazy: bool,
@@ -3022,7 +3102,7 @@ pub const Scheduler = struct {
             .jobs = jobs,
             .actions = .{ .jobs = jobs[0..actions] },
             .downloads = .{ .jobs = jobs[actions..] },
-            .turns = .{ .free = .{ .permits = options.jobs } },
+            .turns = .{ .free = options.jobs, .waiting = try .initCapacity(a, jobs.len), .running = try .initCapacity(a, jobs.len) },
             .workers = .init(io, try a.alloc(Message, jobs.len)),
         };
     }
@@ -3057,6 +3137,7 @@ pub const Scheduler = struct {
             if (child.done) continue;
             try self.activate(tasks, dep);
             try child.consumers.append(self.allocator, i);
+            self.stale = true;
             node.remaining += 1;
             if (node.blocker == null) node.blocker = if (child.failure != null) @intCast(dep) else child.blocker;
         }
@@ -3167,11 +3248,13 @@ pub const Scheduler = struct {
     fn redirect(self: *Scheduler, tasks: []const Task, i: u32, result: u32) !void {
         const node = &self.nodes[i];
         node.result = result;
+        self.stale = true;
         try self.log.print("{s} chose {s}\n", .{ tasks[i].name, tasks[result].name });
         try self.activate(tasks, result);
         const target = &self.nodes[result];
         if (target.done) return self.ready.appendAssumeCapacity(i);
         try target.consumers.append(self.allocator, i);
+        node.chose = .now(self.io, .awake);
         node.remaining = 1;
         node.blocker = if (target.failure != null) result else target.blocker;
         if (node.blocker) |failure| try self.skip(i, failure);
@@ -3209,6 +3292,35 @@ pub const Scheduler = struct {
         const batch = self.batches.getLastOrNull() orelse return null;
         return if (place - self.batch_start < batch.items.len) &batch.items[place - self.batch_start] else null;
     }
+
+    /// How long the build still takes once `i` starts, if nothing held it up
+    /// after that: its own time in earlier builds, and the longest chain of the
+    /// tasks that wait for it. What has never run counts as half a second. A
+    /// choice hides what it leads to until it is made, so until then it counts
+    /// as long as what it chose took in earlier builds.
+    fn rank(self: *Scheduler, tasks: []const Task, i: usize) u64 {
+        const node = &self.nodes[i];
+        if (node.rank) |known| return known;
+        var after: u64 = 0;
+        for (node.consumers.items) |consumer| after = @max(after, self.rank(tasks, consumer));
+        var buffer: [1024]u8 = undefined;
+        if (tasks[i].chooses and node.result == null) {
+            if (std.fmt.bufPrint(&buffer, led_to, .{tasks[i].name})) |key| after += self.times.expected(key) orelse 0 else |_| {}
+        }
+        const own: u64 = if (tasks[i].action == null) 0 else self.times.expected(tasks[i].name) orelse 500;
+        node.rank = own + after;
+        return own + after;
+    }
+
+    /// The order in which actions get a place and the CPU. Nobody knows what
+    /// follows a choice, and it is quick, so it comes before the rest.
+    fn urgency(self: *Scheduler, tasks: []const Task, i: usize) u64 {
+        if (tasks[i].chooses and self.nodes[i].result == null) return std.math.maxInt(u64);
+        return self.rank(tasks, i);
+    }
+
+    /// Where `times` keeps how long the build worked on what a choosing task chose.
+    const led_to = "{s} led to";
 
     fn enqueue(self: *Scheduler, tasks: []const Task, i: usize) !void {
         try (if (tasks[i].fetch != null) &self.downloads else &self.actions).ready.append(self.allocator, i);
@@ -3296,7 +3408,14 @@ pub const Scheduler = struct {
             while (self.head < self.ready.items.len) {
                 const i = self.ready.items[self.head];
                 self.head += 1;
-                if (self.nodes[i].result) |result| self.results[i] = self.results[result];
+                if (self.nodes[i].result) |result| {
+                    self.results[i] = self.results[result];
+                    // Less is what a cache held, which says nothing of the next build.
+                    if (self.nodes[i].chose) |chose| {
+                        const ms: u64 = @intCast(chose.durationTo(.now(self.io, .awake)).toMilliseconds());
+                        if (ms >= 500) try self.times.add(try std.fmt.allocPrint(self.allocator, led_to, .{tasks[i].name}), ms);
+                    }
+                }
                 if ((tasks[i].action == null and tasks[i].fetch == null) or self.nodes[i].result != null)
                     self.complete(i)
                 else if (!try self.postpone(tasks, i))
@@ -3307,7 +3426,20 @@ pub const Scheduler = struct {
                     const job = for (lane.jobs) |*slot| {
                         if (!slot.busy) break slot;
                     } else break;
-                    if (lane == &self.downloads) try self.shareDownloads(tasks);
+                    if (lane == &self.downloads) try self.shareDownloads(tasks) else {
+                        if (self.stale) for (self.nodes[0..tasks.len]) |*node| {
+                            node.rank = null;
+                        };
+                        self.stale = false;
+                        const waiting = lane.ready.items[lane.head..];
+                        var best: usize = 0;
+                        for (waiting, 0..) |candidate, at| {
+                            if (self.urgency(tasks, candidate) > self.urgency(tasks, waiting[best])) best = at;
+                        }
+                        std.mem.swap(usize, &waiting[0], &waiting[best]);
+                        job.urgency = self.urgency(tasks, waiting[0]);
+                        job.rank = self.rank(tasks, waiting[0]);
+                    }
                     const i = lane.ready.items[lane.head];
                     job.shared = if (lane == &self.downloads) self.sharedItem(lane.head) else null;
                     lane.head += 1;
@@ -3532,6 +3664,9 @@ pub const Job = struct {
     prebuilt: *prebuilt.Session = undefined,
     turns: *Scheduler.Turns = undefined,
     has_turn: bool = false,
+    /// As in the scheduler.
+    urgency: u64 = 0,
+    rank: u64 = 0,
     fail_fast: bool = false,
     resumes: bool = false,
     /// As in the scheduler.
@@ -3556,15 +3691,26 @@ pub const Job = struct {
 
     /// Waits until this action may use the CPU.
     fn takeTurn(job: *Job, io: std.Io) error{NotStarted}!void {
-        job.turns.free.waitUncancelable(io);
+        const turns = job.turns;
+        turns.mutex.lockUncancelable(io);
+        defer turns.mutex.unlock(io);
+        turns.waiting.appendAssumeCapacity(job.urgency);
+        while (turns.free == 0 or job.urgency < Scheduler.Turns.top(turns.waiting.items)) turns.freed.waitUncancelable(io, &turns.mutex);
+        Scheduler.Turns.remove(&turns.waiting, job.urgency);
+        turns.free -= 1;
         job.has_turn = true;
-        if (job.turns.stopped.load(.acquire)) return error.NotStarted;
+        if (turns.free > 0) turns.freed.broadcast(io);
+        if (turns.stopped.load(.acquire)) return error.NotStarted;
     }
 
     fn endTurn(job: *Job, io: std.Io) void {
         if (!job.has_turn) return;
         job.has_turn = false;
-        job.turns.free.post(io);
+        const turns = job.turns;
+        turns.mutex.lockUncancelable(io);
+        turns.free += 1;
+        turns.mutex.unlock(io);
+        turns.freed.broadcast(io);
     }
 
     /// Names other people's code before a tool compiles it.

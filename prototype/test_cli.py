@@ -994,6 +994,54 @@ fi
         env = dict(os.environ, PATH=f"{self.work}:{os.environ['PATH']}", SIX_JOBS='3')
         self.assertEqual(self.cli('build', 'all', env=env).count('building //t'), 8)
 
+    def test_longest_first(self):
+        # Without times, actions start in the plan's order and share the CPU alike.
+        tasks = [('quick0', 'true'), ('slow', 'sleep 2'), ('quick1', 'true'), ('quick2', 'true')]
+        repo = self.workspace('repo', [(f'//{name}', 'runtime', f': 1; {script}; /bin/busybox nice > text{i}', [f'Build.output("text{i}", "text{i}")']) for i, (name, script) in enumerate(tasks)])
+
+        def build(repo, jobs):
+            """The tasks in the order that they started. The next build runs them all again."""
+            events = [json.loads(line) for line in self.cli('build', '--json', cwd=repo, env=dict(os.environ, SIX_JOBS=jobs), brief=True).splitlines() if line.startswith('{')]
+            names = {event['id']: event['name'] for event in events if event['event'] == 'task'}
+            plan = repo / 'plan.roc'
+            plan.write_text(re.sub(r': (\d+);', lambda count: f': {int(count[1]) + 1};', plan.read_text()))
+            return [names[event['id']] for event in events if event['event'] == 'started']
+
+        def levels():
+            """The priority that each task ran at."""
+            return [int((repo / f'result/text{i}').read_text()) for i in range(4)]
+
+        mine = os.nice(0)
+        self.assertEqual((build(repo, '1'), levels()), (['//quick0', '//slow', '//quick1', '//quick2'], [mine] * 4))
+        # The action that took longest last time goes first.
+        self.assertEqual(build(repo, '1')[0], '//slow')
+        # It keeps the CPU: the tools that run beside it give way to it.
+        build(repo, '2')
+        self.assertEqual((levels()[1], sorted(levels())[2:]), (mine, [max(mine, 10)] * 2))
+
+        # A choice hides what it leads to. What it led to last time counts for
+        # the action that it waits for, which here took no time itself.
+        hidden = self.work / 'hidden'
+        (hidden / '.out').mkdir(parents=True)
+        (hidden / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            sh = |name, script| Build.task(name, "runtime", Run({
+                toolchain: "node.lock", argv: ["/bin/sh", "-ec", ": 1; ${script}; echo > /tmp/out/text"], env: [{ name: "PATH", value: "/bin" }], inputs: [], outputs: [Build.output("text", "text")],
+            }))
+
+            later = sh("//first", "true").and_then(|built| Build.read(built, "text", |text| Ok(text))).and_then(|_| sh("//hidden", "sleep 3"))
+
+            plan : Plan
+            plan = { outputs: [sh("//known", "sleep 1"), Build.target({ name: "//later", group: "runtime", outputs: ["text"] }, later)] }
+            """))
+        build(hidden, '1')
+        order = build(hidden, '1')
+        self.assertLess(order.index('//first'), order.index('//known'))
+
     def test_download_limit(self):
         # Downloads that wait for an action take none of its slots.
         def stalled(data):
@@ -1081,9 +1129,11 @@ fi
             self.assertCountEqual([line for line in summary if line not in refused], [
                 'failed broken: BuildFailed', 'failed also-broken: BuildFailed', 'failed part: BuildFailed',
                 'skipped user: needs broken', 'skipped top: needs broken', 'skipped chosen-user: needs part', 'six: BuildFailed'])
-        # With one slot, nothing starts after the first failure.
+        # With one slot, nothing starts after the first failure. Without times,
+        # that is the first in the plan.
         for path in (self.shared / 'actions').iterdir():
             path.unlink()
+        (self.out / 'times.json').unlink()
         log = self.cli('build', 'all', '--fail-fast', env=env, code=1)
         self.assertIn('first reason', log)
         self.assertNotIn('second reason', log)
