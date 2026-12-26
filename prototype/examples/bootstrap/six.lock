@@ -1,3 +1,4 @@
+3ebda2e0c464c106b029be1b03f16dbf5ab21aba56cf7550af70f883e9cb23fd https://codeload.github.com/fosslinux/live-bootstrap/tar.gz/390b0f2633f1fbcf0da8120fae580df6ab81e178
 3a6909d5f8b81c43e86815f121384b03ed7ce219fc53ebe56a69a9aa609540db https://codeload.github.com/oriansj/M2-Mesoplanet/tar.gz/4b011a85da73a7c97212468d41f17e806ba99547
 22f938f979db691cceb1a5a9047b96cc1a4cab48bf1ddf0e07cc1a7b9b3661eb https://codeload.github.com/oriansj/M2-Planet/tar.gz/bd2fe4b0659fd0ad3f476a5ad0ef801bd134665d
 0c31bb2bab10283ce7f5fdac75819f42ebe92f1aea75b0b4281f0b1cd76200ec https://codeload.github.com/oriansj/M2libc/tar.gz/68a23cfd05d5a355ba7a30c770d684cbe86fcc4e
@@ -6,16 +7,3 @@
 023a6ffb3c42cf2e3b390bfce0248d7188885945a0a7ec17e4204682676315ec https://codeload.github.com/oriansj/mescc-tools/tar.gz/5adfbf3364261a77109878a56b100aeeb6ef9ac4
 561b40bfe81dde93fdbe5d2141108805f3fbcbbff11bcfd30a685da4a7a43e44 https://codeload.github.com/oriansj/stage0-posix-x86/tar.gz/3b9c2bb6d4155e4f2e5f642b5e0f59255dfc5934
 b01db7535d2b3389ebfe386d693a69e6e4c0e070f6d238fd27dc071ce7656414 https://codeload.github.com/oriansj/stage0-posix/tar.gz/45d90f5955b6907dc6cdea9ebafce558359edcd3
-aef7f80b934e34de04035b4742fae33a04034ab27df37e18f502be054d665fbb https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/simple-patch-1.0/src/simple-patch.c
-5d5b6c06c84d2e7799b802c8db76e36c1f665fab4a3ab3ae54e6af0dffca9dab https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.26/simple-patches/addback-fileopen.after
-9c7ee9b3c8b3ce40b24b7fa3d501010defa745473e0d671ebe36319440c6c50b https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.26/simple-patches/addback-fileopen.before
-37862cbb53b3276b346ad769917dce7dcc78b861a8f58265eb33411002e851cc https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.26/simple-patches/remove-fileopen.after
-dbc7c0679325d0b9729eb87408f4a9e48fdc976257636b589fe097b2d1681aec https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.26/simple-patches/remove-fileopen.before
-5d5b6c06c84d2e7799b802c8db76e36c1f665fab4a3ab3ae54e6af0dffca9dab https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.27/simple-patches/addback-fileopen.after
-9c7ee9b3c8b3ce40b24b7fa3d501010defa745473e0d671ebe36319440c6c50b https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.27/simple-patches/addback-fileopen.before
-6a5081dc64702ae15dcf0b9635fc05965d79fe30c413d67f2ab3313deddb763a https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.27/simple-patches/check-reloc-null.after
-c485c29422bfe8bcd2a3c0fa378e72e27c638002c3baf7a3883c26ad9fd20e83 https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.27/simple-patches/check-reloc-null.before
-1d8e1592923a2a8c0f6fdd8595954542f8a4d71e2f85ca02d417cd097fb6bfb8 https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.27/simple-patches/fiwix-paddr.after
-66ec6fb1af48200589e9c167ec4468cd2bfcb5b135ee9f650876fbd2666cfcaf https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.27/simple-patches/fiwix-paddr.before
-37862cbb53b3276b346ad769917dce7dcc78b861a8f58265eb33411002e851cc https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.27/simple-patches/remove-fileopen.after
-dbc7c0679325d0b9729eb87408f4a9e48fdc976257636b589fe097b2d1681aec https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/tcc-0.9.27/simple-patches/remove-fileopen.before

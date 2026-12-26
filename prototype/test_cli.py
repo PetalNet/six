@@ -998,6 +998,51 @@ class Six(unittest.TestCase):
         self.assertEqual((example / 'result/rooted').read_text(), f"{hashlib.sha256(b'six' + bytes([10])).hexdigest()}  etc/words\n")
         self.assertIn('InvalidPath', self.cli('build', 'hidden', cwd=example, code=1))
 
+    def test_root_layers(self):
+        # Kept trees are the layers of a root. A later one replaces the files and
+        # links of an earlier one, and the action writes to its own copy of each.
+        repo = self.work / 'layers'
+        (repo / '.out').mkdir(parents=True)
+        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Plan
+
+            layer = |name, script| Build.task("//${name}", "layers", Run({
+                toolchain: "node.lock", argv: ["/bin/sh", "-ec", "mkdir /tmp/out/root; cd /tmp/out/root; ${script}"], env: [{ name: "PATH", value: "/bin" }], inputs: [], outputs: [Build.tree("root", "")],
+            }))
+
+            on = |name| Build.overlay({ producer: "//${name}" }, "root", "")
+
+            sees = |name, toolchain, inputs, script| Build.task("//${name}", name, Capture({ toolchain, argv: ["/bin/sh", "-ec", script], env: [{ name: "PATH", value: "/bin" }], inputs, output: name }))
+
+            plan : Plan
+            plan = {
+                outputs: [
+                    layer("base", "mkdir bin lib etc; cp /bin/busybox bin; cp /lib/ld-musl-x86_64.so.1 lib; ln -s busybox bin/sh; ln -s busybox bin/cat; echo base >etc/name; echo base >etc/kept; ln -s name etc/alias"),
+                    layer("top", "mkdir etc usr; echo top >etc/name; ln -s kept etc/alias; ln -s ../bin usr/bin"),
+                    layer("through", "mkdir -p usr/bin; echo x >usr/bin/x"),
+                    layer("scratch", "mkdir tmp; echo x >tmp/x"),
+                    sees("rooted", Build.inputs_as_root, [on("base"), on("top")], "cat /etc/name /etc/kept /etc/alias; echo mine >/etc/name; /usr/bin/cat /etc/name; busybox readlink /etc/alias"),
+                    sees("beside", "node.lock", [Build.text("own", "dir/etc/own"), Build.overlay({ producer: "//top" }, "root", "dir")], "cat dir/etc/own dir/etc/name; busybox readlink dir/etc/alias"),
+                    sees("linked", Build.inputs_as_root, [on("base"), on("top"), on("through")], "true"),
+                    sees("taken", Build.inputs_as_root, [on("base"), on("scratch")], "true"),
+                    sees("hidden", Build.inputs_as_root, [on("base"), Build.text("x", "etc/name")], "true"),
+                    sees("unrooted", "node.lock", [on("top")], "true"),
+                ],
+            }
+            """))
+        self.cli('build', 'rooted', cwd=repo)
+        self.assertEqual((repo / 'result/rooted').read_text(), 'top\nbase\nbase\nmine\nkept\n')
+        self.assertEqual(sorted(path.read_text() for path in (self.shared / 'store').glob('*/root/etc/name')), ['base\n', 'top\n'])
+        self.cli('build', 'beside', cwd=repo)
+        self.assertEqual((repo / 'result/beside').read_text(), 'owntop\nkept\n')
+        # No layer goes through an earlier one's link, or where Six or another
+        # input has a mount. Only an action whose inputs are the root has one.
+        for group, reason in [('linked', 'OverlappingInputPath'), ('taken', 'InvalidPath'), ('hidden', 'OverlappingInputPath'), ('unrooted', 'InvalidPath')]:
+            self.assertIn(reason, self.cli('build', group, cwd=repo, code=1))
+
     def test_job_limit(self):
         for value in ['0', '257', 'auto']:
             self.assertIn('InvalidJobLimit', self.cli('build', env=dict(os.environ, SIX_JOBS=value), code=1))

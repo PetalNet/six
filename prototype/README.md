@@ -1337,7 +1337,10 @@ each command. `Build.inputs_as_root` also pins nothing, and makes the inputs the
 the sandbox in place of `/tmp/work`: the input `usr/bin/cc` is the program
 `/usr/bin/cc`, and the action starts in `/`. That is for a tool that looks for its
 files at fixed paths, as a compiler that an earlier action built does. No input can
-be in `proc`, `dev` or `tmp`, and Windows has no such actions.
+be in `proc`, `dev` or `tmp`, and Windows has no such actions. There, a `Build.overlay`
+with the path `""` lays a `Build.tree` on the root itself. Several are the layers of a
+file system: each step of the example installs into its own tree, and the steps after
+it see them all in `/usr`.
 
 The same plan runs on ARM64 Linux, where `NAME.lock` means its ARM64 sibling
 `NAME-aarch64.lock`. Six carries siblings for `bootstrap.lock`, `node.lock` and
@@ -1600,7 +1603,9 @@ special file, and on Windows any symlink, is an error.
 
 `Build.source_without` leaves out some of a directory's paths, and
 `Build.overlay` adds the files of an output directory among those that other
-inputs put at the same path. `Build.outline` is a directory for a tool that only asks
+inputs put at the same path. From a `Build.tree`, it copies each entry, links too, in
+place of what an earlier overlay put there. No entry can be where another input is,
+or beneath a link. `Build.outline` is a directory for a tool that only asks
 which files there are, as Cargo does to plan a build: every file is there but empty,
 except those whose name you list or that lie under a directory with such a name. An edit
 to the other files does not repeat the action. Prefer these helpers to writing `Source`, `Artifact`

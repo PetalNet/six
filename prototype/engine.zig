@@ -517,6 +517,43 @@ fn placeTree(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u
     }
 }
 
+/// Copies the kept tree `host` into the directory `place`, which is where the
+/// sandbox has input `i`, an overlay. Its entries replace files and links that
+/// are there, and its directories join those that are. The copies are the
+/// action's own, so it can write over them. Nothing is written through a link,
+/// or where the sandbox would have another input or one of Six's own mounts.
+fn layTree(io: std.Io, a: std.mem.Allocator, host: []const u8, place: []const u8, inputs: []const Input, i: usize, rooted: bool) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, place);
+    const base = inputs[i].path;
+    for (try treeEntries(io, a, host)) |entry| {
+        const inside = if (base.len == 0) entry.path else try std.fmt.allocPrint(a, "{s}/{s}", .{ base, entry.path });
+        for (inputs) |other| {
+            if (!other.overlay and (std.mem.eql(u8, other.path, inside) or nested(other.path, inside))) return error.OverlappingInputPath;
+        }
+        if (rooted) inline for (.{ "proc", "dev", "tmp" }) |taken| {
+            if (std.mem.eql(u8, inside, taken) or nested(taken, inside)) return error.InvalidPath;
+        };
+        const at = try std.fs.path.join(a, &.{ place, entry.path });
+        const present: ?std.Io.File.Kind = if (statEntry(io, at)) |stat| stat.kind else |err| switch (err) {
+            error.FileNotFound => null,
+            error.NonRegularFile => return error.OverlappingInputPath,
+            else => return err,
+        };
+        if (entry.kind == .directory) {
+            if (present == null) try cwd.createDir(io, at, .default_dir) else if (present != .directory) return error.OverlappingInputPath;
+            continue;
+        }
+        if (present == .directory) return error.OverlappingInputPath;
+        if (present != null) try cwd.deleteFile(io, at);
+        if (entry.kind == .sym_link) {
+            try cwd.symLink(io, entry.link, at, .{});
+            continue;
+        }
+        try copyFile(io, try std.fs.path.join(a, &.{ host, entry.path }), at, .{ .permissions = if (entry.executable) .executable_file else .default_file });
+    }
+}
+
 /// `placeTree` for a tree that WSL keeps unpacked at `from`: adds what the
 /// sandbox needs at `place` to the skeleton archive.
 fn placeArchived(a: std.mem.Allocator, command: *std.ArrayList([]const u8), skeleton: *std.Io.Writer, entries: []const TreeEntry, from: []const u8, place: []const u8, dest: []const u8, inner: []const []const u8, mounted: *std.ArrayList([]const u8)) !void {
@@ -1630,8 +1667,9 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             artifact.* = output;
         };
         for (built.outputs) |output| if (output.tree) |digest| if (std.mem.eql(u8, output.name, input.output.?)) {
-            if (input.overlay) return error.InvalidInput;
-            input.* = .{ .path = input.path, .source = try output.path(allocator), .digest = try std.fmt.allocPrint(allocator, "{s}{s}", .{ tree_pin, digest }) };
+            // WSL keeps a tree as it unpacked it, for mounts.
+            if (input.overlay and windows) return error.UnsupportedPlatform;
+            input.* = .{ .path = input.path, .source = try output.path(allocator), .digest = try std.fmt.allocPrint(allocator, "{s}{s}", .{ tree_pin, digest }), .overlay = input.overlay };
             break;
         };
         if (input.producer == null) continue;
@@ -1704,8 +1742,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     var buffer: [64 * 1024]u8 = undefined;
     var remaining: usize = 64 * 1024 * 1024;
     for (action.inputs, 0..) |input, i| {
-        try checkPath(input.path);
-        if (input.overlay and input.producer == null) return error.InvalidInput;
+        const kept = input.digest != null and std.mem.startsWith(u8, input.digest.?, tree_pin);
+        // A kept tree can be laid on the root itself.
+        if (!(rooted and input.overlay and kept and input.path.len == 0)) try checkPath(input.path);
+        if (input.overlay and input.producer == null and !kept) return error.InvalidInput;
         for (action.inputs[0..i]) |previous| {
             if (!input.overlay and !previous.overlay and std.mem.eql(u8, previous.path, input.path)) return error.DuplicateInputPath;
         }
@@ -2049,6 +2089,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         } else continue;
         const tree = entry orelse {
             const pinned = input.source.?;
+            if (input.overlay) {
+                try layTree(io, allocator, pinned, try hostPlace(allocator, action.inputs, trees, snapshots, input.path), action.inputs, i, rooted);
+                continue;
+            }
             const bound = try bindPath(allocator, pinned);
             if (windows and input.executables.len > 0) {
                 try command.appendSlice(allocator, &.{ "--bind", bound, destination });

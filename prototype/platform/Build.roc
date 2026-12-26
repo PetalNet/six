@@ -35,7 +35,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 		Outline({ source : Str, path : Str, keep : List(Str) }),
 
 		## `overlay` places each file of an output directory among the files that
-		## other inputs put at `path`.
+		## other inputs put at `path`, or each entry of a `tree`.
 		Artifact({ producer : Str, output : Str, path : Str, overlay : Bool }),
 		Text({ text : Str, path : Str }),
 	]
@@ -190,7 +190,11 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	artifact : Built, Str, Str -> Input
 	artifact = |built, output_name, path| Artifact({ producer: built.producer, output: output_name, path, overlay: Bool.False })
 
-	## Adds the files of an output directory to the directory at `path`.
+	## Adds the files of an output directory to the directory at `path`. From a
+	## `tree`, the action gets its own copy of each entry, links too, in place
+	## of what an earlier input put there. With `inputs_as_root`, the path `""`
+	## is the root, so that each such tree is a layer of the action's file
+	## system, as a package is of a system that earlier actions installed.
 	overlay : Built, Str, Str -> Input
 	overlay = |built, output_name, path| Artifact({ producer: built.producer, output: output_name, path, overlay: Bool.True })
 
@@ -219,7 +223,8 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	## `/tmp/work`: the input `usr/bin/cc` is the program `/usr/bin/cc`, and the
 	## action starts in `/`. This is for tools that look for their files at fixed
 	## paths, as a compiler that an earlier action built does for its libraries.
-	## No input can be in `proc`, `dev` or `tmp`.
+	## No input can be in `proc`, `dev` or `tmp`. An `overlay` of a `tree` can
+	## be at the path `""`, which is the root itself.
 	inputs_as_root : Str
 	inputs_as_root = "# root inputs\n"
 

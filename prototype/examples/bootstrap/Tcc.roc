@@ -1,3 +1,4 @@
+import LiveBootstrap
 import Mes
 import Stage0
 import pf.Build
@@ -16,13 +17,11 @@ import pf.Build
 ## root, at the paths that live-bootstrap uses.
 Tcc := [].{
 	builds : List(Build(Build.Built))
-	builds = [source, step(patcher), simple_patch, old_tcctools, assembly, Tcc.mes, unified_c(old), Tcc.checked]
-		.concat(patch_files(old, ["remove-fileopen", "addback-fileopen"]))
+	builds = [source, simple_patch, old_tcctools, assembly, Tcc.mes, unified_c(old), Tcc.checked]
 		.concat(compilers.map(|compiler| library(old, compiler, old_libtcc1(compiler))).join())
 		.concat(compilers.drop_last(1).map_with_index(|compiler, i| next(compiler, "tcc-boot${i.to_str()}")))
 		.concat(getopt)
 		.concat([archive, unpacked, new_tcctools, new_tccelf, released, unified_c(new), Tcc.hello])
-		.concat(patch_files(new, ["remove-fileopen", "addback-fileopen", "fiwix-paddr", "check-reloc-null"]))
 		.concat(library(new, release, new_libtcc1))
 
 	## `tcc-mes`, which looks for its headers and libraries in `/usr`, where
@@ -80,7 +79,23 @@ Tcc := [].{
 	## TinyCC 0.9.27 at `usr/bin/tcc`, with Mes's headers and the library that
 	## it compiled.
 	installation : List(Build.Input)
-	installation = [Build.artifact({ producer: "//tcc:${release}" }, release, "usr/bin/tcc")].concat(headers).concat(installed(release))
+	installation = Tcc.files.concat(Tcc.headers)
+
+	## The files that live-bootstrap has in `/usr` after its step `tcc-0.9.27`,
+	## but for Mes's headers: TinyCC 0.9.27, the `tcc-boot2` that compiled it,
+	## and the library that it compiled.
+	files : List(Build.Input)
+	files = [
+		Build.artifact({ producer: "//tcc:${release}" }, release, "usr/bin/tcc"),
+		Build.artifact({ producer: "//tcc:${last}" }, last, "usr/bin/tcc-0.9.26"),
+		made(last, "libgetopt.a", "${libdir}/libgetopt.a"),
+	].concat(installed(release))
+
+	## Mes's headers, in `usr/include/mes`.
+	headers : List(Build.Input)
+	headers = [Mes.file("include", "usr/include/mes"), Build.text("", "usr/include/mes/mes/config.h")].concat(
+		["kernel-stat.h", "signal.h", "syscall.h"].map(|name| Mes.file("include/linux/x86/${name}", "usr/include/mes/arch/${name}")),
+	)
 
 	## Compares TinyCC 0.9.27 with live-bootstrap's hash, and has it compile a
 	## program with the library that it compiled, which then runs.
@@ -140,29 +155,8 @@ source = Build.fetch({
 	unpack: TarGz({ strip: 1 }),
 })
 
-## A file of live-bootstrap's steps. Its archive has links to directories,
-## which Six does not unpack.
-step : Str -> Build(Build.Built)
-step = |path| Build.fetch({
-	name: "//tcc:live-bootstrap/${path}",
-	group: "source",
-	url: "https://raw.githubusercontent.com/fosslinux/live-bootstrap/390b0f2633f1fbcf0da8120fae580df6ab81e178/steps/${path}",
-	digest: Locked,
-	unpack: File,
-})
-
-stepped : Str, Str -> Build.Input
-stepped = |name, path| Build.artifact({ producer: "//tcc:live-bootstrap/${name}" }, "source", path)
-
-patcher = "simple-patch-1.0/src/simple-patch.c"
-
 simple_patch : Build(Build.Built)
-simple_patch = Stage0.compile({ name: "//tcc:simple-patch", group: "tcc", file: "src/simple-patch.c", inputs: [stepped(patcher, "src/simple-patch.c")], output: "simple-patch" })
-
-## The patches named `pairs` in a version's `simple-patches`, each as the text
-## before and after.
-patch_files : Version, List(Str) -> List(Build(Build.Built))
-patch_files = |{ pkg, .. }, pairs| pairs.map(|pair| [".before", ".after"].map(|side| step("${pkg}/simple-patches/${pair}${side}"))).join()
+simple_patch = Stage0.compile({ name: "//tcc:simple-patch", group: "tcc", file: "src/simple-patch.c", inputs: [LiveBootstrap.file("steps/simple-patch-1.0/src/simple-patch.c", "src/simple-patch.c")], output: "simple-patch" })
 
 ## Applies patches to a file of TinyCC's sources.
 patch : Version, { file : Str, original : Build.Input, pairs : List(Str) } -> Build(Build.Built)
@@ -179,7 +173,7 @@ patch = |{ pkg, group, .. }, { file: name, original, pairs }| Build.task(
 			Build.artifact({ producer: "//tcc:simple-patch" }, "simple-patch", "bin/simple-patch"),
 			original,
 			Build.text(Str.join_with(["cp ${name} /tmp/out/${name}\n"].concat(pairs.map(|pair| "simple-patch /tmp/out/${name} patches/${pair}.before patches/${pair}.after\n")), ""), "patch.kaem"),
-		].concat(pairs.map(|pair| [".before", ".after"].map(|side| stepped("${pkg}/simple-patches/${pair}${side}", "patches/${pair}${side}"))).join()),
+		].concat(pairs.map(|pair| [".before", ".after"].map(|side| LiveBootstrap.file("steps/${pkg}/simple-patches/${pair}${side}", "patches/${pair}${side}"))).join()),
 		outputs: [Build.output(name, name)],
 	}),
 )
@@ -273,15 +267,9 @@ run = |{ name, group, compiler, directory, arguments, inputs, output }| Build.ta
 	}),
 )
 
-## Mes's headers as live-bootstrap installs them, with an empty `config.h`.
-headers : List(Build.Input)
-headers = [Mes.file("include", "usr/include/mes"), Build.text("", "usr/include/mes/mes/config.h")].concat(
-	["kernel-stat.h", "signal.h", "syscall.h"].map(|name| Mes.file("include/linux/x86/${name}", "usr/include/mes/arch/${name}")),
-)
-
 ## Mes's sources, to compile its library from.
 mes_sources : Version -> List(Build.Input)
-mes_sources = |{ mes_dir, .. }| headers.concat([Mes.file("include", "${mes_dir}/include"), Mes.file("lib", "${mes_dir}/lib"), Build.text("", "${mes_dir}/include/mes/config.h")])
+mes_sources = |{ mes_dir, .. }| Tcc.headers.concat([Mes.file("include", "${mes_dir}/include"), Mes.file("lib", "${mes_dir}/lib"), Build.text("", "${mes_dir}/include/mes/config.h")])
 
 ## The library's C files as one, which each compiler compiles. The later step
 ## leaves one out.
@@ -380,7 +368,7 @@ next = |compiler, name| run({
 		.concat(["-L", "."])
 		.concat(if (compiler == "tcc-mes") ["-L", "/${libdir}"] else [])
 		.append("tcc.c"),
-	inputs: old_sources.concat(headers).concat(installed(compiler)),
+	inputs: old_sources.concat(Tcc.headers).concat(installed(compiler)),
 	output: name,
 })
 
@@ -439,7 +427,7 @@ released = run({
 	arguments: ["-v", "-static", "-o", Build.output_path(release)]
 		.concat(paths.concat(["CONFIG_TCC_STATIC=1", "CONFIG_USE_LIBGCC=1", "TCC_VERSION=\"0.9.27\"", "ONE_SOURCE=1"]).map(|define| ["-D", define]).join())
 		.append("tcc.c"),
-	inputs: new_sources.concat(headers).concat(installed(last)),
+	inputs: new_sources.concat(Tcc.headers).concat(installed(last)),
 	output: release,
 })
 

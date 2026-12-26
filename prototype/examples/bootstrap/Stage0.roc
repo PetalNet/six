@@ -20,10 +20,14 @@ Stage0 := [].{
 			toolchain: Build.no_toolchain,
 			argv: ["./x86/bin/sha256sum", "-c", "x86.answers"],
 			env: [],
-			inputs: [input("x86.answers")].concat(answered.map(|name| input("x86/bin/${name}"))),
+			inputs: [input("x86.answers")].concat(Stage0.answered.map(|name| input("x86/bin/${name}"))),
 			output: "answers",
 		}),
 	)
+
+	## The programs that `x86.answers` has hashes for.
+	answered : List(Str)
+	answered = ["blood-elf", "catm", "chmod", "cp", "get_machine", "hex2", "kaem", "M1", "M2-Mesoplanet", "M2-Planet", "match", "mkdir", "replace", "rm", "sha256sum", "ungz", "unbz2", "unxz", "untar"]
 
 	## A file of stage0-posix's tree at `path`: one that the chain made, such as
 	## `x86/bin/kaem`, or a source, such as `M2libc/x86/x86_defs.M1`.
@@ -634,7 +638,3 @@ extras = ["sha256sum", "match", "mkdir", "untar", "ungz", "unbz2", "unxz", "catm
 
 extra : Str -> Build(Build.Built)
 extra = |name| Stage0.compile({ name: task("bin/${name}"), group: "mescc-tools-extra", file: "./mescc-tools-extra/${name}.c", inputs: [input("mescc-tools-extra/${name}.c")], output: name })
-
-## The programs that `x86.answers` has hashes for.
-answered : List(Str)
-answered = ["blood-elf", "catm", "chmod", "cp", "get_machine", "hex2", "kaem", "M1", "M2-Mesoplanet", "M2-Planet", "match", "mkdir", "replace", "rm", "sha256sum", "ungz", "unbz2", "unxz", "untar"]

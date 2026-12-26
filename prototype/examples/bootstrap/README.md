@@ -2,10 +2,11 @@
 
 This plan builds the start of a full-source bootstrap, as [Guix](https://guix.gnu.org/en/blog/2023/the-full-source-bootstrap-building-from-source-all-the-way-down/)
 and [live-bootstrap](https://github.com/fosslinux/live-bootstrap) do: from `hex0-seed`,
-a program of 181 bytes that a person can check against its commented source, to the
-TinyCC 0.9.27 that its project released, and a GNU Make that it compiles. Every step
-is a sandboxed action that sees the pinned sources and the results of earlier steps,
-and nothing else. No action has a toolchain. [`Build.no_toolchain`](../../platform/Build.roc)
+a program of 181 bytes that a person can check against its commented source, to
+GNU Make, Bash, the first core utilities, and a TinyCC 0.9.27 that links the musl C
+library. That is step 22 of the 170 that live-bootstrap builds. Every step is a
+sandboxed action that sees the pinned sources and the results of earlier steps, and
+nothing else. No action has a toolchain. [`Build.no_toolchain`](../../platform/Build.roc)
 leaves the sandbox empty but for the inputs in `/tmp/work`, and `Build.inputs_as_root`
 makes the inputs the whole root, for the compilers that look for their files in `/usr`.
 
@@ -15,6 +16,7 @@ six build mes          # GNU Mes and its C library, in 5 minutes more
 six build tcc          # tcc-mes in 5 more, then three rounds of TinyCC in seconds
 six build tcc-0.9.27   # the released TinyCC, and a program that it compiles
 six build make         # GNU Make 3.82, in half a minute
+six build steps        # patch, gzip, tar, sed, bzip2, coreutils, yacc, Bash and musl, in 20 seconds
 ```
 
 The programs are for 32-bit x86, which Guix also bootstraps x86-64 from. They run on an
@@ -46,18 +48,30 @@ Each group of the plan is a stage, and `six` lists them.
 | `tcc` | `tcc-boot0`, then `tcc-boot1` | the same twice more: `tcc-boot1`, and `tcc-boot2`, which is `/usr/bin/tcc` |
 | `tcc-0.9.27` | `tcc-boot2` | TinyCC 0.9.27, and Mes's C library as it compiles it |
 | `make` | TinyCC 0.9.27 | GNU Make 3.82 |
+| `steps` | TinyCC 0.9.27, Make | `patch` 2.5.9, `gzip` 1.2.4, `tar` 1.12, `sed` 4.0.9, `bzip2` 1.0.8, 61 programs of coreutils 5.0, `yacc` from oyacc 6.6, and Bash 2.05b, each with the tools before it |
+| `steps` | Bash, `tcc-boot2` | TinyCC 0.9.27 as a package, which Bash and `tar` make |
+| `steps` | that TinyCC | musl 1.1.24, then a TinyCC that links it, then both once more |
 
 [Stage0.roc](Stage0.roc) has each command of stage0-posix's three kaem scripts as one
 action, 80 in all. Six does what `kaem-0` and `kaem` do there, which is to run the
 commands in order. [Mes.roc](Mes.roc), [Tcc.roc](Tcc.roc) and [Make.roc](Make.roc)
 follow the `pass1.kaem` of live-bootstrap's steps `mes-0.28`, `tcc-0.9.26`,
-`tcc-0.9.27` and `make-3.82`. Its next steps are `patch-2.5.9` and `gzip-1.2.4`,
-which TinyCC compiles as it does Make.
+`tcc-0.9.27` and `make-3.82`, with an action for each command.
+
+From there, a step is one action, and [Steps.roc](Steps.roc) no longer transcribes
+anything. Its action runs the script that live-bootstrap has for the step: kaem runs
+`pass1.kaem` for the eight steps up to Bash, and then Bash runs `helpers.sh`, which
+builds a package from `pass2.sh` and the like. The root of that action is made of
+layers. The first has what the stages before it installed in `/usr`. Each step's output
+is one more, with only what that step installs, and the steps after it lay it on their
+root. The next step of live-bootstrap is `grep-2.4`, which is one line in the list of
+`Steps.roc`.
 
 ## What the results are checked against
 
 The plan uses the versions that live-bootstrap pins: stage0-posix 1.9.1, Mes 0.28,
-nyacc 1.00.2, a TinyCC 0.9.26 that MesCC can compile, TinyCC 0.9.27 and Make 3.82. Guix pins stage0-posix 1.6.0,
+nyacc 1.00.2, a TinyCC 0.9.26 that MesCC can compile, TinyCC 0.9.27, Make 3.82 and so
+on. Guix pins stage0-posix 1.6.0,
 Mes 0.25.1 and a later commit of the same TinyCC. It records the hashes of the
 sources, while stage0-posix and live-bootstrap also publish the hash of each program
 that a stage makes, which is what a port can be held to.
@@ -74,14 +88,20 @@ that a stage makes, which is what a port can be held to.
   then compiles a C program that prints a line, and the action runs it.
 - `make` compares `make` with live-bootstrap's hash, which matches, and runs
   `make --version`.
-- The archives of Mes, nyacc, both TinyCCs and Make have the SHA-256 that
-  live-bootstrap's `sources` files name. [six.lock](six.lock) has the hashes of the
-  others, which Six recorded. Those are the repositories of stage0-posix 1.9.1 at the
-  commits of its submodules, and 13 files of live-bootstrap.
+- `steps` runs live-bootstrap's own checks, and a step that fails one fails the
+  build. The eight scripts for kaem compare what they install with their `.checksums`
+  files: 69 programs, and all match. `helpers.sh` compares each package that it makes
+  with `SHA256SUMS.pkgs`, and the five here are the same bytes: `tcc-0.9.27_0` to
+  `tcc-0.9.27_2`, `musl-1.1.24_0` and `musl-1.1.24_1`. The last TinyCC then compiles a
+  program with musl, which runs.
+- The archives of Mes, nyacc, both TinyCCs, Make and the ten of `steps` have the
+  SHA-256 that live-bootstrap's `sources` files name. [six.lock](six.lock) has the
+  hashes of the others, which Six recorded. Those are the repositories of stage0-posix
+  1.9.1 at the commits of its submodules, and live-bootstrap at its commit.
 
 ## Where Six stood in the way
 
-Six's core has two changes for this plan, both locks that pin nothing.
+Six's core has four changes for this plan.
 
 - **`Build.no_toolchain` is a lock of one empty line.** Its actions see their inputs in
   `/tmp/work` and nothing else. The stages up to `tcc-mes` use it.
@@ -93,29 +113,57 @@ Six's core has two changes for this plan, both locks that pin nothing.
   `/usr/lib/mes/libc.a`, and the action starts in `/`. TinyCC also records the
   directory that it compiles in, so the plan puts the sources where live-bootstrap
   unpacks them, such as `/steps/tcc-0.9.26/build`. Without that, the hashes differ.
+- **`Build.overlay` lays a kept tree on a directory, and on the root.** An earlier
+  result could not be an action's file system: each action of `Tcc.roc` lists the
+  compiler, the headers and the libraries that it needs, one input for each file. An
+  output directory holds no link, and a root needs `/bin` to lead to `usr/bin`. Now
+  an output that `Build.tree` keeps, links and all, is a layer: with the path `""`,
+  the action gets a copy of each of its entries in its root, over those of the layers
+  before it. So a step's inputs are the steps before it, by name.
+- **A fetched archive can link to its own directories.** live-bootstrap's has one such
+  link, and Six failed on it. The plan fetched 13 of its files one by one. A linked
+  directory is a copy now, as a linked file was.
 
 The rest are limits that the plan works around.
 
+- **Six copies every layer for every action.** These 15 layers are 15 MB in 570
+  files, so that costs little here. The layers of all 170 steps would be gigabytes,
+  copied 170 times. An overlay mount would share them, which bubblewrap has from
+  0.11 on.
+- **A layer cannot go through a link of an earlier layer.** After `/lib` leads to
+  `usr/lib`, a package with a file in `lib` fails with `OverlappingInputPath`, where
+  live-bootstrap's `tar` follows the link. None of these steps has one. A kept tree
+  also refuses a link to an absolute path, and no layer can remove a file, which
+  live-bootstrap's `uninstall` does later.
+- **An output cannot be what an action changed in its root.** The eight scripts for
+  kaem install straight into `/usr/bin`. The plan names what each installs, 61
+  programs for coreutils, and its action copies them to the output. The later steps
+  need no list, since `helpers.sh` installs to a directory of its own and packs it.
+- **A lock cannot name the output of a task.** A layer is an input, so each action
+  lists its layers, and no other plan can say `toolchain: tcc` and have the files of
+  this bootstrap.
+- **An action does not learn how many CPUs it may use.** The plan gives `make` four
+  jobs. Six runs up to eight actions at once, and knows nothing of the jobs inside
+  one. These steps follow each other, so only one runs at a time.
+- **Actions run as user 1000, and live-bootstrap's as root.** No hash here depends
+  on it, since `helpers.sh` packs every file as owned by root. A later step that
+  asks who runs it would differ.
 - **Inputs as the root do not work on Windows,** where Six runs actions in WSL and
   its script there binds a toolchain as the root. The build fails with
   `UnsupportedPlatform`.
-- **An earlier result is not a toolchain.** Each action of `Tcc.roc` lists the
-  compiler, the headers and the libraries that it needs as inputs. A lock cannot
-  name the output of a task, so no later plan can say `toolchain: tcc` and have the
-  files of this bootstrap.
 - **Another project's package cannot use either lock.** Six holds those to the
   toolchains that it carries, so this plan is not yet a package that others can use.
 - **`Build.fetch` follows no redirect and takes one URL.** GitHub serves a release's
   files through one, so the plan cannot fetch the `stage0-posix-1.9.1.tar.gz` that a
-  hash from Guix or GitHub would pin, or nyacc from its release. It fetches each
-  submodule from `codeload.github.com` instead, and nyacc from a mirror. Guix lists
-  several mirrors for each source.
-- **Six unpacks `.tar.gz` only, and no link to a directory.** live-bootstrap's own
-  archive has such links, so the plan fetches the 13 files that it needs one by one.
-  TinyCC 0.9.27 and Make come as `.tar.bz2`, which `Build.fetch` takes as one file.
-  `Stage0.unpack` is an action that unpacks it with the bootstrapped `unbz2` and
-  `untar`, as live-bootstrap does. A link to a file becomes a copy, which is what
-  live-bootstrap makes of Mes's two by hand.
+  hash from Guix or GitHub would pin, or nyacc and oyacc from their releases. It
+  fetches each submodule from `codeload.github.com` instead, and those two from a
+  mirror. Guix lists several mirrors for each source.
+- **Six unpacks `.tar.gz` only.** TinyCC 0.9.27 and Make come as `.tar.bz2`, which
+  `Build.fetch` takes as one file. `Stage0.unpack` is an action that unpacks it with
+  the bootstrapped `unbz2` and `untar`, as live-bootstrap does. That `untar` cannot
+  unpack live-bootstrap's own archive from GitHub: it puts every file whose path is
+  over 100 bytes in the wrong place. So Six unpacks that one, where a link becomes a
+  copy, which is what live-bootstrap makes of Mes's two links by hand.
 - **An output is a file in `/tmp/out`, or a directory under the inputs.** MesCC names
   the strings of a program after the file that it writes, as the command line has it.
   To get `_string_libc.s_0` and not `_string_/tmp/out/libc.s_0`, it has to write to
@@ -124,12 +172,14 @@ The rest are limits that the plan works around.
 - **An artifact input has no `exclude`.** live-bootstrap deletes two generated files
   of Mes before it builds. Here they stay, and nothing reads them. nyacc's generated
   tables are a whole directory, which an output directory can hide.
-- **A plan names every command.** The 80 actions of `Stage0.roc` are a transcript of
-  the kaem scripts, with each file that a command reads as an input. Make's 27 C
-  files are 27 actions, which Six runs side by side.
+- **A plan names every command, up to Make.** The 80 actions of `Stage0.roc` are a
+  transcript of the kaem scripts, with each file that a command reads as an input.
+  Make's 27 C files are 27 actions, which Six runs side by side. A step of
+  `Steps.roc` is one action for a whole script, which is less to write and to key,
+  and runs nothing side by side.
 - **`result` has one file for each name.** The stages check themselves with tasks
-  whose output is `checked`, and several compilers write a `libc.a`. Six leaves
-  those out of `result` and says so. They are in its store.
+  whose output is `checked`, several compilers write a `libc.a`, and every step has
+  a `root`. Six leaves those out of `result` and says so. They are in its store.
 - **Six does not know which CPU an action's program is for.** The plan builds x86
   programs on every host, and works only where the kernel runs them.
 
