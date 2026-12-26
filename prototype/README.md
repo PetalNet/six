@@ -1332,8 +1332,9 @@ A task's `toolchain` can also be the text of a lock, which is what
 `Build.no_toolchain` is a lock that pins nothing. Its actions see only their inputs,
 so the program that they start is one of those, and needs no loader.
 [examples/bootstrap](examples/bootstrap) starts that way from a seed of 181 bytes, and
-builds the first C compilers of Guix's full-source bootstrap, one sandboxed action for
-each command. `Build.inputs_as_root` also pins nothing, and makes the inputs the root of
+builds a full-source bootstrap as Guix and live-bootstrap do, up to GCC 10.5.0 and the
+Oils shell: one sandboxed action for each command at first, and then one for each
+package. `Build.inputs_as_root` also pins nothing, and makes the inputs the root of
 the sandbox in place of `/tmp/work`: the input `usr/bin/cc` is the program
 `/usr/bin/cc`, and the action starts in `/`. That is for a tool that looks for its
 files at fixed paths, as a compiler that an earlier action built does. No input can
