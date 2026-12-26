@@ -9,6 +9,7 @@ import pf.Plan
 import pf.Pub
 
 # The core shares its directory with the bridge and a Flutter package.
+crate : Str, Str -> Cargo.Member
 crate = |name, member| { name, root: "", sources: ["core/Cargo.toml", "core/src", "core/examples"], member, features: [] }
 
 core = crate("//core", "loom-core")

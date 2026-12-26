@@ -410,8 +410,8 @@ A download from anywhere else that stalls for 30 seconds starts again, up to thr
 [`bootstrap.lock`](bootstrap.lock) supplies [Zig 0.17.1](https://github.com/roc-lang/roc/blob/0.1.0/build.zig.zon#L4),
 Roc 0.1.0, its glue generator, and the platform's musl CRT
 and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, Clippy, rustfmt,
-the Rust standard library, Alpine musl, libgcc, BusyBox and CA certificates, and
-the same Zig, which compiles C. Each lock selects its own read-only
+the Rust standard library, Arch Linux's glibc, libgcc and zlib, which they run on,
+Alpine musl, BusyBox and CA certificates, and the same Zig, which compiles C. Each lock selects its own read-only
 action root at `.out/toolchains/<lockfile-sha256>/root/` in Six's user cache.
 
 1. [`run.sh`](run.sh) uses the pinned tools on the host to compile a temporary
@@ -535,6 +535,7 @@ way `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo bui
 `cargo test` do. `Cargo.ci_defaults` is a job of all four, named after the package:
 
 ```roc
+core : Cargo.Member
 core = { name: "//core", root: "core", sources: ["src", "tests"], member: "core", features: [] }
 
 plan : Plan
@@ -544,6 +545,20 @@ plan = {
 	],
 }
 ```
+
+Rust and Cargo run on glibc, and so do the macros and build scripts of a build.
+What a plan builds for x64 Linux, and its tests, use glibc too unless the member,
+workspace or program says `libc: Musl`:
+
+```roc
+static : Cargo.Member
+static = { ..core, name: "//static", libc: Musl }
+```
+
+A program for glibc loads the C library of the machine it runs on, which must be
+glibc 2.34 or newer for Rust's own library. One for musl holds its C library and
+runs on any Linux, and its crates build as for another target, so Six downloads
+Rust's standard library for musl. Programs for ARM64 Linux always hold musl.
 
 Each crate and each test program is an action of its own. An edit reruns its own
 package's steps, all of which see its `sources`, and leaves the dependencies
@@ -770,7 +785,8 @@ rust_program = checksum.and_then(
 program in the other language that links it.
 
 A Zig program that links a Rust library names the system libraries `c` and
-`unwind`, which Rust's standard library needs. `Zig.roc` knows nothing about Rust.
+`unwind`, which Rust's standard library needs. Zig links musl into its programs,
+so the Rust library says `libc: Musl`. `Zig.roc` knows nothing about Rust.
 
 ### A plan can run scripts with Oils
 

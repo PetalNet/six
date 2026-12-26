@@ -62,7 +62,8 @@ crates = Cargo.unit_graph({
 }).and_then(|graph| Cargo.compile(graph.root))
 
 # A Rust program links a library that Zig builds, and a Zig program links one
-# that Cargo plans and rustc builds.
+# that Cargo plans and rustc builds. Zig links musl into its programs, so the
+# library is for musl too.
 interop = "examples/interop"
 
 zig_spec = |name, main, output| { name, main, output, group: "interop", root: interop, sources: [], inputs: [], extra: [], link: [], system: [], optimize: Safe }
@@ -75,7 +76,7 @@ rust_program = checksum.and_then(
 	),
 )
 
-zig_program = Cargo.library_graph({ name: "//interop:text", root: interop, sources: ["report", "text"], member: "text", features: [] }).and_then(
+zig_program = Cargo.library_graph({ name: "//interop:text", root: interop, sources: ["report", "text"], member: "text", features: [], libc: Musl }).and_then(
 	|graph| Cargo.compile(graph.root).and_then(
 		|built| Zig.executable({
 			..zig_spec("//interop:count/link", "main.zig", "count"),

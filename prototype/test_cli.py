@@ -1849,6 +1849,10 @@ fi
         log = self.cli('build')
         self.assertIn('building //app:generate', log)
         self.assertIn('cache hit //app:server', log)
+        # For another target, Cargo still links the build script for this machine.
+        self.reuse_oils()
+        log = self.cli('build', '--target', 'arm64-linux')
+        self.assertEqual(self.machine(log.split('artifact //app:server/cargo/six-demo: ')[1].splitlines()[0]), 183)
 
     def test_short_output(self):
         # What people see: what ran, what they got and where it is.
@@ -3058,15 +3062,26 @@ fi
             import pf.Cargo
             import pf.Plan
 
+            workspace : Cargo.Workspace
             workspace = { name: "//app", root: "ws", sources: ["app", "level", "native", "shout"], member: "app", binary: "app", features: [] }
 
+            program = |name, libc| Build.target({ name: "//${name}", group: name, outputs: ["app"] }, Cargo.unit_graph({ ..workspace, name: "//${name}", libc }).and_then(|graph| Cargo.compile(graph.root)))
+
             plan : Plan
-            plan = { outputs: [Build.target({ name: "//app", group: "app", outputs: ["app"] }, Cargo.unit_graph(workspace).and_then(|graph| Cargo.compile(graph.root)))] }
+            plan = { outputs: [program("app", Glibc), program("static", Musl)] }
             """))
         binary = '//cargo:app@0.1.0/app:chosen'
         log = self.cli('build', 'app')
         built = self.work / log.split(f'artifact {binary}/app: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([built], text=True), '3 macro 0 424 shared musl true\n')
+        self.assertEqual(subprocess.check_output([built], text=True), '3 macro 0 424 shared gnu true\n')
+        self.assertIn(b'/lib64/ld-linux-x86-64.so.2', built.read_bytes())
+        # With musl, the program holds its C library. Its macro and its scripts
+        # still run on glibc, as rustc does.
+        log = self.cli('build', 'static')
+        held = self.work / log.split('artifact //cargo:x86_64-unknown-linux-musl:app@0.1.0/app:chosen/app: ')[1].splitlines()[0]
+        self.assertEqual(subprocess.check_output([held], text=True), '3 macro 0 424 shared musl true\n')
+        self.assertNotIn(b'ld-linux', held.read_bytes())
+        self.assertNotIn(b'ld-musl', held.read_bytes())
         self.assertNotIn('building //', self.cli('build', 'app'))
         shutil.rmtree(self.shared / 'actions')
         self.assertRegex(self.cli('build', 'app', brief=True), r'(?m)^  cargo:app@0\.1\.0/app  \d')
@@ -3087,7 +3102,7 @@ fi
         script.write_text(script.read_text().replace('LEVEL={}', 'LEVEL=O{}'))
         log = self.cli('build', 'app')
         built = self.work / log.split(f'artifact {binary}/app: ')[1].splitlines()[0]
-        self.assertEqual(subprocess.check_output([built], text=True), 'O3 macro O0 424 shared musl true\n')
+        self.assertEqual(subprocess.check_output([built], text=True), 'O3 macro O0 424 shared gnu true\n')
         script.write_text('fn main() { panic!("no compiler here"); }')
         self.assertIn('no compiler here', self.cli('build', 'app', code=1))
 
@@ -3156,13 +3171,14 @@ fi
             import pf.Ci
             import pf.Plan
 
+            sum : Cargo.Member
             sum = { name: "//sum", root: "pkg", sources: ["src", "examples", "tests", "../notes/seven.md"], member: "sum", features: [] }
 
             check = |group, build| Build.target({ name: "//${group}", group, outputs: [] }, build)
 
             plan : Plan
             plan = {
-                outputs: [check("test", Cargo.test(sum)), check("three", Cargo.test_with(sum, { threads: 3 })), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum))],
+                outputs: [check("test", Cargo.test(sum)), check("three", Cargo.test_with(sum, { threads: 3 })), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum)), check("musl", Cargo.test({ ..sum, name: "//musl", libc: Musl })), check("musl-clippy", Cargo.clippy({ ..sum, name: "//musl", libc: Musl }))],
                 workflows: [Ci.workflow("ci", { on: [], jobs: [Cargo.ci_defaults(sum)] })],
             }
             """))
@@ -3172,6 +3188,14 @@ fi
         for test in ['test/lib/sum/run', 'test/test/file/run', 'doctest']:
             store = self.work / log.split(f'artifact //cargo:sum@0.1.0/{test}/log: ')[1].splitlines()[0]
             self.assertIn('test result: \x1b[32mok\x1b[', store.read_text())
+        # With musl, the same tests are programs that hold their C library.
+        held = lambda log: sorted(re.findall('building //cargo:x86_64-unknown-linux-musl:sum@0.1.0/(\\S+)', log))
+        log = self.cli('build', 'musl')
+        self.assertEqual(held(log), ['doctest', 'example/hello', 'test/lib/sum', 'test/lib/sum/run', 'test/test/file', 'test/test/file/run'])
+        for test in ['test/lib/sum/run', 'doctest']:
+            store = self.work / log.split(f'artifact //cargo:x86_64-unknown-linux-musl:sum@0.1.0/{test}/log: ')[1].splitlines()[0]
+            self.assertIn('test result: \x1b[32mok\x1b[', store.read_text())
+        self.assertEqual(held(self.cli('build', 'musl-clippy')), ['clippy', 'example/hello/clippy', 'test/lib/sum/clippy', 'test/test/file/clippy'])
         # Lints use the libraries that the tests built, and no others.
         self.assertEqual(ran(self.cli('build', 'clippy')), ['clippy', 'example/hello/clippy', 'test/lib/sum/clippy', 'test/test/file/clippy'])
         self.cli('build', 'format')

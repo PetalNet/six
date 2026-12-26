@@ -8,6 +8,16 @@ import Zig
 ## Linux. What runs during the build is for the machine that builds: macros, build
 ## scripts, `run`, `test` and `clippy`.
 Cargo := [].{
+
+	## The C library of what a plan builds for Linux, and of its tests. Rust, and
+	## the macros and build scripts that run during a build, use glibc either way.
+	##
+	## With `Glibc`, a program loads the C library of the machine it runs on,
+	## which for Rust's own library must be glibc 2.34 or newer. With `Musl`, the
+	## program holds musl and runs on any Linux, and a library can go into a
+	## program that Zig links. Programs for ARM64 Linux always hold musl.
+	Libc : [Glibc, Musl]
+
 	run : { root : Str, sources : List(Str), inputs : List(Build.Input), args : List(Str), outputs : List(Build.Output) } -> Build.Action
 	run = |spec| command(
 		spec.root,
@@ -18,23 +28,31 @@ Cargo := [].{
 		[],
 	)
 
+	## What `binary` builds.
+	Program := { root : Str, sources : List(Str), inputs : List(Build.Input), env : List(Build.Env), features : List(Str), binary : Str, libc : Libc ?? Glibc }
+
 	## Lets Cargo build a whole program in one action. As the target decides
 	## which, name the build with `Build.target`.
-	binary : { root : Str, sources : List(Str), inputs : List(Build.Input), env : List(Build.Env), features : List(Str), binary : Str } -> Build(Build.Action)
+	binary : Program -> Build(Build.Action)
 	binary = |spec| {
 		features = if (spec.features.is_empty()) [] else ["--features", Str.join_with(spec.features, ",")]
-		chosen.and_then(
-			|target| Build.all(supplies(target)).map(
-				|_| command(
-					spec.root,
-					spec.sources,
-					spec.inputs.concat(std_input(target)),
-					["build", "--offline", "--locked", "--release"].concat(features).concat(target_flags(target)),
-					[Build.output(spec.binary, "target/${if (target == Host) "" else "${triple_of(target)}/"}release/${spec.binary}")],
-					cross_env(target).concat(spec.env),
-				),
+		chosen(native(spec.libc)).and_then(
+			|target| Build.all(supplies(target)).and_then(
+				|_| {
+					action = command(
+						spec.root,
+						spec.sources,
+						spec.inputs.concat(std_input(target)).concat(if (target == Host) [] else [host_linker]),
+						["build", "--offline", "--locked", "--release"].concat(features).concat(target_flags(target)),
+						[Build.output(spec.binary, "target/${if (target == Host) "" else "${triple_of(target)}/"}release/${spec.binary}")],
+						cross_env(target).concat(spec.env),
+					)
+
+					# Only `host_linker` needs the shell.
+					if (target == Host) Build.ready(action) else Oils.with_shell(action)
+				},
 			),
-		).with_origins([rust_dist])
+		).with_origins([rust_dist, Oils.origin])
 	}
 
 	## What to build from a Cargo workspace. Six finds the crates that
@@ -43,7 +61,7 @@ Cargo := [].{
 	## and the only parts to use of a crate that holds more than its build
 	## needs. The workspace's own crates also see the files it lists that no
 	## crate holds. `name` prefixes the planning task.
-	Workspace : { name : Str, root : Str, sources : List(Str), member : Str, binary : Str, features : List(Str) }
+	Workspace := { name : Str, root : Str, sources : List(Str), member : Str, binary : Str, features : List(Str), libc : Libc ?? Glibc }
 
 	## A step that Cargo plans: compiling a crate, or running a build script.
 	Unit : {
@@ -66,7 +84,7 @@ Cargo := [].{
 
 	## One member of a Cargo workspace, or a package on its own, with `sources`
 	## as in `Workspace`. Those outside `root` start with `../`.
-	Member : { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str) }
+	Member := { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str), libc : Libc ?? Glibc }
 
 	## A CI job, named after the member, that checks its format, runs Clippy,
 	## builds it and tests it.
@@ -97,7 +115,7 @@ Cargo := [].{
 	clippy : Member -> Build(Build.Built)
 	clippy = |member| located(
 		whole(member),
-		|placed| plan_units(placed, "${member.name}:clippy", all_targets, []).and_then(
+		|placed| plan_units(placed, "${member.name}:clippy", all_targets.concat(target_flags(placed.target)), []).and_then(
 			|graph| lint_levels(placed).and_then(
 				|levels| Build.all(graph.members.map(|{ directory, lint, .. }| lint(levels.get(directory) ?? []))),
 			),
@@ -129,8 +147,8 @@ Cargo := [].{
 
 	## Like `unit_graph`, but for the member's library, which must have the crate
 	## type `staticlib`. Programs in other languages can link the result.
-	library_graph : { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str) } -> Build(UnitGraph)
-	library_graph = |{ name, root, sources, member, features }| located(whole({ name, root, sources, member, features }), |placed| plan_target(placed, name, ["build", "--release"], ["--lib"])).and_then(only_root)
+	library_graph : Member -> Build(UnitGraph)
+	library_graph = |member| located(whole(member), |placed| plan_target(placed, member.name, ["build", "--release"], ["--lib"])).and_then(only_root)
 
 	## Like `library_graph`, but for the member's shared library on Android,
 	## which must have the crate type `cdylib`. `api` is the oldest Android API
@@ -163,10 +181,17 @@ under = |root, path| if (root.is_empty()) path else "${root}/${path}"
 Placed : { name : Str, root : Str, directory : Str, sources : List(Str), member : Str, features : List(Str), target : Target }
 
 ## What the crates run on, unlike the scripts and macros that build them.
-Target : [Host, Arm64Linux, Android({ cpu : [Arm64, X64], api : U16, ndk : { release : Str, sha256 : Str } })]
+Target : [Host, X64Musl, Arm64Linux, Android({ cpu : [Arm64, X64], api : U16, ndk : { release : Str, sha256 : Str } })]
 
 whole : Cargo.Member -> Cargo.Workspace
-whole = |{ name, root, sources, member, features }| { name, root, sources, member, features, binary: "" }
+whole = |{ name, root, sources, member, features, libc }| { name, root, sources, member, features, binary: "", libc }
+
+## What a plan's crates run on, on the machine that builds.
+native : Cargo.Libc -> Target
+native = |libc| match libc {
+	Glibc => Host
+	Musl => X64Musl
+}
 
 ## Adds the crates in this repository that the manifests lead to, then places
 ## the workspace. A crate that `sources` names any part of stays as it is there.
@@ -264,7 +289,7 @@ relative = |from, to| if within(from, to) {
 
 ## Moves `root` up until every source is under it.
 place : Cargo.Workspace -> Placed
-place = |{ name, root, sources, member, features, .. }| {
+place = |{ name, root, sources, member, features, libc, .. }| {
 	rises = |path| path.split_on("/").keep_if(|part| part == "..").len()
 	up = sources.fold(0, |most, path| if (rises(path) > most) rises(path) else most)
 	parts = root.split_on("/")
@@ -276,7 +301,7 @@ place = |{ name, root, sources, member, features, .. }| {
 		sources: sources.map(|path| Str.join_with(below.drop_last(rises(path)).concat(path.split_on("/").drop_first(rises(path))), "/")),
 		member,
 		features,
-		target: Host,
+		target: native(libc),
 	}
 }
 
@@ -286,7 +311,7 @@ Planning : { units : List(Cargo.Unit), roots : List(Checked), members : List(Che
 
 ## Runs the member's tests with `env`.
 checked_with : Cargo.Member, List(Build.Env) -> Build(Build.Built)
-checked_with = |member, env| located(whole(member), |placed| plan_units(placed, "${member.name}:test", ["test"], []))
+checked_with = |member, env| located(whole(member), |placed| plan_units(placed, "${member.name}:test", ["test"].concat(target_flags(placed.target)), []))
 	.and_then(|graph| Build.all(graph.roots.map(|root| (root.check)(env))))
 	.and_then(|checks| Build.group("${member.name}:test", "cargo", checks))
 
@@ -328,18 +353,18 @@ plan_units = |workspace, name, verb, selection| Build.read_source(lockfile(works
 	},
 )
 
-## What the build's target is to Cargo.
-chosen : Build(Target)
-chosen = Build.targeted.and_then(
+## What the build's target is to Cargo, which is `native` on x64 Linux.
+chosen : Target -> Build(Target)
+chosen = |native_target| Build.targeted.and_then(
 	|target| match target {
-		X64Linux => Build.ready(Host)
+		X64Linux => Build.ready(native_target)
 		Arm64Linux => Build.ready(Arm64Linux)
 		_ => Build.fail("Six cannot build Rust for Windows; pass --target x64-linux or arm64-linux")
 	},
 )
 
 plan_target : Placed, Str, List(Str), List(Str) -> Build(Planning)
-plan_target = |workspace, name, verb, selection| chosen.and_then(|target| plan_units({ ..workspace, target }, name, verb.concat(target_flags(target)), selection))
+plan_target = |workspace, name, verb, selection| chosen(workspace.target).and_then(|target| plan_units({ ..workspace, target }, name, verb.concat(target_flags(target)), selection))
 
 target_flags : Target -> List(Str)
 target_flags = |target| if (target == Host) [] else ["--target", triple_of(target)]
@@ -360,11 +385,12 @@ cargo = "/usr/local/bin/cargo"
 
 rustc_path = "/usr/local/bin/rustc"
 
-triple = "x86_64-unknown-linux-musl"
+triple = "x86_64-unknown-linux-gnu"
 
 triple_of : Target -> Str
 triple_of = |target| match target {
 	Host => triple
+	X64Musl => "x86_64-unknown-linux-musl"
 	Arm64Linux => "aarch64-unknown-linux-musl"
 	Android({ cpu, .. }) => "${cpu_name(cpu)}-linux-android"
 }
@@ -384,6 +410,7 @@ android_dist = "https://dl.google.com"
 supplies : Target -> List(Build(Build.Built))
 supplies = |target| match target {
 	Host => []
+	X64Musl => [standard(target, "5cd530036c54266a16d25ced0bc4ee3e7ceb8fafddff22086b353f9542339673")]
 	Arm64Linux => [standard(target, "0ad9f0797298bf3d6fbaab5b09fcfd84416dc183465291b87ebfc9a9a69cfb09")]
 	Android({ cpu, ndk, .. }) => [
 		standard(
@@ -430,8 +457,8 @@ std_libraries = |target| Build.input_path("${std_path}/rust-std-${triple_of(targ
 std_flags : Target -> List(Str)
 std_flags = |target| match target {
 	Host => []
-	Arm64Linux => ["-L${std_libraries(target)}", "-Lnative=${std_libraries(target)}/self-contained"]
 	Android(_) => ["-L${std_libraries(target)}"]
+	_ => ["-L${std_libraries(target)}", "-Lnative=${std_libraries(target)}/self-contained"]
 }
 
 ## The NDK holds a whole compiler. This keeps its C library and what programs
@@ -496,14 +523,57 @@ colors = [{ name: "TERM", value: "xterm-256color" }, { name: "MSYSCON", value: "
 
 script_env = [{ name: "HOME", value: "/tmp" }, { name: "PATH", value: "${Build.input_path("build/tools")}:/usr/local/bin:/usr/bin:/bin" }, { name: "ZIG_LIB_DIR", value: "/lib" }]
 
-linker = "linker=/usr/local/lib/rustlib/x86_64-unknown-linux-musl/bin/rust-lld"
+## Links for every target. Another target's standard library brings all that
+## its programs hold.
+lld = "/usr/local/lib/rustlib/${triple}/bin/rust-lld"
+
+linker = "linker=${lld}"
+
+## For glibc, rustc expects a C compiler to add the code that starts a program,
+## and to know where the C library and the library that unwinds a panic are. Six
+## has none, so the linker gets these for what runs during the build.
+host_search = ["-L${compiler("glibc")}", "-L/usr/lib", "--dynamic-linker=/lib64/ld-linux-x86-64.so.2"]
+
+host_start = "/usr/lib/Scrt1.o"
+
+## rustc's options for linking a program, or else a library that it loads.
+host_link : Bool -> List(Str)
+host_link = |program| host_search.concat(if (program) [host_start] else []).map(|arg| "link-arg=${arg}")
+
+## The toolchain has the library that unwinds a panic under its run-time name
+## only, and this linker script finds it.
+host_libraries : Build.Input
+host_libraries = Build.text("INPUT(/usr/lib/libgcc_s.so.1)", "build/tools/glibc/libgcc_s.so")
+
+## To what runs during a build for another target, Cargo passes a linker and no
+## options, so this script is that linker. rustc tells how to call one from its name.
+host_lld = compiler("rust-lld")
+
+host_linker : Build.Input
+host_linker = Build.text(
+	Str.join_with(
+		[
+			"#!${shell}",
+			"start=${host_start}",
+			"for arg do case \$arg in -shared) start= ;; esac; done",
+			"exec ${lld} \"\$@\" ${Str.join_with(host_search, " ")} \$start",
+			"",
+		],
+		"\n",
+	),
+	"build/tools/rust-lld",
+)
+
+## Whether rustc links the crate for the machine that builds.
+links_here : Crate -> Bool
+links_here = |crate| crate.target == Host and crate.kind != Lib and crate.kind != StaticLib
 
 cargo_env = [
 	{ name: "HOME", value: "/tmp" },
 	{ name: "PATH", value: "/usr/local/bin" },
 	{ name: "CARGO_HOME", value: "/tmp/cargo" },
 	{ name: "CARGO_TARGET_DIR", value: "/tmp/out/target" },
-	{ name: "RUSTFLAGS", value: "-C ${linker}" },
+	{ name: "RUSTFLAGS", value: Str.join_with([linker].concat(host_link(Bool.True)).map(|option| "-C ${option}"), " ") },
 	{ name: "CARGO_TERM_COLOR", value: "always" },
 ].concat(colors)
 
@@ -511,7 +581,7 @@ cargo_env = [
 cross_env : Target -> List(Build.Env)
 cross_env = |target| if (target == Host) [] else [
 	{ name: "RUSTFLAGS", value: Str.join_with(["-C ${linker}"].concat(std_flags(target)), " ") },
-	{ name: "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER", value: linker.drop_prefix("linker=") },
+	{ name: "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", value: host_lld },
 ]
 
 manifests : Placed -> List(Build.Input)
@@ -526,7 +596,7 @@ command = |root, sources, inputs, args, outputs, extra_env| Run({
 	toolchain,
 	argv: [cargo].concat(args),
 	env: cargo_env.drop_if(|{ name, .. }| extra_env.any(|other| other.name == name)).concat(extra_env),
-	inputs: ["Cargo.toml", "Cargo.lock"].concat(sources).map(|path| Build.source(under(root, path), path)).concat(inputs),
+	inputs: ["Cargo.toml", "Cargo.lock"].concat(sources).map(|path| Build.source(under(root, path), path)).concat(inputs).append(host_libraries),
 	outputs,
 })
 
@@ -1076,7 +1146,7 @@ compilers_for = |target| match target {
 			{ name: "CC", value: compiler("target-cc") },
 			{ name: "CXX", value: compiler("target-c++") },
 			{ name: "AR", value: compiler("ar") },
-		].concat(if (target == Arm64Linux) [{ name: "CXXSTDLIB", value: cxx_library }] else [])
+		].concat(if (target == Arm64Linux or target == X64Musl) [{ name: "CXXSTDLIB", value: cxx_library }] else [])
 	}
 }
 
@@ -1088,9 +1158,18 @@ compiler = |name| Build.input_path("build/tools/${name}")
 ## information that nobody asked for, which makes SQLite nine times as large.
 ## Rust links programs that can load anywhere, so their C must allow it.
 compiler_files : List(Build.Input)
-compiler_files = ["cc", "c++"].map(|name| Build.text(compiler_script(name, zig_host, ""), "build/tools/${name}")).append(Build.text("#!${shell}\nexec /zig ar \"\$@\"\n", "build/tools/ar"))
+compiler_files = ["cc", "c++"].map(|name| Build.text(compiler_script(name, zig_host, ""), "build/tools/${name}")).concat([Build.text("#!${shell}\nexec /zig ar \"\$@\"\n", "build/tools/ar"), host_libraries])
 
-zig_host = Zig.triple(X64Linux)
+## Zig's name for the machine that builds, with the glibc that `toolchain.lock` pins.
+zig_host = "x86_64-linux-gnu.2.44"
+
+## Zig's name for a target, for the C that scripts compile.
+zig_name : Target -> Str
+zig_name = |target| match target {
+	X64Musl => Zig.triple(X64Linux)
+	Arm64Linux => Zig.triple(Arm64Linux)
+	_ => zig_host
+}
 
 compiler_script : Str, Str, Str -> Str
 compiler_script = |name, zig_target, setting| Str.join_with(
@@ -1118,7 +1197,8 @@ compiler_files_for = |target| {
 	).concat(std_input(target))
 	match target {
 		Host => compiler_files
-		Arm64Linux => crossing(Zig.triple(Arm64Linux), "")
+		X64Musl => crossing(zig_name(target), "")
+		Arm64Linux => crossing(zig_name(target), "")
 		Android({ cpu, api, .. }) => {
 			sysroot = Build.input_path("${ndk_path}/sysroot/usr")
 			objects = "${sysroot}/lib/${triple_of(target)}/${api.to_str()}"
@@ -1134,7 +1214,7 @@ cxx_library = "c++"
 
 standard_cxx : Target -> Build(Build.Built)
 standard_cxx = |target| Oils.task(
-	if (target == Arm64Linux) "//cargo:libc++:${triple_of(target)}" else "//cargo:libc++",
+	if (target == Arm64Linux or target == X64Musl) "//cargo:libc++:${triple_of(target)}" else "//cargo:libc++",
 	"cargo",
 	Run({
 		toolchain,
@@ -1143,7 +1223,7 @@ standard_cxx = |target| Oils.task(
 			"-ec",
 			Str.join_with(
 				[
-					"/zig c++ -target ${if (target == Arm64Linux) Zig.triple(Arm64Linux) else zig_host} -O2 -s main.cc -o /tmp/main",
+					"/zig c++ -target ${zig_name(target)} -O2 -s main.cc -o /tmp/main",
 					"cd /tmp/.cache/zig/o",
 					"printf 'create /tmp/out/libc++.a\\naddlib %s\\naddlib %s\\nsave\\nend\\n' */libc++.a */libc++abi.a | /zig ar -M",
 				],
@@ -1278,7 +1358,7 @@ run_script = |cfg, crate, program, runs, told| {
 			{ name: "PROFILE", value: if (profile.name == "dev" or profile.name == "test") "debug" else "release" },
 			{ name: "RUSTC", value: if (crate.target == Host) "rustc" else compiler("rustc") },
 			{ name: "RUSTDOC", value: "rustdoc" },
-			{ name: "CARGO_ENCODED_RUSTFLAGS", value: "-C\u(1f)${linker}" },
+			{ name: "CARGO_ENCODED_RUSTFLAGS", value: Str.join_with([linker].concat(if (crate.target == Host) host_link(Bool.True) else []).map(|option| "-C\u(1f)${option}"), "\u(1f)") },
 		]).concat(links).concat(if (crate.target == Host) cfg.host else cfg.target).concat(crate.unit.features.map(|feature| { name: "CARGO_FEATURE_${env_name(feature)}", value: "1" })).concat(passed),
 		inputs: crate.sources.append(Artifact({ producer: program.task, output: program.output, path: "build/${program.output}", overlay: Bool.False })).concat(named).concat(compiler_files_for(crate.target)).concat(script_outputs(runs)),
 		outputs: [Build.mounted("out", out)],
@@ -1417,20 +1497,21 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 	# Cargo knows which conditions a crate declares, so rustc cannot check them.
 	lints = if (crate.from == Registry) ["--cap-lints", "allow"] else ["--allow", "unexpected_cfgs"]
 	profile = unit.profile
-	codegen = [
-		linker,
+	# A macro and a shared library start no program.
+	host = if (links_here(crate)) host_link(crate.kind != ProcMacro and crate.kind != SharedLib) else []
+	codegen = [linker].concat(host).concat([
 		"metadata=${crate.member}-${crate.version}",
 		"opt-level=${profile.opt_level}",
 		"debug-assertions=${switch(profile.debug_assertions)}",
 		"overflow-checks=${switch(profile.overflow_checks)}",
 		"panic=${profile.panic}",
 		"strip=${profile.strip}",
-	].append("debuginfo=${profile.debuginfo}").concat(crate.lto).concat(number("codegen-units", profile.codegen_units))
+	]).append("debuginfo=${profile.debuginfo}").concat(crate.lto).concat(number("codegen-units", profile.codegen_units))
 	(crate_type, kind_flags, kind_inputs) = match crate.kind {
 		Lib => ("lib", [], [])
 		StaticLib => ("staticlib", [], [])
 		SharedLib => ("cdylib", android_link(crate.target), ndk_input(crate.target))
-		ProcMacro => ("proc-macro", ["-Cprefer-dynamic", "--extern", "proc_macro", "-Lnative=musl"], shared_musl)
+		ProcMacro => ("proc-macro", ["-Cprefer-dynamic", "--extern", "proc_macro"], [])
 		_ => ("bin", [], [])
 	}
 	# Cargo links a package's native libraries into its library, if it has one.
@@ -1455,23 +1536,16 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 		Rustc if crate.kind == Lib or crate.kind == SharedLib or crate.kind == ProcMacro => ([rustc_path].concat(compiled("link", lints)).concat(["-o", library_file(crate), source]), [Build.tree("library", library_place(crate))])
 		Rustc => ([rustc_path].concat(compiled("link", lints)).concat(["-o", Build.output_path(crate.output), source]), [Build.output(crate.output, crate.output)])
 		Clippy(levels) => (logged(["/usr/local/bin/clippy-driver"].concat(compiled("metadata", levels.concat(own.map(|{ checks, .. }| checks).join()).concat(["-D", "warnings"]))).concat(["--out-dir", "/tmp", source])), [Build.output("log", "log")])
-		Rustdoc => (logged(["/usr/local/bin/rustdoc", "--test", "--test-args", "--color=always", "--crate-type", "lib"].concat(common).concat([linker].concat(crate.lto).map(|option| "-C${option}")).append(source)), [Build.output("log", "log")])
+		Rustdoc => (logged(["/usr/local/bin/rustdoc", "--test", "--test-args", "--color=always", "--crate-type", "lib"].concat(common).concat([linker].concat(host).concat(crate.lto).map(|option| "-C${option}")).concat(foreign).append(source)), [Build.output("log", "log")])
 	}
 	Run({
 		toolchain,
 		argv,
 		env: tool_env.append({ name: "CARGO_CRATE_NAME", value: crate.name }).concat(package_env(crate)).concat(if (crate.kind == Bin) [{ name: "CARGO_BIN_NAME", value: unit.target.name }] else []).concat(out_directory(runs)).concat(own.map(|asked| asked.env).join()),
-		inputs: crate.sources.concat(kind_inputs).concat(std_input(crate.target)).concat(linked.map(|library| Artifact({ producer: library.task, output: "library", path: library_place(library), overlay: Bool.False }))).concat(script_outputs(runs.concat(inherited))),
+		inputs: crate.sources.concat(kind_inputs).concat(if (links_here(crate)) [host_libraries] else []).concat(std_input(crate.target)).concat(linked.map(|library| Artifact({ producer: library.task, output: "library", path: library_place(library), overlay: Bool.False }))).concat(script_outputs(runs.concat(inherited))),
 		outputs,
 	})
 }
-
-## rustc loads macros as shared libraries. The toolchain has the libraries they
-## need under run-time names only, and these linker scripts find them.
-shared_musl = [
-	Build.text("INPUT(/lib/ld-musl-x86_64.so.1)", "musl/libc.so"),
-	Build.text("INPUT(/usr/lib/libgcc_s.so.1)", "musl/libgcc_s.so"),
-]
 
 switch : Bool -> Str
 switch = |on| if (on) "on" else "off"
