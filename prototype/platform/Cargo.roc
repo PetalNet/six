@@ -1,5 +1,6 @@
 import Build
 import Ci
+import Oils
 import Zig
 
 ## Cargo's command, environment, and output conventions live here, not in apps.
@@ -104,7 +105,7 @@ Cargo := [].{
 	format : Member -> Build(Build.Built)
 	format = |member| located(
 		whole(member),
-		|placed| Build.task(
+		|placed| Oils.task(
 			"${member.name}:format",
 			"cargo",
 			Run({
@@ -175,7 +176,7 @@ located = |workspace, next| {
 			outermost = missing.drop_if(|path| missing.any(|other| other != path and within(other, path)))
 			next(place({ ..workspace, root: top, sources: workspace.sources.concat(outermost.map(|path| relative(top, path))) }))
 		},
-	).with_origins([crates_io, rust_dist, android_dist])
+	).with_origins([crates_io, rust_dist, android_dist, Oils.origin])
 }
 
 ## The directories of the crates in `next`, and of all that their manifests name.
@@ -296,8 +297,8 @@ plan_units : Placed, Str, List(Str), List(Str) -> Build(Planning)
 plan_units = |workspace, name, verb, selection| Build.read_source(lockfile(workspace), locked).and_then(
 	|pins| Build.all(pins.map(download).concat(supplies(workspace.target))).and_then(
 		|_| Build.all([
-			Build.task("${name}:plan", "cargo", plan_action(workspace, verb, selection, pins)).quiet(),
-			Build.task("${workspace.name}:metadata", "cargo", metadata_action(workspace, pins)).quiet(),
+			quietly("${name}:plan", plan_action(workspace, verb, selection, pins)),
+			quietly("${workspace.name}:metadata", metadata_action(workspace, pins)),
 			conditions(Host),
 			conditions(workspace.target),
 		]),
@@ -388,7 +389,7 @@ supplies = |target| match target {
 			url: "${android_dist}/android/repository/android-ndk-${ndk.release}-linux.zip",
 			digest: Sha256(ndk.sha256),
 			unpack: File,
-		}).and_then(|archive| Build.task(ndk_name(ndk.release), "cargo", unpack_ndk(archive))),
+		}).and_then(|archive| Oils.task(ndk_name(ndk.release), "cargo", unpack_ndk(archive))),
 	]
 }
 
@@ -429,7 +430,7 @@ unpack_ndk : Build.Built -> Build.Action
 unpack_ndk = |archive| Run({
 	toolchain,
 	argv: [
-		"/bin/sh",
+		shell,
 		"-ec",
 		Str.join_with(
 			[
@@ -566,7 +567,7 @@ vendored = |pins| pins.map(
 ## for hundreds of crates, so this links the entries instead.
 vendoring : Str, List(Str) -> List(Str)
 vendoring = |directory, argv| [
-	"/bin/sh",
+	shell,
 	"-ec",
 	Str.join_with(
 		[
@@ -584,7 +585,7 @@ vendoring = |directory, argv| [
 
 ## Starts a command in a directory of the inputs.
 inside : Str, List(Str) -> List(Str)
-inside = |directory, argv| if (directory.is_empty()) argv else ["/bin/sh", "-c", "cd \"\$0\" && exec \"\$@\"", directory].concat(argv)
+inside = |directory, argv| if (directory.is_empty()) argv else [shell, "-c", "cd \"\$0\" && exec \"\$@\"", directory].concat(argv)
 
 plan_action : Placed, List(Str), List(Str), List(Pin) -> Build.Action
 plan_action = |workspace, verb, selection, pins| Capture({
@@ -609,9 +610,8 @@ all_targets = ["build", "--all-targets"]
 ## the checkout and compiles nothing.
 lint_levels : Placed -> Build(Dict(Str, List(Str)))
 lint_levels = |workspace| Build.read_source(lockfile(workspace), locked).and_then(
-	|pins| Build.task(
+	|pins| quietly(
 		"${workspace.name}:lints",
-		"cargo",
 		Run({
 			toolchain,
 			argv: vendoring(workspace.directory, cargo_command(workspace, all_targets, [], pins)),
@@ -623,7 +623,7 @@ lint_levels = |workspace| Build.read_source(lockfile(workspace), locked).and_the
 			inputs: manifests(workspace).concat(vendored(pins)).append(Build.text(recorder, ".six/rustc")),
 			outputs: [Build.output("levels", "levels")],
 		}),
-	).quiet(),
+	),
 ).and_then(
 	|built| Build.read(
 		built,
@@ -643,7 +643,7 @@ lint_levels = |workspace| Build.read_source(lockfile(workspace), locked).and_the
 recorder : Str
 recorder = Str.join_with(
 	[
-		"#!/bin/sh",
+		"#!${shell}",
 		"case \" \$* \" in *' --crate-name ___ '*|*' -vV '*) exec \"\$@\" ;; esac",
 		"tab=\$(printf '\\t') line=\$CARGO_MANIFEST_DIR name= out= extra= types=",
 		"while [ \$# -gt 0 ]; do",
@@ -661,7 +661,7 @@ recorder = Str.join_with(
 		"echo \"\$out/\$name\$extra.d:\" >\"\$out/\$name\$extra.d\"",
 		"for type in \${types:-bin}; do",
 		"  case \$type in",
-		"    bin) printf '#!/bin/sh\\n' >\"\$out/\$name\$extra\"; /bin/chmod +x \"\$out/\$name\$extra\" ;;",
+		"    bin) printf '#!${shell}\\n' >\"\$out/\$name\$extra\"; /bin/chmod +x \"\$out/\$name\$extra\" ;;",
 		"    proc-macro) : >\"\$out/lib\$name\$extra.so\" ;;",
 		"    cdylib|dylib) : >\"\$out/lib\$name.so\" ;;",
 		"    staticlib) : >\"\$out/lib\$name\$extra.a\" ;;",
@@ -936,17 +936,26 @@ assemble = |context, start, i| if start.contains(i) {
 	# Only a unit that links needs the search paths of what it links.
 	inherited = if (crate.kind == Lib or crate.kind == BuildScriptRun) [] else linked.map(|library| scripts_of(context.crates, library)).join().keep_if(|run| !runs.contains(run))
 	scripts = runs.concat(inherited)
-	cargo_task = |name, action| {
+	dependency = crate.from == Registry
+	cargo_task = |name, scripted, action| if scripted {
+		if (dependency) quietly(name, action) else Oils.task(name, "cargo", action)
+	} else {
 		task = Build.task(name, "cargo", action)
-		if (crate.from == Registry) task.quiet() else task
+		if (dependency) task.quiet() else task
 	}
 	work = if crate.kind == BuildScriptRun {
 		program = at(needs.map_try(|need| at(context.crates, need))?.keep_if(|need| need.kind == BuildScript), 0)?
-		|name, _, told, _| cargo_task(name, run_script(context.cfg, crate, program, runs, told))
+		|name, _, told, _| cargo_task(name, Bool.True, run_script(context.cfg, crate, program, runs, told))
 	} else {
 		|name, tool, told, libraries| {
 			action = with_libraries(rustc(tool, crate, externs, linked, runs, inherited, told), libraries)
-			if (told.any(|asked| asked.libraries.contains(cxx_library))) standard_cxx(crate.target).and_then(|library| cargo_task(name, with_cxx(action, library))) else cargo_task(name, action)
+
+			# rustc runs by itself, and rustdoc in a script that keeps its log.
+			scripted = match tool {
+				Rustc => Bool.False
+				_ => Bool.True
+			}
+			if (told.any(|asked| asked.libraries.contains(cxx_library))) standard_cxx(crate.target).and_then(|library| cargo_task(name, scripted, with_cxx(action, library))) else cargo_task(name, scripted, action)
 		}
 	}
 	ready = Build.all(built.map(|need| need.build))
@@ -970,8 +979,8 @@ assemble = |context, start, i| if start.contains(i) {
 	tool = if (crate.kind == Doctest) Rustdoc else Rustc
 	link = |libraries| step(crate.task, outputs, |name, told| work(name, tool, told, libraries))
 	build = link([])
-	check = if (crate.kind == Test) build.and_then(|_| step("${crate.task}/run", ["log"], |name, told| Build.task(name, "cargo", run_tests(crate, runs, told)))) else build
-	lint = |levels| step("${crate.task}/clippy", ["log"], |name, told| Build.task(name, "cargo", rustc(Clippy(levels), crate, externs, linked, runs, inherited, told)))
+	check = if (crate.kind == Test) build.and_then(|_| step("${crate.task}/run", ["log"], |name, told| Oils.task(name, "cargo", run_tests(crate, runs, told)))) else build
+	lint = |levels| step("${crate.task}/clippy", ["log"], |name, told| Oils.task(name, "cargo", rustc(Clippy(levels), crate, externs, linked, runs, inherited, told)))
 	Ok(done.insert(i, { build, link, check, lint }))
 }
 
@@ -1022,14 +1031,14 @@ compiler = |name| Build.input_path("build/tools/${name}")
 ## information that nobody asked for, which makes SQLite nine times as large.
 ## Rust links programs that can load anywhere, so their C must allow it.
 compiler_files : List(Build.Input)
-compiler_files = ["cc", "c++"].map(|name| Build.text(compiler_script(name, zig_host, ""), "build/tools/${name}")).append(Build.text("#!/bin/sh\nexec /zig ar \"\$@\"\n", "build/tools/ar"))
+compiler_files = ["cc", "c++"].map(|name| Build.text(compiler_script(name, zig_host, ""), "build/tools/${name}")).append(Build.text("#!${shell}\nexec /zig ar \"\$@\"\n", "build/tools/ar"))
 
 zig_host = Zig.triple(X64Linux)
 
 compiler_script : Str, Str, Str -> Str
 compiler_script = |name, zig_target, setting| Str.join_with(
 	[
-		"#!/bin/sh",
+		"#!${shell}",
 		"debug=-g0",
 		"for arg do",
 		"  shift",
@@ -1048,7 +1057,7 @@ compiler_script = |name, zig_target, setting| Str.join_with(
 compiler_files_for : Target -> List(Build.Input)
 compiler_files_for = |target| {
 	crossing = |zig_target, setting| compiler_files.concat(["cc", "c++"].map(|name| Build.text(compiler_script(name, zig_target, setting), "build/tools/target-${name}"))).append(
-		Build.text("#!/bin/sh\nexec ${rustc_path} \"-L${std_libraries(target)}\" \"\$@\"\n", "build/tools/rustc"),
+		Build.text("#!${shell}\nexec ${rustc_path} \"-L${std_libraries(target)}\" \"\$@\"\n", "build/tools/rustc"),
 	).concat(std_input(target))
 	match target {
 		Host => compiler_files
@@ -1067,13 +1076,13 @@ compiler_files_for = |target| {
 cxx_library = "c++"
 
 standard_cxx : Target -> Build(Build.Built)
-standard_cxx = |target| Build.task(
+standard_cxx = |target| Oils.task(
 	if (target == Arm64Linux) "//cargo:libc++:${triple_of(target)}" else "//cargo:libc++",
 	"cargo",
 	Run({
 		toolchain,
 		argv: [
-			"/bin/sh",
+			shell,
 			"-ec",
 			Str.join_with(
 				[
@@ -1200,7 +1209,7 @@ run_script = |cfg, crate, program, runs, told| {
 		directory: crate.directory,
 		stdout: "directives",
 		toolchain,
-		argv: ["/bin/sh", "-c", resolving_links, Build.input_path("build/${program.output}")],
+		argv: [shell, "-c", resolving_links, Build.input_path("build/${program.output}")],
 		env: script_env.concat(package_env(crate)).concat(compilers_for(crate.target)).concat([
 			{ name: "OUT_DIR", value: Build.input_path(out) },
 			{ name: "TARGET", value: triple_of(crate.target) },
@@ -1304,16 +1313,25 @@ legacy_flags = |told, words| match words {
 	[word, ..] => Err("a build script printed rustc-flags other than -l and -L: ${word}")
 }
 
+## OSH, which runs this library's own scripts, whatever shell the toolchain has.
+shell = Oils.osh
+
+## `Oils.task` for a step whose log matters only if it fails. `Build.quiet` marks
+## every task of a build, and the one that compiles the shell must stay as other
+## steps name it.
+quietly : Str, Build.Action -> Build(Build.Built)
+quietly = |name, action| Oils.with_shell(action).and_then(|shelled| Build.task(name, "cargo", shelled).quiet())
+
 ## Keeps what a command prints in the output `log`, and shows it on failure.
 logged : List(Str) -> List(Str)
-logged = |argv| ["/bin/sh", "-c", "\"\$@\" >/tmp/out/log 2>&1 || { /bin/cat /tmp/out/log; exit 1; }", "six"].concat(argv)
+logged = |argv| [shell, "-c", "\"\$@\" >/tmp/out/log 2>&1 || { /bin/cat /tmp/out/log; exit 1; }", "six"].concat(argv)
 
 run_tests : Crate, List(Crate), List(Directives) -> Build.Action
 run_tests = |crate, runs, told| RunIn({
 	directory: crate.directory,
 	stdout: "log",
 	toolchain,
-	argv: ["/bin/sh", "-c", "exec \"\$0\" --color always 2>&1", Build.input_path("build/test")],
+	argv: [shell, "-c", "exec \"\$0\" --color always 2>&1", Build.input_path("build/test")],
 	env: tool_env.concat(package_env(crate)).concat(out_directory(runs)).concat(told.take_first(runs.len()).map(|asked| asked.env).join()),
 	inputs: crate.sources.concat(script_outputs(runs)).append(Artifact({ producer: crate.task, output: crate.output, path: "build/test", overlay: Bool.False })),
 	outputs: [],

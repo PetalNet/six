@@ -762,6 +762,43 @@ program in the other language that links it.
 A Zig program that links a Rust library names the system libraries `c` and
 `unwind`, which Rust's standard library needs. `Zig.roc` knows nothing about Rust.
 
+### A plan can run scripts with Oils
+
+Toolchains differ in their shells: `bootstrap.lock` has none, and those with Node have
+busybox's `sh`. [`Oils.task`](platform/Oils.roc) is `Build.task` for an action that runs
+a shell of [Oils](https://oils.pub) instead, whatever its toolchain is. `Oils.osh` runs sh
+and bash scripts, and `Oils.ysh` runs Oils' own language:
+
+```roc
+counts = Oils.task("//words:counts", "words", Run({
+	toolchain: "node.lock",
+	argv: [Oils.osh, "-euc", "set -o pipefail; sort words.txt | uniq -c > /tmp/out/counts"],
+	env: [{ name: "PATH", value: "/usr/bin:/bin" }],
+	inputs: [Build.source("words.txt", "words.txt")],
+	outputs: [Build.output("counts", "counts")],
+}))
+```
+
+Six compiles Oils 0.38.0 from its release with the pinned Zig, as one task that all your
+repositories share. That takes a minute or two the first time. The result is one static
+program, so a script never meets the host's shell, and an action's key covers the shell
+that it runs.
+
+Oils brings only what a shell has built in. The programs that a script runs, such as
+`sort`, come from the action's toolchain. The program links the C library that Zig
+supplies, whose `fnmatch` is musl's and cannot match bash's extended globs, such as
+`@(a|b)`, so OSH refuses those.
+
+`Oils.with_shell` gives the shells to an action that needs something else as well, such
+as `Zig.with_libc`. `Oils.program` is the task that compiles Oils, for a plan that wants
+the file `oils-for-unix` itself. The release is a download, so a build that [chooses
+tasks from data](#a-plan-can-fetch-pinned-files) and gives them a shell lists
+`Oils.origin` in its `with_origins`.
+
+`Cargo`, `Pnpm` and `Pub` run their own scripts with OSH, and list that origin
+themselves. What a project's own tools start, such as the scripts in a `package.json`,
+still gets the `sh` of the toolchain.
+
 ### A plan can install and build a pnpm workspace
 
 [`Pnpm.install`](platform/Pnpm.roc) runs the pnpm that `packageManager` pins.

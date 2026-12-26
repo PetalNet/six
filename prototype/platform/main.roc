@@ -2,7 +2,7 @@ platform "six prototype"
 	requires {
 		plan : Plan
 	}
-	exposes [Build, Cargo, Ci, Elm, Node, Package, Plan, Pnpm, Pub, Zig]
+	exposes [Build, Cargo, Ci, Elm, Node, Oils, Package, Plan, Pnpm, Pub, Zig]
 	packages {}
 	provides { "roc_main": main_for_host! }
 	hosted {
@@ -24,6 +24,7 @@ import Ci
 import Elm
 import Host
 import Node
+import Oils
 import Package
 import Plan
 import Pnpm

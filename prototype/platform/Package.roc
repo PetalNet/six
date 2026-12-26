@@ -1,4 +1,5 @@
 import Build
+import Oils
 import PubGrub
 
 ## One release of a package: any build, with a name and a version. A repository
@@ -162,8 +163,9 @@ Package := {
 	}
 }
 
-## Servers of public packages, which the libraries for those use.
-registries = ["https://static.crates.io", "https://static.rust-lang.org", "https://dl.google.com", "https://registry.npmjs.org", "https://pub.dev"]
+## Servers of public packages, which the libraries for those use, and of the
+## shell that runs the libraries' scripts.
+registries = ["https://static.crates.io", "https://static.rust-lang.org", "https://dl.google.com", "https://registry.npmjs.org", "https://pub.dev", Oils.origin]
 
 own_id : Package -> Str
 own_id = |{ name, version, .. }| "${name}@${version}"

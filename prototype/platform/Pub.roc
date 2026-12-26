@@ -1,5 +1,6 @@
 import Build
 import Node
+import Oils
 
 ## Runs a Dart or Flutter project's tools as cached actions, with the packages
 ## that its pubspec.lock pins. Six downloads and verifies them, and the real
@@ -66,7 +67,7 @@ Pub := [].{
 			}
 			_ => Build.fail("the Dart project is incomplete")
 		},
-	).with_origins([pub_dev])
+	).with_origins([pub_dev, Oils.origin])
 
 	run : Workspace, Command -> Build(Build.Built)
 	run = |self, command| (self.run)(command)
@@ -153,12 +154,12 @@ supply = |pins| Build.all(pins.map(download)).map(
 ## What Flutter's own tool makes on its first run: the packages that it needs,
 ## from the archives in the SDK, and the list of them.
 flutter_tool : Str, Str -> Build(List(Build.Input))
-flutter_tool = |name, toolchain| Build.task(
+flutter_tool = |name, toolchain| Oils.task(
 	"${name}:flutter",
 	"pub",
 	Run({
 		toolchain,
-		argv: ["/bin/sh", "-c", preload],
+		argv: [Oils.osh, "-c", preload],
 		env: env("${tool_path}/cache"),
 		inputs: [],
 		outputs: [Build.tree("tool", tool_path)],
@@ -211,7 +212,7 @@ run_with = |spec, toolchain, with_flutter, supplied, command| {
 	own = ["pubspec.yaml", "pubspec.lock"].map(|file| under(spec.root, file))
 	stated = spec.sources.concat(command.sources).fold(own, |kept, path| if (kept.contains(path)) kept else kept.append(path))
 	outermost = stated.drop_if(|path| stated.any(|other| path.starts_with("${other}/")))
-	Build.task(
+	Oils.task(
 		command.name,
 		command.group,
 		RunIn({
@@ -219,7 +220,7 @@ run_with = |spec, toolchain, with_flutter, supplied, command| {
 			stdout: "log",
 			toolchain,
 			argv: [
-				"/bin/sh",
+				Oils.osh,
 				"-c",
 				Build.keeping([
 					"(cd ${Build.quoted(Build.input_path(spec.root))} && ${if (with_flutter) "flutter" else "dart"} pub get --offline --enforce-lockfile) >&2",

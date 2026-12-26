@@ -319,7 +319,7 @@ fn headerToken(rest: *[]const u8) []const u8 {
     return text[0..len];
 }
 
-const platform_files = .{ "main.roc", "Build.roc", "Cargo.roc", "Ci.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Package.roc", "Plan.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc", "libc.zig" };
+const platform_files = .{ "main.roc", "Build.roc", "Cargo.roc", "Ci.roc", "Elm.roc", "Host.roc", "Node.roc", "NodeReleases.roc", "Oils.roc", "Package.roc", "Plan.roc", "Pnpm.roc", "Pub.roc", "PubGrub.roc", "Zig.roc", "libc.zig" };
 const musl = if (arm) "arm64musl" else "x64musl";
 const host_library = @embedFile("platform/targets/" ++ musl ++ "/libhost.a");
 

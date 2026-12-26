@@ -79,14 +79,37 @@ class Six(unittest.TestCase):
         (place / 'six/.out/toolchains').symlink_to(TOOLCHAINS)
         return place / 'six'
 
+    def reuse(self, name, plan, made, count, shared=None):
+        """Builds a plan in the user's own cache, and copies what the tasks that `made`
+        matches wrote to this test's cache, with the downloads that they read."""
+        repo, home, shared = self.work / name, TOOLCHAINS.parents[2], shared or self.shared
+        repo.mkdir(exist_ok=True)
+        (repo / 'plan.roc').write_text(textwrap.dedent(plan))
+        built = subprocess.run([SIX, 'build', '-v', '--no-link'], cwd=repo, env=dict(os.environ, XDG_CACHE_HOME=str(home)),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
+        self.assertEqual(built.returncode, 0, built.stdout)
+        entries = {Path(path).parent.name for path in re.findall(rf'^artifact {made}/\S+: (.*)$', built.stdout, re.M)}
+        self.assertEqual(len(entries), count, built.stdout)
+        (shared / 'actions').mkdir(exist_ok=True)
+        for entry in entries:
+            if not (shared / 'store' / entry).exists():
+                shutil.copytree(home / 'six/store' / entry, shared / 'store' / entry)
+        for receipt in (home / 'six/actions').iterdir():
+            if any(entry in receipt.read_text() for entry in entries):
+                shutil.copy(receipt, shared / 'actions')
+        (shared / 'sources').mkdir(exist_ok=True)
+        for unpacked in re.findall(rf'^(?:fetched|cache hit) {made}: (/.*)$', built.stdout, re.M):
+            for source in Path(unpacked).parent.glob(Path(unpacked).name.split('-')[0] + '*'):
+                if not (shared / 'sources' / source.name).exists():
+                    (shutil.copytree if source.is_dir() else shutil.copy)(source, shared / 'sources' / source.name)
+
     def reuse_libc(self):
         """Puts the C libraries that tests link in this test's user cache. Zig takes
         a minute for each, so the user's own cache keeps them, like toolchains."""
-        repo, home = self.work / 'libc', TOOLCHAINS.parents[2]
-        repo.mkdir()
         flags = [['-target', target] for target in ('x86_64-linux-musl', 'aarch64-linux-musl', 'x86_64-windows-gnu')]
-        tasks = ', '.join(f'link("//{i}", {json.dumps(each)})' for i, each in enumerate([*flags, [*flags[0], '-lunwind']]))
-        (repo / 'plan.roc').write_text(textwrap.dedent("""\
+        every = [*flags, [*flags[0], '-lunwind']]
+        tasks = ', '.join(f'link("//{i}", {json.dumps(each)})' for i, each in enumerate(every))
+        self.reuse('libc', """\
             app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
 
             import pf.Build
@@ -99,18 +122,20 @@ class Six(unittest.TestCase):
 
             plan : Plan
             plan = { outputs: [TASKS] }
-            """).replace('TASKS', tasks))
-        built = subprocess.run([SIX, 'build', '-v', '--no-link'], cwd=repo, env=dict(os.environ, XDG_CACHE_HOME=str(home)),
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=900)
-        self.assertEqual(built.returncode, 0, built.stdout)
-        entries = {Path(path).parent.name for path in re.findall(r'^artifact //zig:libc.*/libc: (.*)$', built.stdout, re.M)}
-        self.assertEqual(len(entries), 4, built.stdout)
-        (self.shared / 'actions').mkdir()
-        for entry in entries:
-            shutil.copytree(home / 'six/store' / entry, self.shared / 'store' / entry)
-        for receipt in (home / 'six/actions').iterdir():
-            if any(entry in receipt.read_text() for entry in entries):
-                shutil.copy(receipt, self.shared / 'actions')
+            """.replace('TASKS', tasks), '//zig:libc.*', len(every))
+
+    def reuse_oils(self, shared=None):
+        """Puts Oils in a user cache, which the scripts of Cargo, Pnpm and Pub run
+        with. A test would else download and compile it, which takes a minute."""
+        self.reuse('oils', """\
+            app [plan] { pf: platform ".out/platform/main.roc", roc: "0.1.0" }
+
+            import pf.Oils
+            import pf.Plan
+
+            plan : Plan
+            plan = { outputs: [Oils.program] }
+            """, '//(?:oils|zig:libc)[^/]*', 2, shared)
 
     def cli(self, *args, code=0, env=None, cwd=None, brief=False):
         verbose = args[:1] == ('build',) and not brief
@@ -464,6 +489,7 @@ class Six(unittest.TestCase):
         self.assertEqual((result / 'greeting').read_text(), 'new')
 
     def test_other_projects(self):
+        self.reuse_oils()
         # Another project's packages are builds like any other, which read its
         # files and never the user's.
         files = {}
@@ -512,6 +538,7 @@ class Six(unittest.TestCase):
         self.assertNotIn('building //cargo:', log)
         self.assertNotIn('compiling', log)
         shutil.rmtree(self.shared / 'actions')
+        self.reuse_oils()
         told = re.findall('^  compiling (.*)$', self.cli('build', env=env), re.M)
         self.assertEqual(told, [f'p:acme/app@1.0.0 from {origin}/nested', f'q:deep/app@1.0.0 from {origin}/crates'])
         # pnpm installs the project's workspace and runs its scripts.
@@ -2632,6 +2659,7 @@ fi
         self.assertIn('    wrong', changed.read_text())
 
     def test_cargo_crates(self):
+        self.reuse_oils()
         app = self.work / 'examples/cargo/app/Cargo.toml'
         lock = self.work / 'examples/cargo/Cargo.lock'
         crates = lambda log, verb: sorted(re.findall(rf'{verb} //cargo:(\w+)@', log))
@@ -2644,7 +2672,8 @@ fi
         self.assertNotIn('casual', first)
         warm = self.cli('build', 'crates')
         self.assertNotIn('building //', warm)
-        self.assertEqual(warm.count('cache hit '), 12)
+        # Three of them are for the shell that runs Cargo's scripts.
+        self.assertEqual(warm.count('cache hit '), 15)
         self.assertEqual(run(warm), 'Good evening, Six! (3 letters)\n')
 
         # Without a network, the verified crate rebuilds everything else.
@@ -2654,6 +2683,7 @@ fi
         curl.chmod(0o755)
         offline = dict(os.environ, PATH=f"{curl.parent}:{os.environ['PATH']}")
         shutil.rmtree(self.shared / 'store')
+        self.reuse_oils()
         log = self.cli('build', 'crates', env=offline)
         self.assertIn('cache hit //crates.io:itoa@1.0.5', log)
         self.assertEqual(crates(log, 'building'), ['app', 'formal', 'itoa', 'words'])
@@ -2695,6 +2725,7 @@ fi
         self.assertLess(size(together), separate * 0.9)
 
     def test_cargo_android(self):
+        self.reuse_oils()
         # C that a script compiles, for each CPU, in one plan. The macros and
         # scripts themselves run here, and both libraries share them.
         repo = self.work / 'droid'
@@ -2900,6 +2931,7 @@ fi
         self.assertIn('the library needs the crate type cdylib', self.cli('build', 'android', cwd=repo, code=1))
 
     def test_cargo_scripts(self):
+        self.reuse_oils()
         def crate(name, files, manifest=''):
             root = self.work / 'ws' / name
             (root / 'src').mkdir(parents=True)
@@ -3008,6 +3040,7 @@ fi
         self.assertIn('no compiler here', self.cli('build', 'app', code=1))
 
     def test_cargo_checks(self):
+        self.reuse_oils()
         root = self.work / 'pkg'
         locked = (self.work / 'examples/cargo/Cargo.lock').read_text()
         itoa = re.search(r'\[\[package\]\]\nname = "itoa"\n(?:.+\n)+', locked).group()
@@ -3233,7 +3266,70 @@ fi
             program = self.work / log.split(f'artifact {name}: ')[1].splitlines()[0]
             self.assertEqual(subprocess.check_output([program], text=True), 'linked\n')
 
+    def test_oils(self):
+        # Six compiles Oils, so one script runs alike where the toolchain has no
+        # shell and where it has busybox. The name of the program picks the shell.
+        self.reuse_oils()
+        (self.work / 'words.txt').write_text('one two three\n')
+        self.plan.write_text(textwrap.dedent("""\
+            app [plan] { pf: platform "platform/main.roc", roc: "0.1.0" }
+
+            import pf.Build
+            import pf.Oils
+            import pf.Plan
+
+            words = [Build.source("words.txt", "data/words.txt")]
+
+            busybox = [{ name: "PATH", value: "/usr/bin:/bin" }]
+
+            plan : Plan
+            plan = {
+                outputs: [
+                    Oils.task("//osh", "runtime", Run({
+                        toolchain: "bootstrap.lock",
+                        argv: [Oils.osh, "-euc", "set -o pipefail; words=(\\$(< data/words.txt)); echo \\"\\${#words[@]} \\${words[@]:1} \\$1 \\$HOME\\" > /tmp/out/text", "osh", "argument"],
+                        env: [],
+                        inputs: words,
+                        outputs: [Build.output("text", "text")],
+                    })),
+                    Oils.task("//ysh", "runtime", Capture({
+                        toolchain: "node.lock",
+                        argv: [Oils.ysh, "-c", "var words = split(\\$(tr a-z A-Z < data/words.txt)); json write ({count: len(words), last: words[-1], home: ENV.HOME})"],
+                        env: busybox.append({ name: "HOME", value: "/home" }),
+                        inputs: words,
+                        output: "json",
+                    })),
+                    Oils.task("//inside", "runtime", RunIn({
+                        directory: "data",
+                        stdout: "log",
+                        toolchain: "node.lock",
+                        argv: [Oils.osh, "-c", "pwd; wc -w < words.txt"],
+                        env: busybox,
+                        inputs: words,
+                        outputs: [],
+                    })),
+                    Oils.task("//strict", "strict", Capture({
+                        toolchain: "bootstrap.lock",
+                        argv: [Oils.ysh, "-c", "false; echo reached"],
+                        env: [],
+                        inputs: [],
+                        output: "text",
+                    })),
+                ],
+            }
+            """))
+        log = self.cli('build')
+        made = lambda name: Path(log.split(f'artifact {name}: ')[1].splitlines()[0]).read_text()
+        # Without a HOME of its own, an action gets one, which Oils needs to start.
+        self.assertEqual(made('//osh/text'), '3 two three argument /tmp\n')
+        self.assertEqual(json.loads(made('//ysh/json')), {'count': 3, 'last': 'THREE', 'home': '/home'})
+        self.assertEqual(made('//inside/log'), '/tmp/work/data\n3\n')
+        self.assertNotIn('building //', self.cli('build'))
+        # Unlike OSH, YSH stops at a command that fails.
+        self.assertIn('Command failed with status 1', self.cli('build', 'strict', code=1))
+
     def test_cargo_zig_interop(self):
+        self.reuse_oils()
         self.reuse_libc()
         shutil.copytree(ROOT / 'examples/interop', self.work / 'examples/interop', ignore=shutil.ignore_patterns('target'))
         built = lambda log: sorted(re.findall('building (//.*?) ', log))
@@ -3368,6 +3464,7 @@ fi
         self.assertEqual([path.name for path in host.iterdir()], ['secret'])
 
     def test_pnpm_workspace(self):
+        self.reuse_oils()
         # A repository with only a plan, where Six supplies its platform and locks.
         repo = self.work / 'elsewhere'
         shutil.copytree(ROOT / 'examples/pnpm', repo)
@@ -3443,6 +3540,7 @@ fi
             self.assertIn(reason, build(1)[0])
 
     def test_pnpm_registries(self):
+        self.reuse_oils()
         # Packages from JSR, GitHub and another default registry, in one install.
         repo = self.work / 'registries'
         repo.mkdir()
@@ -3582,6 +3680,7 @@ fi
         self.assertIn('is in a git repository without an https address: file:///srv/me/repo.git', self.cli('build', cwd=repo, code=1, env=env))
 
     def test_pnpm_platforms(self):
+        self.reuse_oils()
         # One plan and lockfile pick each CPU's and C library's own Node and native packages.
         repo = self.work / 'elsewhere'
         shutil.copytree(ROOT / 'examples/pnpm', repo)
@@ -3667,6 +3766,7 @@ fi
             self.assertIn('Six knows no Node release lts/*', build(six, 1))
 
     def test_pnpm_runtime(self):
+        self.reuse_oils()
         # A project that pins Node as a dependency runs the toolchain's copy of it.
         repo = self.work / 'runtime'
         repo.mkdir()
@@ -3734,6 +3834,7 @@ fi
         self.assertIn("pnpm-lock.yaml pins Node 24.9.0, but the plan's Node is 24.10.0", self.cli('build', cwd=repo, code=1))
 
     def test_pnpm_script_objects(self):
+        self.reuse_oils()
         # Scripts say what they need, and the workspace says where they run.
         repo = self.work / 'objects'
         shutil.copytree(ROOT / 'examples/pnpm', repo)
@@ -3810,6 +3911,7 @@ fi
         self.assertIn('lists greting, which is not a package', self.cli('build', 'show', cwd=repo, code=1))
 
     def test_pnpm_fetched_source(self):
+        self.reuse_oils()
         # A workspace in another repository, whose scripts write beside their sources.
         other = self.work / 'other'
         shutil.copytree(ROOT / 'examples/pnpm', other, ignore=shutil.ignore_patterns('node_modules', 'dist'))
@@ -3848,6 +3950,7 @@ fi
         self.assertNotIn('building //', self.cli('build', cwd=repo, env=env))
 
     def test_pnpm_install_scripts(self):
+        self.reuse_oils()
         # Only packages that the workspace lists run install scripts, without a
         # network, but with what the plan gives them.
         repo = self.work / 'scripts'
@@ -3964,6 +4067,7 @@ fi
         self.assertEqual(lock.read_text(), wrong)
 
     def test_pub(self):
+        self.reuse_oils()
         # A workspace member, a `path:` package, and hosted packages.
         repo = self.work / 'pub'
         lock = '# Generated by pub\npackages:\n'
@@ -4049,6 +4153,7 @@ fi
             self.assertIn(message, self.cli('build', cwd=repo, code=1))
 
     def test_pub_plugins(self):
+        self.reuse_oils()
         # The analyzer runs a plugin, whose packages are not in pubspec.lock.
         repo = self.work / 'plugins'
         pins = [row.split(' ') for row in textwrap.dedent("""\
@@ -4159,6 +4264,7 @@ fi
         self.assertRegex(log, r'depends on glob\b')
 
     def test_pnpm_local_paths(self):
+        self.reuse_oils()
         repo = self.work / 'local'
         manifests = {
             '.': {'name': 'root', 'packageManager': json.loads((ROOT / 'examples/pnpm/package.json').read_text())['packageManager'],

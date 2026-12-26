@@ -1,4 +1,5 @@
 import Build
+import Oils
 
 ## Installs a workspace with the pnpm that it pins, from tarballs that Six
 ## downloads and verifies, and runs its package scripts as cached actions.
@@ -126,7 +127,7 @@ Pnpm := [].{
 	## the install scripts of the packages that the workspace allows, without a
 	## network. The workspace's own hooks, such as `prepare`, do not run.
 	install : Spec -> Build(Workspace)
-	install = |spec| spec.node.and_then(|toolchain| fetch_and_describe(spec, { env: [], inputs: [] }, { root: [], each_package: [], only: [], source: Checkout }, toolchain)).with_origins([npm])
+	install = |spec| spec.node.and_then(|toolchain| fetch_and_describe(spec, { env: [], inputs: [] }, { root: [], each_package: [], only: [], source: Checkout }, toolchain)).with_origins([npm, Oils.origin])
 
 	## Runs the build scripts of a member, after those of the members it uses.
 	## The output `files` holds what they wrote, relative to the member.
@@ -189,10 +190,10 @@ fetch_and_describe = |spec, given, planned, toolchain| writable(spec, planned.so
 writable : Pnpm.Spec, [Checkout, Fetched(Build.Built)], Str -> Build([Checkout, Fetched(Build.Built)])
 writable = |spec, source, toolchain| match source {
 	Checkout => Build.ready(Checkout)
-	Fetched(archive) => Build.task(
+	Fetched(archive) => Oils.task(
 		"${spec.name}:source",
 		"pnpm",
-		Run({ toolchain, argv: ["/bin/sh", "-c", "cp -R source /tmp/out/files"], env: base_env, inputs: [Build.artifact(archive, "source", "source")], outputs: [Build.output("files", "files")] }),
+		Run({ toolchain, argv: [shell, "-c", "cp -R source /tmp/out/files"], env: base_env, inputs: [Build.artifact(archive, "source", "source")], outputs: [Build.output("files", "files")] }),
 	).map(|copy| Fetched(copy))
 }
 
@@ -229,7 +230,7 @@ scripts_of = |config| {
 	# are its own.
 	named_as = |name, group, scripts, outputs, choose| Build.target(
 		{ name, group, outputs },
-		Build.all(scripts.map(|item| [item].concat(needed_by(item))).join().map(|item| item.options.inputs)).and_then(|_| installed.and_then(choose)).with_origins([npm].concat(config.origins)),
+		Build.all(scripts.map(|item| [item].concat(needed_by(item))).join().map(|item| item.options.inputs)).and_then(|_| installed.and_then(choose)).with_origins([npm, Oils.origin].concat(config.origins)),
 	)
 	together = |name, builds| Build.all(builds).and_then(|built| Build.group(name, "pnpm", built))
 	in_root = config.root.map(|item| named_as("//${item.name}", item.name, [item], ["log", "files"], |self| (self.listed)(".", item)))
@@ -670,7 +671,7 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 	install = Build.all(tarballs.map(|pin| download(pin, File))).and_then(
 		|fetched| executables.and_then(
 			|bins| pnpm_tool.and_then(
-				|pnpm| Build.task(
+				|pnpm| Oils.task(
 					"${spec.name}:install",
 					"pnpm",
 					Run({
@@ -714,7 +715,7 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 			ready,
 		).concat([
 			Build.artifact(pnpm, "source", "node_modules/.six/pnpm"),
-			Build.text("#!/bin/sh\nexec ${Str.join_with((pinned.command)(Build.input_path("node_modules/.six/pnpm")), " ")} \"\$@\"\n", "node_modules/.six/bin/pnpm"),
+			Build.text("#!${shell}\nexec ${Str.join_with((pinned.command)(Build.input_path("node_modules/.six/pnpm")), " ")} \"\$@\"\n", "node_modules/.six/bin/pnpm"),
 		])
 	}
 
@@ -725,14 +726,14 @@ describe = |spec, given, tasks, toolchain, registry, locked, pinned, running| {
 	}
 	script = |name, group, path, commands, copied, sources, others, outputs, visible, ready| install.and_then(
 		|installed| pnpm_tool.and_then(
-			|pnpm| Build.task(
+			|pnpm| Oils.task(
 				name,
 				group,
 				RunIn({
 					directory: if (path == ".") "" else path,
 					stdout: "log",
 					toolchain,
-					argv: ["/bin/sh", "-c", Build.keeping((if (copied) ["."].concat(visible).map(copy) else []).concat(commands)), "six"].concat(outputs),
+					argv: [shell, "-c", Build.keeping((if (copied) ["."].concat(visible).map(copy) else []).concat(commands)), "six"].concat(outputs),
 					env: base_env.concat([
 						{ name: "npm_config_verify_deps_before_run", value: "false" },
 						{ name: "pnpm_config_verify_deps_before_run", value: "false" },
@@ -814,6 +815,10 @@ links_of = |importers, path| importers.find_first(|importer| importer.path == pa
 
 node_path = "/usr/local/bin/node"
 
+## OSH, which runs this library's own scripts. Those of the workspace's packages
+## get the `sh` of the toolchain, as pnpm runs them.
+shell = Oils.osh
+
 base_env = [
 	{ name: "HOME", value: "/tmp" },
 	{ name: "PATH", value: "${Build.input_path("node_modules/.six/bin")}:/usr/local/bin:/usr/bin:/bin" },
@@ -841,7 +846,7 @@ bin_script = Str.join_with(
 git_script : Str
 git_script = Str.join_with(
 	[
-		"#!/bin/sh",
+		"#!${shell}",
 		"case \"\$1 \$2\" in",
 		"  clone\\ *) for directory; do :; done; mkdir -p \"\$directory/.git\" ;;",
 		"  init\\ *) mkdir -p .git ;;",
@@ -869,7 +874,7 @@ install_script = Str.join_with(
 		"import { createServer } from \"node:http\";",
 		"import { createServer as createSecureServer } from \"node:https\";",
 		"import { gzipSync } from \"node:zlib\";",
-		"const wrapper = \"#!/bin/sh\\nexec ${node_path} \\\"$@\\\"\\n\";",
+		"const wrapper = \"#!${shell}\\nexec ${node_path} \\\"$@\\\"\\n\";",
 		"const lock = readFileSync(\"pnpm-lock.yaml\", \"utf8\").replaceAll(\"\\r\\n\", \"\\n\");",
 		"const releases = /(\\n  node@runtime:.*\\n    resolution:\\n      type: variations\\n      variants:\\n)((?: {8}.*\\n)+)/g;",
 		"if (releases.test(lock)) {",
