@@ -85,9 +85,9 @@ pub const Download = struct {
 
     /// Unpacks the verified archive into a fresh tree, then renames it into
     /// place. Only directories and regular files with checked relative paths
-    /// are created. A link to a file of the tree becomes a copy of that file, so
-    /// that nothing ever follows one; other links and special entries fail. The
-    /// caller holds the archive's lock.
+    /// are created. A link to a file or directory of the tree becomes a copy of
+    /// it, so that nothing ever follows one; other links and special entries
+    /// fail. The caller holds the archive's lock.
     fn extract(self: Download, io: std.Io, a: Allocator, log: *std.Io.Writer) !void {
         const cwd = std.Io.Dir.cwd();
         const tree = try self.sourcePath(a);
@@ -171,6 +171,41 @@ pub const Download = struct {
                     },
                     else => return err,
                 };
+                if (stat.kind == .directory) {
+                    // A directory cannot hold its own copy, and is whole only
+                    // once the links inside it are files.
+                    if (beneath(link.target, link.name)) return unsupported(log, link.name, self.path);
+                    const waits = for (pending.items) |other| {
+                        if (beneath(link.target, other.name)) break true;
+                    } else false;
+                    if (waits) {
+                        i += 1;
+                        continue;
+                    }
+                    var from = try root.openDir(io, link.target, .{ .iterate = true });
+                    defer from.close(io);
+                    var walker = try from.walk(a);
+                    defer walker.deinit();
+                    try root.createDirPath(io, link.name);
+                    while (try walker.next(io)) |inner| {
+                        const source = try std.fs.path.join(a, &.{ link.target, inner.path });
+                        const copy = try std.fs.path.join(a, &.{ link.name, inner.path });
+                        if (inner.kind == .directory) {
+                            try root.createDirPath(io, copy);
+                            continue;
+                        }
+                        const size = (try root.statFile(io, source, .{ .follow_symlinks = false })).size;
+                        if (inner.kind != .file) return unsupported(log, link.name, self.path);
+                        if (size > budget) return error.ArchiveTooLarge;
+                        budget -= size;
+                        engine.forking.lockSharedUncancelable(io);
+                        defer engine.forking.unlockShared(io);
+                        try root.copyFile(source, root, copy, io, .{});
+                        if (executable.contains(source)) try executable.put(a, copy, {});
+                    }
+                    _ = pending.swapRemove(i);
+                    continue;
+                }
                 if (stat.kind != .file) return unsupported(log, link.name, self.path);
                 if (stat.size > budget) return error.ArchiveTooLarge;
                 budget -= stat.size;
@@ -192,8 +227,13 @@ pub const Download = struct {
     }
 
     fn unsupported(log: *std.Io.Writer, name: Str, path: Str) error{ UnsupportedArchiveEntry, WriteFailed } {
-        try log.print("archive link {s} in {s} does not lead to a file of that archive\n", .{ name, path });
+        try log.print("archive link {s} in {s} does not lead to a file or directory of that archive\n", .{ name, path });
         return error.UnsupportedArchiveEntry;
+    }
+
+    /// Whether `inner` is `outer` or lies beneath it.
+    fn beneath(outer: Str, inner: Str) bool {
+        return std.mem.startsWith(u8, inner, outer) and (inner.len == outer.len or inner[outer.len] == '/');
     }
 
     /// Where a link of the tree leads, or null if that is outside of it.

@@ -1108,8 +1108,8 @@ import modules that lie beside it. Six then holds its builds to that project:
 
 This needs a sandbox, so on native Windows a plan with a `Project` builds only with
 `SIX_WINDOWS_ACTIONS=wsl`. Six unpacks only regular files and directories, so a
-project's archive can hold symlinks to its own files, which become copies, and no
-others.
+project's archive can hold symlinks to its own files and directories, which become
+copies, and no others.
 
 A project need not hold its packages' own files. Its builds can download other
 people's releases, for software that has no plan of its own.

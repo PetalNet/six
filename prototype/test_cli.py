@@ -4841,12 +4841,12 @@ fi
             self.assertIn(reason, self.cli('build', group, env=env, code=1))
         self.assertEqual(list((self.shared / 'sources').iterdir()), [])
 
-        # A link to a file of the archive becomes a copy, even if that comes later
-        # or is itself such a link.
+        # A link to a file or directory of the archive becomes a copy, even if
+        # that comes later or has such a link itself.
         good = pin('/kit.tgz')
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w:gz') as tar:
-            for name, link in [('kit-1/inner/data.txt', './../a/link'), ('kit-1/a/link', '../run')]:
+            for name, link in [('kit-1/twin', 'a'), ('kit-1/inner/data.txt', './../a/link'), ('kit-1/a/link', '../run')]:
                 info = tarfile.TarInfo(name)
                 info.type, info.linkname = tarfile.SYMTYPE, link
                 tar.addfile(info)
@@ -4861,7 +4861,10 @@ fi
         copy = self.shared / f'sources/{good}-1/inner/data.txt'
         self.assertFalse(copy.is_symlink())
         self.assertTrue(os.access(copy, os.X_OK))
-        self.assertEqual(sorted(Path(f'{self.shared}/sources/{good}-1.exec').read_text().split()), ['a/link', 'inner/data.txt', 'run'])
+        twin = self.shared / f'sources/{good}-1/twin'
+        self.assertFalse(twin.is_symlink())
+        self.assertEqual((twin / 'link').read_text(), 'linked')
+        self.assertEqual(sorted(Path(f'{self.shared}/sources/{good}-1.exec').read_text().split()), ['a/link', 'inner/data.txt', 'run', 'twin/link'])
 
         # An archive can neither write outside its tree nor link to anything else.
         for name, link, reason in [('kit-1/../evil', '', 'InvalidPath'), *(('kit-1/a/link', to, 'UnsupportedArchiveEntry') for to in ('gone', 'link', '.', '../../kit-1/a', '/etc/passwd'))]:
