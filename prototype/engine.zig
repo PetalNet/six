@@ -520,13 +520,19 @@ fn placeTree(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u
 /// Copies the kept tree `host` into the directory `place`, which is where the
 /// sandbox has input `i`, an overlay. Its entries replace files and links that
 /// are there, and its directories join those that are. The copies are the
-/// action's own, so it can write over them. Nothing is written through a link,
-/// or where the sandbox would have another input or one of Six's own mounts.
+/// action's own, so it can write over them. A file `.wh.NAME` removes `NAME`
+/// in place of a copy, as in a layer of an OCI image. Nothing is written
+/// through a link, or where the sandbox would have another input or one of
+/// Six's own mounts.
 fn layTree(io: std.Io, a: std.mem.Allocator, host: []const u8, place: []const u8, inputs: []const Input, i: usize, rooted: bool) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, place);
     const base = inputs[i].path;
-    for (try treeEntries(io, a, host)) |entry| {
+    for (try treeEntries(io, a, host)) |found| {
+        var entry = found;
+        const name = std.fs.path.basenamePosix(entry.path);
+        const removes = entry.kind == .file and name.len > whiteout.len and std.mem.startsWith(u8, name, whiteout);
+        if (removes) entry.path = try std.fs.path.join(a, &.{ std.fs.path.dirnamePosix(entry.path) orelse "", name[whiteout.len..] });
         const inside = if (base.len == 0) entry.path else try std.fmt.allocPrint(a, "{s}/{s}", .{ base, entry.path });
         for (inputs) |other| {
             if (!other.overlay and (std.mem.eql(u8, other.path, inside) or nested(other.path, inside))) return error.OverlappingInputPath;
@@ -540,6 +546,10 @@ fn layTree(io: std.Io, a: std.mem.Allocator, host: []const u8, place: []const u8
             error.NonRegularFile => return error.OverlappingInputPath,
             else => return err,
         };
+        if (removes) {
+            if (present != null) try cwd.deleteTree(io, at);
+            continue;
+        }
         if (entry.kind == .directory) {
             if (present == null) try cwd.createDir(io, at, .default_dir) else if (present != .directory) return error.OverlappingInputPath;
             continue;
@@ -553,6 +563,9 @@ fn layTree(io: std.Io, a: std.mem.Allocator, host: []const u8, place: []const u8
         try copyFile(io, try std.fs.path.join(a, &.{ host, entry.path }), at, .{ .permissions = if (entry.executable) .executable_file else .default_file });
     }
 }
+
+/// What the name of a file starts with if it stands for the removal of another.
+const whiteout = ".wh.";
 
 /// `placeTree` for a tree that WSL keeps unpacked at `from`: adds what the
 /// sandbox needs at `place` to the skeleton archive.
@@ -928,7 +941,7 @@ fn hashTree(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 
         switch (entry.kind) {
             .directory => hashBytes(&hash, "directory"),
             .sym_link => {
-                if (entry.link.len == 0 or entry.link[0] == '/') return error.InvalidLink;
+                if (entry.link.len == 0) return error.InvalidLink;
                 hashBytes(&hash, "link");
                 hashBytes(&hash, entry.link);
             },
@@ -1729,6 +1742,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     hashBytes(&hash, task.host);
     hashBytes(&hash, try std.json.Stringify.valueAlloc(allocator, keyed, .{}));
     hashBytes(&hash, toolchain);
+    if (rooted) hashBytes(&hash, "user 0");
     if (lock_host != null) hashBytes(&hash, "native: input copies, private profile, job object");
     const cwd = std.Io.Dir.cwd();
     var inputs = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -2014,7 +2028,10 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     }
     const options_start = command.items.len;
     // Tools can record who built and where, so that is the same on every machine.
-    try command.appendSlice(allocator, &.{ "--uid", "1000", "--gid", "1000" });
+    // Where the inputs are the root, so is the user, as for those who install a
+    // system. It has no capability, so a file's mode still holds.
+    const user = if (rooted) "0" else "1000";
+    try command.appendSlice(allocator, &.{ "--uid", user, "--gid", user });
     if (windows or mayNameHost(io)) try command.appendSlice(allocator, &.{ "--hostname", "localhost" });
     // Never reopen an editor's live path after hashing it.
     const snapshots = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});

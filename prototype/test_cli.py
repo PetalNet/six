@@ -1021,10 +1021,11 @@ class Six(unittest.TestCase):
             plan = {
                 outputs: [
                     layer("base", "mkdir bin lib etc; cp /bin/busybox bin; cp /lib/ld-musl-x86_64.so.1 lib; ln -s busybox bin/sh; ln -s busybox bin/cat; echo base >etc/name; echo base >etc/kept; ln -s name etc/alias"),
-                    layer("top", "mkdir etc usr; echo top >etc/name; ln -s kept etc/alias; ln -s ../bin usr/bin"),
+                    layer("top", "mkdir etc usr; echo top >etc/name; ln -s kept etc/alias; ln -s ../bin usr/bin; ln -s /etc/kept etc/far; echo x >etc/gone; mkdir etc/more; echo x >etc/more/x"),
+                    layer("less", "mkdir etc; touch etc/.wh.gone etc/.wh.more etc/.wh.never"),
                     layer("through", "mkdir -p usr/bin; echo x >usr/bin/x"),
                     layer("scratch", "mkdir tmp; echo x >tmp/x"),
-                    sees("rooted", Build.inputs_as_root, [on("base"), on("top")], "cat /etc/name /etc/kept /etc/alias; echo mine >/etc/name; /usr/bin/cat /etc/name; busybox readlink /etc/alias"),
+                    sees("rooted", Build.inputs_as_root, [on("base"), on("top"), on("less")], "cat /etc/name /etc/kept /etc/alias /etc/far; echo mine >/etc/name; /usr/bin/cat /etc/name; busybox readlink /etc/alias; busybox ls -a /etc; busybox id -u"),
                     sees("beside", "node.lock", [Build.text("own", "dir/etc/own"), Build.overlay({ producer: "//top" }, "root", "dir")], "cat dir/etc/own dir/etc/name; busybox readlink dir/etc/alias"),
                     sees("linked", Build.inputs_as_root, [on("base"), on("top"), on("through")], "true"),
                     sees("taken", Build.inputs_as_root, [on("base"), on("scratch")], "true"),
@@ -1034,7 +1035,9 @@ class Six(unittest.TestCase):
             }
             """))
         self.cli('build', 'rooted', cwd=repo)
-        self.assertEqual((repo / 'result/rooted').read_text(), 'top\nbase\nbase\nmine\nkept\n')
+        # A link can name a path of the root. A file `.wh.NAME` takes `NAME` away,
+        # and the user is 0.
+        self.assertEqual((repo / 'result/rooted').read_text(), 'top\nbase\nbase\nbase\nmine\nkept\n.\n..\nalias\nfar\nkept\nname\n0\n')
         self.assertEqual(sorted(path.read_text() for path in (self.shared / 'store').glob('*/root/etc/name')), ['base\n', 'top\n'])
         self.cli('build', 'beside', cwd=repo)
         self.assertEqual((repo / 'result/beside').read_text(), 'owntop\nkept\n')

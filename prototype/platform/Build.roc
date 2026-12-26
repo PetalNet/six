@@ -23,7 +23,7 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 
 	## `mount` is empty, or a directory under the inputs where the tool writes
 	## this output, so that later actions can mount it at the same path.
-	## `tree` keeps a directory as it is, with its relative links. Actions get
+	## `tree` keeps a directory as it is, with its links. Actions get
 	## its entries read-only, in a directory where they can add others.
 	Output : { name : Str, path : Str, mount : Str, tree : Bool }
 	Input : [
@@ -192,7 +192,8 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 
 	## Adds the files of an output directory to the directory at `path`. From a
 	## `tree`, the action gets its own copy of each entry, links too, in place
-	## of what an earlier input put there. With `inputs_as_root`, the path `""`
+	## of what an earlier input put there. A file `.wh.NAME` of the tree removes
+	## `NAME` in place of a copy. With `inputs_as_root`, the path `""`
 	## is the root, so that each such tree is a layer of the action's file
 	## system, as a package is of a system that earlier actions installed.
 	overlay : Built, Str, Str -> Input
@@ -223,7 +224,8 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 	## `/tmp/work`: the input `usr/bin/cc` is the program `/usr/bin/cc`, and the
 	## action starts in `/`. This is for tools that look for their files at fixed
 	## paths, as a compiler that an earlier action built does for its libraries.
-	## No input can be in `proc`, `dev` or `tmp`. An `overlay` of a `tree` can
+	## The action runs as the user 0, without its powers, as one that installs
+	## a system does. No input can be in `proc`, `dev` or `tmp`. An `overlay` of a `tree` can
 	## be at the path `""`, which is the root itself.
 	inputs_as_root : Str
 	inputs_as_root = "# root inputs\n"

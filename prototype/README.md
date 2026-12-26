@@ -1340,7 +1340,9 @@ files at fixed paths, as a compiler that an earlier action built does. No input 
 be in `proc`, `dev` or `tmp`, and Windows has no such actions. There, a `Build.overlay`
 with the path `""` lays a `Build.tree` on the root itself. Several are the layers of a
 file system: each step of the example installs into its own tree, and the steps after
-it see them all in `/usr`.
+it see them all in `/usr`. A file `.wh.NAME` in a layer removes `NAME` from the layers
+before it, as in an OCI image, which is how a step uninstalls a package. These actions
+run as the user 0, without its powers, since scripts that install a system expect it.
 
 The same plan runs on ARM64 Linux, where `NAME.lock` means its ARM64 sibling
 `NAME-aarch64.lock`. Six carries siblings for `bootstrap.lock`, `node.lock` and
@@ -1613,7 +1615,7 @@ and `Output` records, which must state every field: `exclude`, `overlay`, and
 `tree`.
 
 Outputs must not contain symlinks, except in `Build.tree`. It keeps an output
-directory as the tool wrote it, including relative links. Later actions key
+directory as the tool wrote it, including its links. Later actions key
 on the tree's digest and mount its entries read-only in place, so it does not
 count toward the 64 MiB limit. They can add entries beside them, such as
 `node_modules/.cache`. Six does not hash a stored tree again on later builds.
