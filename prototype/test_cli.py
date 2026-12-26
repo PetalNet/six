@@ -1025,7 +1025,7 @@ class Six(unittest.TestCase):
                     layer("less", "mkdir etc; touch etc/.wh.gone etc/.wh.more etc/.wh.never"),
                     layer("through", "mkdir -p usr/bin; echo x >usr/bin/x"),
                     layer("scratch", "mkdir tmp; echo x >tmp/x"),
-                    sees("rooted", Build.inputs_as_root, [on("base"), on("top"), on("less")], "cat /etc/name /etc/kept /etc/alias /etc/far; echo mine >/etc/name; /usr/bin/cat /etc/name; busybox readlink /etc/alias; busybox ls -a /etc; busybox id -u"),
+                    sees("rooted", Build.inputs_as_root, [on("base"), on("top"), on("less")], "cat /etc/name /etc/kept /etc/alias /etc/far; echo mine >/etc/name; /usr/bin/cat /etc/name; busybox readlink /etc/alias; busybox ls -a /etc; busybox id -u; busybox stat -c %Y /etc/kept /bin/busybox"),
                     sees("beside", "node.lock", [Build.text("own", "dir/etc/own"), Build.overlay({ producer: "//top" }, "root", "dir")], "cat dir/etc/own dir/etc/name; busybox readlink dir/etc/alias"),
                     sees("linked", Build.inputs_as_root, [on("base"), on("top"), on("through")], "true"),
                     sees("taken", Build.inputs_as_root, [on("base"), on("scratch")], "true"),
@@ -1036,8 +1036,8 @@ class Six(unittest.TestCase):
             """))
         self.cli('build', 'rooted', cwd=repo)
         # A link can name a path of the root. A file `.wh.NAME` takes `NAME` away,
-        # and the user is 0.
-        self.assertEqual((repo / 'result/rooted').read_text(), 'top\nbase\nbase\nbase\nmine\nkept\n.\n..\nalias\nfar\nkept\nname\n0\n')
+        # the user is 0, and every file of a layer is as old as the others.
+        self.assertEqual((repo / 'result/rooted').read_text(), 'top\nbase\nbase\nbase\nmine\nkept\n.\n..\nalias\nfar\nkept\nname\n0\n0\n0\n')
         self.assertEqual(sorted(path.read_text() for path in (self.shared / 'store').glob('*/root/etc/name')), ['base\n', 'top\n'])
         self.cli('build', 'beside', cwd=repo)
         self.assertEqual((repo / 'result/beside').read_text(), 'owntop\nkept\n')

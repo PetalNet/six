@@ -1606,8 +1606,8 @@ special file, and on Windows any symlink, is an error.
 `Build.source_without` leaves out some of a directory's paths, and
 `Build.overlay` adds the files of an output directory among those that other
 inputs put at the same path. From a `Build.tree`, it copies each entry, links too, in
-place of what an earlier overlay put there. No entry can be where another input is,
-or beneath a link. `Build.outline` is a directory for a tool that only asks
+place of what an earlier overlay put there, and sets each file's modification time to
+the Unix epoch. No entry can be where another input is, or beneath a link. `Build.outline` is a directory for a tool that only asks
 which files there are, as Cargo does to plan a build: every file is there but empty,
 except those whose name you list or that lie under a directory with such a name. An edit
 to the other files does not repeat the action. Prefer these helpers to writing `Source`, `Artifact`

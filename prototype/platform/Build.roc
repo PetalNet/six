@@ -192,9 +192,10 @@ Build(a) := { work : List(Build.Task), state : Build.State(a, Build(a)) }.{
 
 	## Adds the files of an output directory to the directory at `path`. From a
 	## `tree`, the action gets its own copy of each entry, links too, in place
-	## of what an earlier input put there. A file `.wh.NAME` of the tree removes
-	## `NAME` in place of a copy. With `inputs_as_root`, the path `""`
-	## is the root, so that each such tree is a layer of the action's file
+	## of what an earlier input put there. Each copied file is as old as the
+	## Unix epoch, so that none is newer than another. A file `.wh.NAME` of the
+	## tree removes `NAME` in place of a copy. With `inputs_as_root`, the path
+	## `""` is the root, so that each such tree is a layer of the action's file
 	## system, as a package is of a system that earlier actions installed.
 	overlay : Built, Str, Str -> Input
 	overlay = |built, output_name, path| Artifact({ producer: built.producer, output: output_name, path, overlay: Bool.True })

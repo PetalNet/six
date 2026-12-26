@@ -520,10 +520,11 @@ fn placeTree(io: std.Io, a: std.mem.Allocator, command: *std.ArrayList([]const u
 /// Copies the kept tree `host` into the directory `place`, which is where the
 /// sandbox has input `i`, an overlay. Its entries replace files and links that
 /// are there, and its directories join those that are. The copies are the
-/// action's own, so it can write over them. A file `.wh.NAME` removes `NAME`
-/// in place of a copy, as in a layer of an OCI image. Nothing is written
-/// through a link, or where the sandbox would have another input or one of
-/// Six's own mounts.
+/// action's own, so it can write over them. Each file's modification time is
+/// the Unix epoch, as in an archive made to be reproduced. A file `.wh.NAME`
+/// removes `NAME` in place of a copy, as in a layer of an OCI image. Nothing
+/// is written through a link, or where the sandbox would have another input
+/// or one of Six's own mounts.
 fn layTree(io: std.Io, a: std.mem.Allocator, host: []const u8, place: []const u8, inputs: []const Input, i: usize, rooted: bool) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, place);
@@ -561,6 +562,9 @@ fn layTree(io: std.Io, a: std.mem.Allocator, host: []const u8, place: []const u8
             continue;
         }
         try copyFile(io, try std.fs.path.join(a, &.{ host, entry.path }), at, .{ .permissions = if (entry.executable) .executable_file else .default_file });
+        // A tool that asks whether one installed file is newer than another, as
+        // Guile does of a compiled module, gets the same answer on every run.
+        try cwd.setTimestamps(io, at, .{ .modify_timestamp = .{ .new = .zero } });
     }
 }
 
