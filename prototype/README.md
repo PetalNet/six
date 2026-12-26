@@ -496,7 +496,8 @@ different settings, is built once for each, as `//cargo:NAME` and
 
 Scripts can compile C and C++, as those that use the `cc` crate do. `CC`, `CXX`
 and `AR` name Six's pinned Zig, and a crate that links `c++` gets Zig's C++
-standard library. Scripts run without a network, and see only their package, the
+standard library. A script may compile eight files at once, on any
+machine. Scripts run without a network, and see only their package, the
 outputs of the scripts they depend on, and `toolchain.lock`, which has a shell
 but no CMake, Make, Perl or Python. If a script passes on the path of a file in
 its own package, such as a header, the scripts after it see that package too.

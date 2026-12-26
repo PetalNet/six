@@ -1317,6 +1317,11 @@ script_cfg = |printed| {
 	)
 }
 
+## How many compilers a script may run at once, as the `cc` crate does. It is
+## the same on every machine, or CI could not share what a script wrote. A
+## script that the build waits for keeps the CPU, and any other gives way.
+script_jobs = "8"
+
 script_directory : Crate -> Str
 script_directory = |crate| "build/${crate.member}-${crate.version}/out"
 
@@ -1351,7 +1356,7 @@ run_script = |cfg, crate, program, runs, told| {
 			{ name: "OUT_DIR", value: Build.input_path(out) },
 			{ name: "TARGET", value: triple_of(crate.target) },
 			{ name: "HOST", value: triple },
-			{ name: "NUM_JOBS", value: "1" },
+			{ name: "NUM_JOBS", value: script_jobs },
 			{ name: "OPT_LEVEL", value: profile.opt_level },
 			{ name: "DEBUG", value: if (profile.debuginfo == "0") "false" else "true" },
 			{ name: "CARGO_CFG_FEATURE", value: Str.join_with(crate.unit.features, ",") },
