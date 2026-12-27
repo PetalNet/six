@@ -997,7 +997,7 @@ fi
     def test_longest_first(self):
         # Without times, actions start in the plan's order and share the CPU alike.
         tasks = [('quick0', 'true'), ('slow', 'sleep 2'), ('quick1', 'true'), ('quick2', 'true')]
-        repo = self.workspace('repo', [(f'//{name}', 'runtime', f': 1; {script}; /bin/busybox nice > text{i}', [f'Build.output("text{i}", "text{i}")']) for i, (name, script) in enumerate(tasks)])
+        repo = self.workspace('repo', [(f'//{name}', 'runtime', f': 1; {script}; /bin/busybox nice > text{i}; /bin/busybox nproc >> text{i}', [f'Build.output("text{i}", "text{i}")']) for i, (name, script) in enumerate(tasks)])
 
         def build(repo, jobs):
             """The tasks in the order that they started. The next build runs them all again."""
@@ -1009,15 +1009,32 @@ fi
 
         def levels():
             """The priority that each task ran at."""
-            return [int((repo / f'result/text{i}').read_text()) for i in range(4)]
+            return [int((repo / f'result/text{i}').read_text().split()[0]) for i in range(4)]
+
+        def cpus():
+            """How many CPUs each task had."""
+            return [int((repo / f'result/text{i}').read_text().split()[1]) for i in range(4)]
+
+        def listed(cpu):
+            """The CPUs of a CPU's core."""
+            ranges = [list(map(int, each.split('-'))) for each in Path(f'/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list').read_text().split(',')]
+            return {one for each in ranges for one in range(each[0], each[-1] + 1)}
 
         mine = os.nice(0)
+        every = os.sched_getaffinity(0)
+        # Where a core has several CPUs, the first such core is set aside, if
+        # that leaves more than one CPU.
+        shared = next((core for core in (listed(cpu) & every for cpu in sorted(every)) if len(core) > 1), set())
+        beside = len(every - shared) if len(every - shared) > 1 else len(every)
         self.assertEqual((build(repo, '1'), levels()), (['//quick0', '//slow', '//quick1', '//quick2'], [mine] * 4))
         # The action that took longest last time goes first.
         self.assertEqual(build(repo, '1')[0], '//slow')
         # It keeps the CPU: the tools that run beside it give way to it.
         build(repo, '2')
         self.assertEqual((levels()[1], sorted(levels())[2:]), (mine, [max(mine, 10)] * 2))
+        # They also keep off one core where its CPUs share its speed, as the
+        # build waits for that tool and not for its CPUs.
+        self.assertEqual((cpus()[1], sorted(cpus())[:2]), (len(every), [beside] * 2))
 
         # A choice hides what it leads to. What it led to last time counts for
         # the action that it waits for, which here took no time itself.

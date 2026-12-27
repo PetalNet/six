@@ -1473,7 +1473,11 @@ work waits for goes first, by the times in `.out/times.json`. Until a choice is 
 that chain counts how long what it chose took in earlier builds. On Linux it also keeps the
 CPU: while its tool runs, the tools of actions with less behind them get a lower
 priority, so they use what that one leaves. A tool keeps the lower priority until it
-ends. Downloads have a limit of their own, 16 or `SIX_DOWNLOADS`, so a slow one
+ends. A lower priority does not keep a tool off the second CPU of a core, where it
+takes about a third of the first one's speed. So where a core has several CPUs, the
+other tools also keep off one core while the build waits for the chain and not for
+CPUs: while the chain takes longer than all the work that is left would, shared out
+among the actions that may run at once. Downloads have a limit of their own, 16 or `SIX_DOWNLOADS`, so a slow one
 does not hold up a compiler. Retries, and downloads that become ready later, can briefly
 exceed it. For a persistent executor, set both when starting `six serve` and
 check them with `six status`. Each action has separate input snapshots

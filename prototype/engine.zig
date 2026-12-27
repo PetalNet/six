@@ -3000,6 +3000,8 @@ pub const Scheduler = struct {
         lost: bool = false,
         /// What `rank` found, until the graph changes.
         rank: ?u64 = null,
+        /// What it adds to `Turns.left` until it is done.
+        expects: u64 = 0,
         /// When a choosing task chose something that was still to build.
         chose: ?std.Io.Timestamp = null,
     };
@@ -3018,6 +3020,84 @@ pub const Scheduler = struct {
         running: std.ArrayList(Tool),
         /// Set after a failure if nothing more may start.
         stopped: std.atomic.Value(bool) = .init(false),
+        /// How many actions run at once.
+        places: usize,
+        /// How long the actions that have not finished took in earlier builds,
+        /// in milliseconds.
+        left: std.atomic.Value(u64) = .init(0),
+        cpus: ?Cpus,
+
+        /// The CPUs that Six may use, and those of them that are not on the core
+        /// that is set aside.
+        const Cpus = struct { every: std.os.linux.cpu_set_t, beside: std.os.linux.cpu_set_t };
+
+        /// The CPUs of one core share its speed, whatever the priority of what
+        /// runs on them. Where a core has several, this sets one such core aside,
+        /// if that leaves more than one CPU. A tool can keep to one CPU itself,
+        /// and no such tool then looks like one that Six keeps off the core.
+        fn cores(io: std.Io) ?Cpus {
+            if (windows) return null;
+            const linux = std.os.linux;
+            var every: linux.cpu_set_t = undefined;
+            if (linux.errno(linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &every)) != .SUCCESS) return null;
+            for (0..@bitSizeOf(linux.cpu_set_t)) |cpu| {
+                if (every[cpu / @bitSizeOf(usize)] >> @intCast(cpu % @bitSizeOf(usize)) & 1 == 0) continue;
+                var path: [80]u8 = undefined;
+                var text: [256]u8 = undefined;
+                const name = std.fmt.bufPrint(&path, "/sys/devices/system/cpu/cpu{d}/topology/thread_siblings_list", .{cpu}) catch unreachable;
+                const listed = std.Io.Dir.cwd().readFile(io, name, &text) catch return null;
+                var beside = every;
+                var shared: usize = 0;
+                var ranges = std.mem.tokenizeAny(u8, listed, ",\n");
+                while (ranges.next()) |range| {
+                    const dash = std.mem.indexOfScalar(u8, range, '-') orelse range.len;
+                    const first = std.fmt.parseInt(usize, range[0..dash], 10) catch return null;
+                    const last = if (dash == range.len) first else std.fmt.parseInt(usize, range[dash + 1 ..], 10) catch return null;
+                    if (last >= @bitSizeOf(linux.cpu_set_t)) return null;
+                    for (first..last + 1) |one| {
+                        const bit = @as(usize, 1) << @intCast(one % @bitSizeOf(usize));
+                        if (every[one / @bitSizeOf(usize)] & bit != 0) shared += 1;
+                        beside[one / @bitSizeOf(usize)] &= ~bit;
+                    }
+                }
+                if (shared < 2) continue;
+                return if (linux.CPU_COUNT(beside) < 2) null else .{ .every = every, .beside = beside };
+            }
+            return null;
+        }
+
+        /// Moves every thread of a tool, and of what it started, from one set of
+        /// CPUs to another. A thread that chose its own CPUs keeps them, and one
+        /// that starts meanwhile can keep those it had, so every call repeats this.
+        fn move(io: std.Io, group: std.posix.pid_t, from: *const std.os.linux.cpu_set_t, to: *const std.os.linux.cpu_set_t) void {
+            const linux = std.os.linux;
+            var pids: [256]std.posix.pid_t = undefined;
+            pids[0] = group;
+            var count: usize = 1;
+            var at: usize = 0;
+            while (at < count) : (at += 1) {
+                var path: [64]u8 = undefined;
+                const place = std.fmt.bufPrint(&path, "/proc/{d}/task", .{pids[at]}) catch unreachable;
+                var threads = std.Io.Dir.openDirAbsolute(io, place, .{ .iterate = true }) catch continue;
+                defer threads.close(io);
+                var it = threads.iterate();
+                while (it.next(io) catch null) |thread| {
+                    const id = std.fmt.parseInt(linux.pid_t, thread.name, 10) catch continue;
+                    var has: linux.cpu_set_t = undefined;
+                    if (linux.errno(linux.sched_getaffinity(id, @sizeOf(linux.cpu_set_t), &has)) != .SUCCESS) continue;
+                    if (std.mem.eql(usize, &has, from)) linux.sched_setaffinity(id, to) catch {};
+                    var name: [32]u8 = undefined;
+                    var text: [16 * 1024]u8 = undefined;
+                    const children = threads.readFile(io, std.fmt.bufPrint(&name, "{s}/children", .{thread.name}) catch continue, &text) catch continue;
+                    var each = std.mem.tokenizeScalar(u8, children, ' ');
+                    while (each.next()) |child| {
+                        if (count == pids.len) break;
+                        pids[count] = std.fmt.parseInt(std.posix.pid_t, child, 10) catch continue;
+                        count += 1;
+                    }
+                }
+            }
+        }
 
         fn top(ranks: []const u64) u64 {
             var best: u64 = 0;
@@ -3043,7 +3123,7 @@ pub const Scheduler = struct {
                 if (other.chain > chain) yields = true else if (other.chain < chain) other.yields = true;
             }
             turns.running.appendAssumeCapacity(.{ .chain = chain, .group = group, .yields = yields });
-            turns.settle();
+            turns.settle(io);
         }
 
         fn ended(turns: *Turns, io: std.Io, group: std.posix.pid_t) void {
@@ -3053,24 +3133,37 @@ pub const Scheduler = struct {
                 _ = turns.running.swapRemove(at);
                 break;
             };
-            turns.settle();
+            turns.settle(io);
         }
 
         fn again(turns: *Turns, io: std.Io) void {
             turns.mutex.lockUncancelable(io);
             defer turns.mutex.unlock(io);
-            turns.settle();
+            turns.settle(io);
         }
 
         /// Lowers the priority of every thread of the tools that yield, and so
         /// of what those start. A process or thread that was only starting
         /// during an earlier call kept its priority, so every call repeats
         /// this for all of them. A tool that left its group runs as it used to.
-        fn settle(turns: *Turns) void {
+        ///
+        /// A lower priority does not keep a tool off the other CPU of the core
+        /// that the longest chain's tool runs on, where it takes about a third of
+        /// that tool's speed. So the others also keep off one core, which costs
+        /// them a CPU. That pays while the build waits for the chain and not for
+        /// its CPUs: while the chain takes longer than all the work that is left
+        /// would, shared out among the places. Once it does not, or a tool's own
+        /// chain is the longest, it has every CPU again.
+        fn settle(turns: *Turns, io: std.Io) void {
             if (windows) return;
             const PRIO_PGRP = 1;
+            var longest: u64 = 0;
+            for (turns.running.items) |tool| longest = @max(longest, tool.chain);
+            const waits = longest *| turns.places >= turns.left.load(.monotonic);
             for (turns.running.items) |tool| {
                 if (tool.yields) _ = std.os.linux.syscall3(.setpriority, PRIO_PGRP, @intCast(tool.group), 10);
+                const cpus = turns.cpus orelse continue;
+                if (waits and tool.chain < longest) move(io, tool.group, &cpus.every, &cpus.beside) else move(io, tool.group, &cpus.beside, &cpus.every);
             }
         }
     };
@@ -3126,7 +3219,7 @@ pub const Scheduler = struct {
             .jobs = jobs,
             .actions = .{ .jobs = jobs[0..actions] },
             .downloads = .{ .jobs = jobs[actions..] },
-            .turns = .{ .free = options.jobs, .waiting = try .initCapacity(a, jobs.len), .running = try .initCapacity(a, jobs.len) },
+            .turns = .{ .free = options.jobs, .places = options.jobs, .cpus = Turns.cores(io), .waiting = try .initCapacity(a, jobs.len), .running = try .initCapacity(a, jobs.len) },
             .workers = .init(io, try a.alloc(Message, jobs.len)),
         };
     }
@@ -3168,6 +3261,10 @@ pub const Scheduler = struct {
         if (node.remaining == 0) self.ready.appendAssumeCapacity(i);
         const w = self.log;
         const task = tasks[i];
+        if (task.action != null) {
+            node.expects = self.times.expected(task.name) orelse 500;
+            _ = self.turns.left.fetchAdd(node.expects, .monotonic);
+        }
         try w.print("  {s} [{s}:{s}] host={s}", .{
             task.name, task.group, if (task.fetch != null) "fetch" else if (task.action != null) "action" else "aggregate", task.host,
         });
@@ -3284,8 +3381,15 @@ pub const Scheduler = struct {
         if (node.blocker) |failure| try self.skip(i, failure);
     }
 
+    /// Takes a task's own work off what is left.
+    fn worked(self: *Scheduler, i: usize) void {
+        _ = self.turns.left.fetchSub(self.nodes[i].expects, .monotonic);
+        self.nodes[i].expects = 0;
+    }
+
     fn complete(self: *Scheduler, i: usize) void {
         self.nodes[i].done = true;
+        self.worked(i);
         for (self.nodes[i].consumers.items) |consumer| {
             const node = &self.nodes[consumer];
             node.remaining -= 1;
@@ -3615,7 +3719,7 @@ pub const Scheduler = struct {
         if (!task.chooses) {
             self.complete(job.index);
             try self.succeed(job.index);
-        }
+        } else self.worked(job.index);
         return job.index;
     }
 };
