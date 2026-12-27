@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       version:
-        description: The release of PetalNet/six-releases that builds, which has `six export`
+        description: The tag of the PetalNet/six release that builds
         type: string
         required: true
       sha256:

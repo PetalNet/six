@@ -1165,7 +1165,7 @@ before it compiles any of that project's packages, and builds what doesn't need 
 github.com/acme/tools offers prebuilt results
   from       ghcr.io/acme/tools/six
   signed by  github:acme/tools#31792824 at refs/heads/main
-  with       acme/six/.github/workflows/publish.yml
+  with       PetalNet/six/.github/workflows/publish.yml
 
   six trust github.com/acme/tools     download them
   six decline github.com/acme/tools   always compile from source
@@ -1194,14 +1194,14 @@ Commit a `six.cache` at the root of a public GitHub repository:
 {
   "from": "ghcr.io/acme/tools/six",
   "github": 31792824,
-  "workflow": "acme/six/.github/workflows/publish.yml",
+  "workflow": "PetalNet/six/.github/workflows/publish.yml",
   "ref": "refs/heads/main"
 }
 ```
 
 `gh api repos/acme/tools --jq .id` prints the number for `github`, which stays the same
-if the repository gets another name. `workflow` is the copy of Six's [publish
-workflow](../.github/workflows/publish.yml) that signs. Call it from a workflow of your
+if the repository gets another name. `workflow` is Six's [publish
+workflow](../.github/workflows/publish.yml), which signs. Call it from a workflow of your
 own, at a commit that you have read:
 
 ```yaml
@@ -1210,7 +1210,7 @@ on:
     branches: [main]
 jobs:
   publish:
-    uses: acme/six/.github/workflows/publish.yml@COMMIT
+    uses: PetalNet/six/.github/workflows/publish.yml@COMMIT
     with:
       version: RELEASE
       sha256: CHECKSUM
@@ -1221,8 +1221,8 @@ jobs:
       attestations: write
 ```
 
-`version` is a tag of [six-releases](https://github.com/PetalNet/six-releases) whose Six
-has `six export`, and `sha256` is the checksum of its `six-x86_64-linux`.
+`version` is the tag of a [release](https://github.com/PetalNet/six/releases), and
+`sha256` is the checksum of its `six-x86_64-linux`.
 
 One job builds the group `runtime`, and another, which runs none of the repository's
 code, signs and uploads the results. GitHub makes a new package private, so make it
