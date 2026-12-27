@@ -14,7 +14,7 @@ esac
 lock=bootstrap.lock
 if [[ $machine != x86_64 ]]; then lock=bootstrap-$machine.lock; fi
 bash provision.sh "$lock"
-tools="${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains/$(sha256sum "$lock" | cut -d ' ' -f 1)/root"
+tools="${XDG_CACHE_HOME:-$HOME/.cache}/six/.out/toolchains/$(sha256sum "$lock" | cut -d ' ' -f 1)-2/root"
 mingw=$tools/lib/libc/mingw
 
 windows_host() {

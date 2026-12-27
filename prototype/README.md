@@ -309,7 +309,7 @@ b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e https://ziglang
 
 `six.exe` downloads it with Windows curl, taking Zig from its
 [community mirrors](https://ziglang.org/download/community-mirrors/) first, checks the hash and unpacks it into
-`%LOCALAPPDATA%\six\.out\toolchains\DIGEST\root` without its top-level directory. Its actions run
+`%LOCALAPPDATA%\six\.out\toolchains\DIGEST-2\root` without its top-level directory. Its actions run
 on Windows itself, with no WSL2, and build for that host. Paths in a plan keep
 their Linux spelling: `/tmp/work` names the action's input copies, `/tmp/out`
 its output directory, `/tmp` a private temporary directory, and any other
@@ -413,7 +413,7 @@ Roc 0.1.0, its glue generator, and the platform's musl CRT
 and libc. [`toolchain.lock`](toolchain.lock) supplies Rust, Cargo, Clippy, rustfmt,
 the Rust standard library, Arch Linux's glibc, libgcc and zlib, which they run on,
 Alpine musl, BusyBox and CA certificates, and the same Zig, which compiles C. Each lock selects its own read-only
-action root at `.out/toolchains/<lockfile-sha256>/root/` in Six's user cache.
+action root at `.out/toolchains/<lockfile-sha256>-2/root/` in Six's user cache.
 
 1. [`run.sh`](run.sh) uses the pinned tools on the host to compile a temporary
    seed executor and host archive. This is the trusted stage zero.
@@ -1491,10 +1491,11 @@ and logs. The executor prints each log on completion. For each action, bubblewra
 read-only as the root, mounts only declared source files and dependency outputs
 under `/tmp/work`, disables network access, clears the ambient environment, and
 runs the declared command. Every action sees user and group 1000, the host name
-`localhost` and umask 022, whoever builds it and wherever. Docker's default system
-call filter forbids setting the host name, so actions there see the container's. On
-a miss the executor mounts private, writable copies of the bytes it hashed, so tools
-may write beside their sources, and gives the action fresh output space.
+`localhost`, umask 022 and an `/etc/hosts` that names only `localhost`, whoever builds
+it and wherever. Docker's default system call filter forbids setting the host name, so
+actions there see the container's. On a miss the executor mounts private, writable
+copies of the bytes it hashed, so tools may write beside their sources, and gives the
+action fresh output space.
 
 #### A tool can reuse its last run
 

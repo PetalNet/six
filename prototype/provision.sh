@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Assemble each toolchain once in the user cache, with its lock digest as the
-# directory name.
+# directory name. The number after it goes up when this script assembles the
+# same lock in another way; engine.zig, run.sh and windows.sh have it too.
 #
 #   bash provision.sh [ARCH]      this checkout's locks
 #   bash provision.sh LOCK...     what six runs for a plan's locks
@@ -205,11 +206,13 @@ assemble() (
   staging=$(mktemp -d .out/toolchains/.stage.XXXXXX)
   trap 'rm -rf "$staging"' EXIT
   cp "$1" "$staging/lock"
-  base=".out/toolchains/$(sha256sum "$staging/lock" | cut -d ' ' -f 1)"
+  base=".out/toolchains/$(sha256sum "$staging/lock" | cut -d ' ' -f 1)-2"
   # The time says that it is in use, for cleanup.zig.
   [[ ! -f "$base/.complete" ]] || { touch "$base/.complete"; exit 0; }
   echo "Provisioning ${1##*/} in $PWD/$base" >&2
-  mkdir -p "$staging"/root/{proc,dev,tmp}
+  mkdir -p "$staging"/root/{proc,dev,tmp,etc}
+  # Actions have a loopback network, but nothing else to look its name up in.
+  printf '127.0.0.1 localhost\n::1 localhost\n' > "$staging/root/etc/hosts"
   # Downloading, decompressing and writing files take the longest, so the
   # archives do those side by side. A later archive can replace an earlier
   # one's files, so they join the toolchain one at a time, in the lock's order.

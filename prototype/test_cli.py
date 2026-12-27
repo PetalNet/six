@@ -35,6 +35,11 @@ TOOLCHAINS = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 
 EMULATED = Path('/proc/sys/fs/binfmt_misc/qemu-aarch64').exists()
 
 
+def toolchain_name(lock):
+    """The name in TOOLCHAINS of the directory for a lock with these bytes."""
+    return hashlib.sha256(lock).hexdigest() + '-2'
+
+
 # pnpm 12 pins its own executables in a document before the lockfile.
 PNPM_12_PIN = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    packageManagerDependencies:\n      pnpm:\n        specifier: 12.30.1\n        version: 12.30.1\n\npackages:\n" + ''.join(
     f"\n  '@pnpm/exe.linux-{key}@12.30.1':\n    resolution: {{integrity: {sri}}}\n" for key, sri in {
@@ -1426,8 +1431,8 @@ fi
         store = repo.parent / 'cache/six/.out/toolchains'
         store.mkdir(parents=True)
         for lock in ('bootstrap.lock', 'node.lock'):
-            digest = hashlib.sha256((ROOT / lock).read_bytes()).hexdigest()
-            (store / digest).symlink_to(TOOLCHAINS / digest)
+            place = toolchain_name((ROOT / lock).read_bytes())
+            (store / place).symlink_to(TOOLCHAINS / place)
         return repo, store, marker, f'#!/bin/sh\ntouch "{marker}"\n'.encode()
 
     def test_untrusted_locks(self):
@@ -1467,7 +1472,7 @@ fi
                 plan.write_text(plan.read_text().replace('own.lock', text.replace('\n', '\\n')))
             build(repo, store, 1)  # The toolchain has no shell.
             self.assertFalse(marker.exists())
-            prefix = store / hashlib.sha256(text.encode()).hexdigest() / 'root/usr/local'
+            prefix = store / toolchain_name(text.encode()) / 'root/usr/local'
             self.assertEqual([str(path.relative_to(prefix)) for path in prefix.rglob('*')], ['bin', 'bin/tool'])
             self.assertEqual((prefix / 'bin/tool').read_text(), 'made\n')
 
@@ -1536,12 +1541,11 @@ fi
                 else:
                     self.assertEqual(len(set(archives)), bundled)
                     self.assertNotIn(official, archives)
-                digest = hashlib.sha256(lock.read_bytes()).hexdigest()
-                self.assertEqual((cache / 'six/.out/toolchains' / digest / 'root/zig').read_text(), 'zig')
+                self.assertEqual((cache / 'six/.out/toolchains' / toolchain_name(lock.read_bytes()) / 'root/zig').read_text(), 'zig')
 
     def test_untrusted_output_directory(self):
         # Nothing runs a toolchain that a repository brings in its own .out.
-        digest = hashlib.sha256((ROOT / 'bootstrap.lock').read_bytes()).hexdigest()
+        digest = toolchain_name((ROOT / 'bootstrap.lock').read_bytes())
 
         def plant(at, evil):
             shutil.copytree(ROOT / 'platform/targets/x64musl', at / 'root/targets/x64musl')
@@ -2213,7 +2217,7 @@ fi
         toolchains.mkdir()
         for place in real.iterdir():
             (toolchains / place.name).symlink_to(place)
-        node = real / hashlib.sha256((self.work / 'node.lock').read_bytes()).hexdigest() / '.complete'
+        node = real / toolchain_name((self.work / 'node.lock').read_bytes()) / '.complete'
 
         def age(days):
             old = time.time() - days * 86400
@@ -2751,7 +2755,7 @@ fi
             plan : Plan
             plan = { outputs: [Build.task("//who", "who", Run({
                 toolchain: "node.lock",
-                argv: ["/bin/sh", "-ec", "{ id -u; id -g; hostname; umask; stat -c %a data /tmp/work; } > /tmp/out/text"],
+                argv: ["/bin/sh", "-ec", "{ id -u; id -g; hostname; umask; stat -c %a data /tmp/work; /usr/local/bin/node -e 'require(`dns`).lookup(`localhost`, 4, (error, address) => console.log(address ?? error))'; } > /tmp/out/text"],
                 env: [{ name: "PATH", value: "/bin:/usr/bin" }],
                 inputs: [Build.source("data", "data")],
                 outputs: [Build.output("text", "text")],
@@ -2766,7 +2770,7 @@ fi
             log = subprocess.run([SIX, 'build', 'who', '-v'], cwd=self.work, umask=umask, capture_output=True, text=True, timeout=180)
             self.assertEqual(log.returncode, 0, log.stdout + log.stderr)
             built, = (self.shared / 'store').glob('*/text')
-            self.assertEqual(built.read_text().split(), ['1000', '1000', host, '0022', '644', '755'])
+            self.assertEqual(built.read_text().split(), ['1000', '1000', host, '0022', '644', '755', '127.0.0.1'])
         # The caller's umask still keeps others out.
         shutil.rmtree(self.out)
         # A bad job limit stops Six once it has made both directories.
@@ -3483,7 +3487,7 @@ fi
         # which another copy of the toolchain does not.
         self.reuse_libc()
         (self.shared / '.out/toolchains').unlink()
-        digest = hashlib.sha256((ROOT / 'bootstrap.lock').read_bytes()).hexdigest()
+        digest = toolchain_name((ROOT / 'bootstrap.lock').read_bytes())
         (self.shared / '.out/toolchains').mkdir()
         subprocess.run(['cp', '-r', '--reflink=auto', TOOLCHAINS / digest, self.shared / '.out/toolchains'], check=True)
         (self.work / 'main.c').write_text('#include <stdio.h>\nint main(void) { puts("linked"); }\n')

@@ -1172,7 +1172,7 @@ pub fn openCache(io: std.Io, a: std.mem.Allocator, env: std.process.Environ) !vo
 pub fn toolchainPath(a: std.mem.Allocator, lock: []const u8) ![]const u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(lock, &digest, .{});
-    const place = try std.fmt.allocPrint(a, ".out/toolchains/{s}", .{std.fmt.bytesToHex(digest, .lower)});
+    const place = try std.fmt.allocPrint(a, ".out/toolchains/{s}-2", .{std.fmt.bytesToHex(digest, .lower)});
     if (windows and try lockHost(lock) == null) return place;
     return std.fs.path.join(a, &.{ cache, place });
 }
@@ -1658,7 +1658,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     // A hit still counts as a use of the toolchain, which keeps it from cleanup.
     if (!job.lazy and (!windows or lock_host != null)) try provision(io, allocator, log, lock);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hashBytes(&hash, "six-action-v8"); // writable private copies keeping the execute bit; the same user, host name and umask everywhere
+    hashBytes(&hash, "six-action-v9"); // writable private copies keeping the execute bit; the same user, host name, umask and /etc/hosts everywhere
     // The key covers what the tool can see. Names of tasks, locks and files
     // outside the sandbox only say where that came from, and exclusions only
     // shape the trees hashed below.

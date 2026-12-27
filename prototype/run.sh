@@ -16,7 +16,7 @@ install_six() {
 # build the executor, which embeds the host library for Roc plans.
 if [[ $(uname -m) == aarch64 ]]; then
   [[ ${1:-} == install ]] || { echo 'This checkout builds only its executor on ARM64. Run bash run.sh install, then six build in your repository.' >&2; exit 1; }
-  tools="$toolchains/$(sha256sum bootstrap-aarch64.lock | cut -d ' ' -f 1)/root"
+  tools="$toolchains/$(sha256sum bootstrap-aarch64.lock | cut -d ' ' -f 1)-2/root"
   flags=(-target aarch64-linux-musl -O ReleaseSafe -fstrip)
   "$tools/roc" glue "$tools/ZigGlue.roc" .out platform/main.roc
   mkdir -p platform/targets/arm64musl
@@ -45,7 +45,7 @@ bootstrap() (
   ln -s "$toolchains" "$seed/cache/six/.out/toolchains"
   cp *.zig plan.roc Packages.roc bootstrap*.lock toolchain.lock windows-*.lock node*.lock run.sh provision.sh "$seed/"
   cp platform/*.{roc,zig} "$seed/platform/"
-  tools="$toolchains/$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)/root"
+  tools="$toolchains/$(sha256sum "$seed/bootstrap.lock" | cut -d ' ' -f 1)-2/root"
   (
     cd "$seed"
     [[ $(fingerprint) == "$digest" ]]
