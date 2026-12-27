@@ -60,18 +60,6 @@ pub const Input = struct {
     /// files there are.
     keep: ?[]const []const u8 = null,
 
-    /// Leaves an unused `keep` out, so it is not part of other actions' keys.
-    pub fn jsonStringify(self: Input, w: anytype) !void {
-        try w.beginObject();
-        inline for (@typeInfo(Input).@"struct".field_names) |field| {
-            if (!std.mem.eql(u8, field, "keep") or self.keep != null) {
-                try w.objectField(field);
-                try w.write(@field(self, field));
-            }
-        }
-        try w.endObject();
-    }
-
     /// Whether the file at `path` of this directory has its own bytes.
     fn keeps(self: Input, path: []const u8) bool {
         const names = self.keep orelse return true;
@@ -91,18 +79,6 @@ pub const Output = struct {
     /// Keep the directory as the tool wrote it, relative links included.
     /// Actions mount its entries read-only in place, and keys use its digest.
     tree: bool = false,
-
-    /// Leaves an unused `tree` out, so it is not part of other actions' keys.
-    pub fn jsonStringify(self: Output, w: anytype) !void {
-        try w.beginObject();
-        inline for (@typeInfo(Output).@"struct".field_names) |field| {
-            if (!std.mem.eql(u8, field, "tree") or self.tree) {
-                try w.objectField(field);
-                try w.write(@field(self, field));
-            }
-        }
-        try w.endObject();
-    }
 };
 pub const Env = struct { name: []const u8, value: []const u8 };
 pub const Action = struct {
@@ -121,22 +97,6 @@ pub const Action = struct {
     /// `name` is the workspace's name for a directory that stays between runs as
     /// `/tmp/state`, and `again` the arguments that make the tool use it.
     pub const State = struct { name: []const u8, again: []const []const u8 };
-
-    /// Leaves unused later fields out, so they are not part of other actions' keys.
-    pub fn jsonStringify(self: Action, w: anytype) !void {
-        try w.beginObject();
-        inline for (@typeInfo(Action).@"struct".field_names) |field| {
-            const unused = if (std.mem.eql(u8, field, "directory"))
-                self.directory == null
-            else
-                std.mem.eql(u8, field, "state") and self.state == null;
-            if (!unused) {
-                try w.objectField(field);
-                try w.write(@field(self, field));
-            }
-        }
-        try w.endObject();
-    }
 };
 pub const Task = struct {
     name: []const u8,
@@ -164,34 +124,6 @@ pub const Task = struct {
     /// `from` is then that project's archive, which may offer results. Only Six
     /// sets it.
     package: ?[]const u8 = null,
-
-    /// Leaves unused later fields out, so they are not part of other tasks' keys.
-    pub fn jsonStringify(self: Task, w: anytype) !void {
-        try w.beginObject();
-        inline for (@typeInfo(Task).@"struct".field_names) |field| {
-            const unused = if (std.mem.eql(u8, field, "chooses"))
-                !self.chooses
-            else if (std.mem.eql(u8, field, "expands"))
-                self.expands.len == 0
-            else if (std.mem.eql(u8, field, "origins"))
-                self.origins.len == 0
-            else if (std.mem.eql(u8, field, "from"))
-                self.from.len == 0
-            else if (std.mem.eql(u8, field, "quiet"))
-                !self.quiet
-            else if (std.mem.eql(u8, field, "workspace"))
-                self.workspace == null
-            else if (std.mem.eql(u8, field, "package"))
-                self.package == null
-            else
-                std.mem.eql(u8, field, "fetch") and self.fetch == null;
-            if (!unused) {
-                try w.objectField(field);
-                try w.write(@field(self, field));
-            }
-        }
-        try w.endObject();
-    }
 
     /// Whether the action only runs a compiled plan. No publisher has its
     /// result, since its key covers the whole plan.
