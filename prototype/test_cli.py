@@ -78,6 +78,8 @@ class Six(unittest.TestCase):
     def user_cache(self, place):
         (place / 'six/.out').mkdir(parents=True)
         (place / 'six/.out/toolchains').symlink_to(TOOLCHAINS)
+        # Two tests can want the same new toolchain at once.
+        (place / 'six/.out/provision.lock').symlink_to(TOOLCHAINS.parent / 'provision.lock')
         return place / 'six'
 
     def reuse(self, name, plan, made, count, shared=None):
@@ -2607,11 +2609,14 @@ fi
         # Four actions ask before the server answers any, though one runs at a time.
         together = threading.Barrier(4)
         url, *_ = self.cache_server(lambda: together.wait(60))
-        repo = self.workspace('repo', [(f'//t{i}', 'runtime', f'echo {i} > text{i}; sleep 0.2; exit 1', [f'Build.output("text{i}", "text{i}")']) for i in range(4)])
+        repo = self.workspace('repo', [(f'//t{i}', 'runtime', f'echo {i} > text{i}; sleep 0.5; exit 1', [f'Build.output("text{i}", "text{i}")']) for i in range(4)])
         env = dict(os.environ, SIX_CACHE_SERVER=url, SIX_JOBS='1', SIX_DOWNLOADS='3')
         events = [json.loads(line) for line in self.cli('build', '--json', cwd=repo, env=env, code=1, brief=True).splitlines() if line.startswith('{')]
         self.assertFalse(together.broken)
-        self.assertEqual([e['event'] for e in events if e['event'] in ('started', 'finished')], ['started', 'finished'] * 4)
+        # The next can start just before Six reports that the last finished.
+        starts, ends = ([e['time_ms'] for e in events if e['event'] == event] for event in ('started', 'finished'))
+        self.assertEqual((len(starts), len(ends)), (4, 4))
+        self.assertGreater(ends[-1] - starts[0], 1900)
         # Those that wait for their turn do not start after a failure.
         log = self.cli('build', '--fail-fast', cwd=repo, env=env, code=1)
         self.assertFalse(together.broken)
