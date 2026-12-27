@@ -3159,6 +3159,13 @@ fi
             '../vendor/cases/src/lib.rs': 'pub use one::ONE;\n',
             '../vendor/one/Cargo.toml': '[package]\nname = "one"\nversion = "0.1.0"\nedition = "2021"\n',
             '../vendor/one/src/lib.rs': 'pub const ONE: i32 = 1;\n',
+            # Only the second member asks for the first one's feature.
+            '../two/Cargo.toml': '[workspace]\nmembers = ["a", "b"]\nresolver = "2"\n',
+            '../two/Cargo.lock': 'version = 3\n\n[[package]]\nname = "a"\nversion = "0.1.0"\n\n[[package]]\nname = "b"\nversion = "0.1.0"\ndependencies = [\n "a",\n]\n',
+            '../two/a/Cargo.toml': '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n[features]\nextra = []\n',
+            '../two/a/src/lib.rs': '#[test]\nfn extra() {\n    assert!(cfg!(feature = "extra"));\n}\n',
+            '../two/b/Cargo.toml': '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\na = { path = "../a", features = ["extra"] }\n',
+            '../two/b/src/lib.rs': '',
         }.items():
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(textwrap.dedent(text).lstrip('\n'))
@@ -3173,11 +3180,14 @@ fi
             sum : Cargo.Member
             sum = { name: "//sum", root: "pkg", sources: ["src", "examples", "tests", "../notes/seven.md"], member: "sum", features: [] }
 
+            first : Cargo.Member
+            first = { name: "//first", root: "two", sources: ["a", "b"], member: "a", features: [] }
+
             check = |group, build| Build.target({ name: "//${group}", group, outputs: [] }, build)
 
             plan : Plan
             plan = {
-                outputs: [check("test", Cargo.test(sum)), check("three", Cargo.test_with(sum, { threads: 3 })), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum)), check("musl", Cargo.test({ ..sum, name: "//musl", libc: Musl })), check("musl-clippy", Cargo.clippy({ ..sum, name: "//musl", libc: Musl }))],
+                outputs: [check("alone", Cargo.test(first)), check("shared", Cargo.test({ ..first, name: "//shared", settings: ["resolver.feature-unification=\\"workspace\\""] })), check("test", Cargo.test(sum)), check("three", Cargo.test_with(sum, { threads: 3 })), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum)), check("musl", Cargo.test({ ..sum, name: "//musl", libc: Musl })), check("musl-clippy", Cargo.clippy({ ..sum, name: "//musl", libc: Musl })), check("plain", Cargo.test({ ..sum, name: "//plain", settings: ["profile.dev.debug-assertions=false"] }))],
                 workflows: [Ci.workflow("ci", { on: [], jobs: [Cargo.ci_defaults(sum)] })],
             }
             """))
@@ -3195,6 +3205,11 @@ fi
             store = self.work / log.split(f'artifact //cargo:x86_64-unknown-linux-musl:sum@0.1.0/{test}/log: ')[1].splitlines()[0]
             self.assertIn('test result: \x1b[32mok\x1b[', store.read_text())
         self.assertEqual(held(self.cli('build', 'musl-clippy')), ['clippy', 'example/hello/clippy', 'test/lib/sum/clippy', 'test/test/file/clippy'])
+        # A setting changes Cargo's plan, here so that the test's own check fails.
+        self.assertIn('assertion failed: debug', self.cli('build', 'plain', code=1))
+        # A member gets the features that the rest of its workspace asks of it only if a setting says so.
+        self.assertIn('assertion failed: cfg!(feature = "extra")', self.cli('build', 'alone', code=1))
+        self.cli('build', 'shared')
         # Lints use the libraries that the tests built, and no others.
         self.assertEqual(ran(self.cli('build', 'clippy')), ['clippy', 'example/hello/clippy', 'test/lib/sum/clippy', 'test/test/file/clippy'])
         self.cli('build', 'format')
@@ -3265,7 +3280,7 @@ fi
 
         # rustc reuses its work on the workspace's members, but not in CI.
         states = lambda: {path.name.rsplit('-', 1)[0] for path in (self.shared / 'incremental').glob('*/*')}
-        self.assertEqual(states(), {'sum', 'hello', 'file'})
+        self.assertEqual(states(), {'sum', 'hello', 'file', 'a'})
         shutil.rmtree(self.shared / 'incremental')
         source.write_text(source.read_text() + '\npub fn more() {}\n')
         self.assertIn('building //cargo:sum@0.1.0 ', self.cli('build', 'three', env=dict(os.environ, CI='true')))

@@ -548,6 +548,16 @@ plan = {
 }
 ```
 
+`settings` gives Cargo values for its `--config` option that change what it plans,
+such as a profile. This member compiles with line numbers as its only debug
+information, and with the features that any member of the workspace asks of each
+crate, so a crate that two members use compiles once:
+
+```roc
+lean : Cargo.Member
+lean = { ..core, settings: ["profile.dev.debug=\"line-tables-only\"", "resolver.feature-unification=\"workspace\""] }
+```
+
 Rust and Cargo run on glibc, and so do the macros and build scripts of a build.
 What a plan builds for x64 Linux, and its tests, use glibc too unless the member,
 workspace or program says `libc: Musl`:

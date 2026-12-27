@@ -60,8 +60,10 @@ Cargo := [].{
 	## adds the package's own files, members that Cargo.toml finds by pattern,
 	## and the only parts to use of a crate that holds more than its build
 	## needs. The workspace's own crates also see the files it lists that no
-	## crate holds. `name` prefixes the planning task.
-	Workspace := { name : Str, root : Str, sources : List(Str), member : Str, binary : Str, features : List(Str), libc : Libc ?? Glibc }
+	## crate holds. `name` prefixes the planning task. `settings` are values for
+	## Cargo's `--config` that change what it plans, such as
+	## `profile.dev.debug="line-tables-only"`.
+	Workspace := { name : Str, root : Str, sources : List(Str), member : Str, binary : Str, features : List(Str), libc : Libc ?? Glibc, settings : List(Str) ?? [] }
 
 	## A step that Cargo plans: compiling a crate, or running a build script.
 	Unit : {
@@ -84,7 +86,7 @@ Cargo := [].{
 
 	## One member of a Cargo workspace, or a package on its own, with `sources`
 	## as in `Workspace`. Those outside `root` start with `../`.
-	Member := { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str), libc : Libc ?? Glibc }
+	Member := { name : Str, root : Str, sources : List(Str), member : Str, features : List(Str), libc : Libc ?? Glibc, settings : List(Str) ?? [] }
 
 	## A CI job, named after the member, that checks its format, runs Clippy,
 	## builds it and tests it.
@@ -178,13 +180,13 @@ under = |root, path| if (root.is_empty()) path else "${root}/${path}"
 
 ## A workspace whose `directory`, under `root`, holds Cargo.toml and
 ## Cargo.lock. It is empty unless some sources lie outside of it.
-Placed : { name : Str, root : Str, directory : Str, sources : List(Str), member : Str, features : List(Str), target : Target }
+Placed : { name : Str, root : Str, directory : Str, sources : List(Str), member : Str, features : List(Str), settings : List(Str), target : Target }
 
 ## What the crates run on, unlike the scripts and macros that build them.
 Target : [Host, X64Musl, Arm64Linux, Android({ cpu : [Arm64, X64], api : U16, ndk : { release : Str, sha256 : Str } })]
 
 whole : Cargo.Member -> Cargo.Workspace
-whole = |{ name, root, sources, member, features, libc }| { name, root, sources, member, features, binary: "", libc }
+whole = |{ name, root, sources, member, features, libc, settings }| { name, root, sources, member, features, binary: "", libc, settings }
 
 ## What a plan's crates run on, on the machine that builds.
 native : Cargo.Libc -> Target
@@ -289,7 +291,7 @@ relative = |from, to| if within(from, to) {
 
 ## Moves `root` up until every source is under it.
 place : Cargo.Workspace -> Placed
-place = |{ name, root, sources, member, features, libc, .. }| {
+place = |{ name, root, sources, member, features, libc, settings, .. }| {
 	rises = |path| path.split_on("/").keep_if(|part| part == "..").len()
 	up = sources.fold(0, |most, path| if (rises(path) > most) rises(path) else most)
 	parts = root.split_on("/")
@@ -301,6 +303,7 @@ place = |{ name, root, sources, member, features, libc, .. }| {
 		sources: sources.map(|path| Str.join_with(below.drop_last(rises(path)).concat(path.split_on("/").drop_first(rises(path))), "/")),
 		member,
 		features,
+		settings,
 		target: native(libc),
 	}
 }
@@ -685,7 +688,8 @@ plan_action = |workspace, verb, selection, pins| Capture({
 cargo_command : Placed, List(Str), List(Str), List(Pin) -> List(Str)
 cargo_command = |workspace, verb, selection, pins| {
 	features = if (workspace.features.is_empty()) [] else ["--features", Str.join_with(workspace.features, ",")]
-	[cargo].concat(verb).concat(["--offline", "--locked", "--package", workspace.member]).concat(selection).concat(features).concat(if (pins.is_empty()) [] else replace_registry)
+	settings = workspace.settings.map(|setting| ["--config", setting]).join()
+	[cargo].concat(verb).concat(["--offline", "--locked", "-Zfeature-unification", "--package", workspace.member]).concat(selection).concat(features).concat(settings).concat(if (pins.is_empty()) [] else replace_registry)
 }
 
 all_targets = ["build", "--all-targets"]
@@ -704,6 +708,7 @@ lint_levels = |workspace| Build.read_source(lockfile(workspace), locked).and_the
 				{ name: "CARGO_HOME", value: "/tmp/cargo" },
 				{ name: "CARGO_TARGET_DIR", value: "/tmp/target" },
 				{ name: "RUSTC_WRAPPER", value: Build.input_path(".six/rustc") },
+				{ name: "RUSTC_BOOTSTRAP", value: "1" },
 			]),
 			inputs: outlines(workspace).concat(vendored(pins)).append(Build.text(recorder, ".six/rustc")),
 			outputs: [Build.output("levels", "levels")],
