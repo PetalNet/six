@@ -3351,6 +3351,7 @@ fi
         self.assertFalse((self.shared / 'incremental').exists())
 
     def test_reused_state(self):
+        self.share_results()
         url, _, kept, _, _ = self.cache_server()
         repo = self.work / 'repo'
         repo.mkdir()
