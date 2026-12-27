@@ -855,6 +855,16 @@ pub fn lockCache(io: std.Io, a: std.mem.Allocator, name: []const u8) !std.Io.Fil
     return cwd.createFile(io, try inCache(a, "locks/{s}", .{name}), .{ .truncate = false, .lock = .exclusive });
 }
 
+/// Takes the same lock, or returns null if another holds it.
+fn tryLockCache(io: std.Io, a: std.mem.Allocator, name: []const u8) !?std.Io.File {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, try inCache(a, "locks", .{}));
+    return cwd.createFile(io, try inCache(a, "locks/{s}", .{name}), .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => null,
+        else => err,
+    };
+}
+
 /// Something in a kept tree. A file's bytes are at `offset` in the archive
 /// that holds the tree on Windows.
 const TreeEntry = struct {
@@ -1854,8 +1864,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     // Another graph or workspace may be running this action. Then its result is
     // this one's too. The first receipt stays, so that everyone sees one result.
     // Never wait for this lock during a turn: whoever holds it may wait for one.
-    job.endTurn(io);
-    const lock_file = try lockCache(io, allocator, &key);
+    // An action that has the turn of what it waited for keeps it if nobody holds
+    // the lock, or a less urgent action would take the turn while this one looks.
+    const free = if (job.heir) try tryLockCache(io, allocator, &key) else null;
+    if (free == null) job.endTurn(io);
+    const lock_file = free orelse try lockCache(io, allocator, &key);
     defer lock_file.close(io);
     // What this repository published before counts only here: elsewhere the user
     // has not said to trust its results.
@@ -2384,7 +2397,7 @@ fn publishResults(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer,
     const stored = try keep(io, allocator, work, action.outputs);
     try writeReceipt(io, allocator, receipt, stored);
     // A tool could record the host name, as for a snapshot.
-    if (mayNameHost(io)) try prebuilt.send(job.prebuilt, io, allocator, log, std.fs.path.basename(receipt), stored, work);
+    job.sends = prebuilt.server.len > 0 and mayNameHost(io);
     try logOutputs(allocator, log, task, stored);
     return stored;
 }
@@ -3005,6 +3018,13 @@ pub const Scheduler = struct {
         /// When a choosing task chose something that was still to build.
         chose: ?std.Io.Timestamp = null,
     };
+    /// What an action made, for the cache server.
+    const Made = struct { key: []const u8, outputs: []const Stored };
+    /// A tool that ends has done its part, so what waits for it starts while its
+    /// result is packed and sent. That takes a CPU for a large result, so few go
+    /// at once. They have jobs of their own: an action that is ready takes any
+    /// other, which would keep results from the cache server until few are left.
+    const sent_at_once = 2;
     /// Tasks that share a limit. Downloads wait for the network and actions for
     /// the CPU, so neither takes the other's place.
     const Lane = struct { jobs: []Job, ready: std.ArrayList(usize) = .empty, head: usize = 0 };
@@ -3109,6 +3129,21 @@ pub const Scheduler = struct {
             _ = ranks.swapRemove(std.mem.findScalar(u64, ranks.items, one).?);
         }
 
+        /// Frees turns for the actions that wait.
+        fn give(turns: *Turns, io: std.Io, count: usize) void {
+            turns.mutex.lockUncancelable(io);
+            turns.free += count;
+            turns.mutex.unlock(io);
+            turns.freed.broadcast(io);
+        }
+
+        /// How urgent the most urgent action is that waits for a turn.
+        fn sought(turns: *Turns, io: std.Io) u64 {
+            turns.mutex.lockUncancelable(io);
+            defer turns.mutex.unlock(io);
+            return top(turns.waiting.items);
+        }
+
         /// A tool, in a process group of its own, and its action's rank.
         const Tool = struct { chain: u64, group: std.posix.pid_t, yields: bool };
 
@@ -3184,6 +3219,14 @@ pub const Scheduler = struct {
     actions: Lane,
     downloads: Lane,
     turns: Turns,
+    /// Turns of tools that something waited for. The most urgent action that can
+    /// start gets one before any other action can take it.
+    spare: usize = 0,
+    /// What actions made that the cache server has yet to get, oldest first, and
+    /// the jobs that send it.
+    made: std.ArrayList(Made) = .empty,
+    sent: usize = 0,
+    senders: []Job,
     batches: std.ArrayList(*download.Batch) = .empty,
     /// The place in `downloads.ready` of the last batch's first item.
     batch_start: usize = 0,
@@ -3202,7 +3245,8 @@ pub const Scheduler = struct {
         const nodes = try a.alloc(Node, capacity);
         @memset(nodes, .{});
         const actions = @min(capacity, options.jobs + if (prebuilt.server.len > 0) options.downloads else 0);
-        const jobs = try a.alloc(Job, actions + @min(capacity, options.downloads));
+        const downloads = @min(capacity, options.downloads);
+        const jobs = try a.alloc(Job, actions + downloads + sent_at_once);
         @memset(jobs, .{});
         return .{
             .io = io,
@@ -3218,7 +3262,8 @@ pub const Scheduler = struct {
             .ready = try .initCapacity(a, capacity * 2),
             .jobs = jobs,
             .actions = .{ .jobs = jobs[0..actions] },
-            .downloads = .{ .jobs = jobs[actions..] },
+            .downloads = .{ .jobs = jobs[actions..][0..downloads] },
+            .senders = jobs[actions + downloads ..],
             .turns = .{ .free = options.jobs, .places = options.jobs, .cpus = Turns.cores(io), .waiting = try .initCapacity(a, jobs.len), .running = try .initCapacity(a, jobs.len) },
             .workers = .init(io, try a.alloc(Message, jobs.len)),
         };
@@ -3567,6 +3612,14 @@ pub const Scheduler = struct {
                         std.mem.swap(usize, &waiting[0], &waiting[best]);
                         job.urgency = self.urgency(tasks, waiting[0]);
                         job.rank = self.rank(tasks, waiting[0]);
+                        job.waited_for = job.rank > self.nodes[waiting[0]].expects;
+                        // One that only fetches files runs no tool.
+                        const fetches = self.nodes[waiting[0]].coming and !self.nodes[waiting[0]].lost;
+                        job.heir = self.spare > 0 and !fetches and job.urgency >= self.turns.sought(self.io);
+                        if (job.heir) {
+                            job.has_turn = true;
+                            self.spare -= 1;
+                        }
                     }
                     const i = lane.ready.items[lane.head];
                     job.shared = if (lane == &self.downloads) self.sharedItem(lane.head) else null;
@@ -3583,6 +3636,19 @@ pub const Scheduler = struct {
                     self.running += 1;
                 }
             };
+            if (self.spare > 0) self.turns.give(self.io, self.spare);
+            self.spare = 0;
+            // A failed build still sends what it made.
+            while (self.sent < self.made.items.len) {
+                const job = for (self.senders) |*slot| {
+                    if (!slot.busy) break slot;
+                } else break;
+                job.sending = self.made.items[self.sent];
+                self.sent += 1;
+                try self.workers.concurrent(.finished, Job.run, .{ job, self.io, tasks, &.{}, &.{} });
+                job.busy = true;
+                self.running += 1;
+            }
             if (self.running == 0) return null;
             switch (try self.workers.await()) {
                 // A failed task completes nothing, so wait for another.
@@ -3659,6 +3725,15 @@ pub const Scheduler = struct {
         self.running -= 1;
         job.busy = false;
         defer _ = job.arena.reset(.free_all);
+        if (job.sending != null) {
+            job.sending = null;
+            try self.log.writeAll(job.output.written());
+            return null;
+        }
+        if (job.has_turn) {
+            job.has_turn = false;
+            self.spare += 1;
+        }
         const i: u32 = @intCast(job.index);
         const node = &self.nodes[i];
         if (job.result) |_| {} else |err| if (err == error.FilesNeeded) {
@@ -3704,6 +3779,7 @@ pub const Scheduler = struct {
             .key = try self.allocator.dupe(u8, built.key),
             .absent = built.absent,
         };
+        if (job.sends) try self.made.append(self.allocator, .{ .key = self.results[job.index].?.key, .outputs = outputs });
         if (node.coming) {
             const changed = for (before.?.outputs, outputs) |old, new| {
                 if (!std.mem.eql(u8, old.entry, new.entry)) break true;
@@ -3795,6 +3871,14 @@ pub const Job = struct {
     /// As in the scheduler.
     urgency: u64 = 0,
     rank: u64 = 0,
+    /// Whether an action waits for this one.
+    waited_for: bool = false,
+    /// Whether it got its turn from a tool that ended, without waiting for one.
+    heir: bool = false,
+    /// Whether the cache server should get what the action made.
+    sends: bool = false,
+    /// What this job sends to the cache server, if that is all it does.
+    sending: ?Scheduler.Made = null,
     fail_fast: bool = false,
     resumes: bool = false,
     /// As in the scheduler.
@@ -3820,6 +3904,7 @@ pub const Job = struct {
     /// Waits until this action may use the CPU.
     fn takeTurn(job: *Job, io: std.Io) error{NotStarted}!void {
         const turns = job.turns;
+        if (job.has_turn) return if (turns.stopped.load(.acquire)) error.NotStarted else {};
         turns.mutex.lockUncancelable(io);
         defer turns.mutex.unlock(io);
         turns.waiting.appendAssumeCapacity(job.urgency);
@@ -3834,11 +3919,7 @@ pub const Job = struct {
     fn endTurn(job: *Job, io: std.Io) void {
         if (!job.has_turn) return;
         job.has_turn = false;
-        const turns = job.turns;
-        turns.mutex.lockUncancelable(io);
-        turns.free += 1;
-        turns.mutex.unlock(io);
-        turns.freed.broadcast(io);
+        job.turns.give(io, 1);
     }
 
     /// Names other people's code before a tool compiles it.
@@ -3863,8 +3944,14 @@ pub const Job = struct {
     }
 
     fn run(job: *Job, io: std.Io, tasks: []const Task, deps: []const u32, results: []const ?Built) *Job {
-        const task = tasks[job.index];
         const a = job.arena.allocator();
+        job.output = .init(a);
+        if (job.sending) |made| {
+            job.send(io, a, made) catch {};
+            return job;
+        }
+        const task = tasks[job.index];
+        job.sends = false;
         job.stats = .{};
         job.begun = null;
         job.duration_ms = 0;
@@ -3874,7 +3961,6 @@ pub const Job = struct {
         defer if (job.begun) |begun| {
             job.duration_ms = @intCast(begun.durationTo(.now(io, .awake)).toMilliseconds());
         };
-        job.output = .init(a);
         job.result = if (task.fetch) |source|
             runFetch(io, a, &job.output.writer, job, task.name, source)
         else if (job.brings) |made|
@@ -3888,8 +3974,19 @@ pub const Job = struct {
             error.FilesNeeded, error.ResultLost => {},
             else => job.turns.stopped.store(true, .release),
         };
-        job.endTurn(io);
+        // The scheduler gives the turn of an action that another waited for to
+        // the most urgent one that can start, which may be that other only now.
+        const leaves = job.waited_for and if (job.result) |_| true else |_| false;
+        if (!leaves) job.endTurn(io);
         return job;
+    }
+
+    /// Gives the cache server what an action made. The action's lock keeps
+    /// another Six from packing the same result in the same place.
+    fn send(job: *Job, io: std.Io, a: std.mem.Allocator, made: Scheduler.Made) !void {
+        const lock_file = try lockCache(io, a, made.key);
+        defer lock_file.close(io);
+        try prebuilt.send(job.prebuilt, io, a, &job.output.writer, made.key, made.outputs, try inCache(a, "work/{s}", .{made.key}));
     }
 
     /// Brings the files of an action's result from the cache server.

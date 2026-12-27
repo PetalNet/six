@@ -999,9 +999,9 @@ fi
         tasks = [('quick0', 'true'), ('slow', 'sleep 2'), ('quick1', 'true'), ('quick2', 'true')]
         repo = self.workspace('repo', [(f'//{name}', 'runtime', f': 1; {script}; /bin/busybox nice > text{i}; /bin/busybox nproc >> text{i}', [f'Build.output("text{i}", "text{i}")']) for i, (name, script) in enumerate(tasks)])
 
-        def build(repo, jobs):
+        def build(repo, jobs, **extra):
             """The tasks in the order that they started. The next build runs them all again."""
-            events = [json.loads(line) for line in self.cli('build', '--json', cwd=repo, env=dict(os.environ, SIX_JOBS=jobs), brief=True).splitlines() if line.startswith('{')]
+            events = [json.loads(line) for line in self.cli('build', '--json', cwd=repo, env=dict(os.environ, SIX_JOBS=jobs, **extra), brief=True).splitlines() if line.startswith('{')]
             names = {event['id']: event['name'] for event in events if event['event'] == 'task'}
             plan = repo / 'plan.roc'
             plan.write_text(re.sub(r': (\d+);', lambda count: f': {int(count[1]) + 1};', plan.read_text()))
@@ -1058,6 +1058,50 @@ fi
         build(hidden, '1')
         order = build(hidden, '1')
         self.assertLess(order.index('//first'), order.index('//known'))
+
+        # With a cache server, more actions have a place than may run. What
+        # waited for a tool starts when it ends, though less urgent actions
+        # have waited for a turn all along. Six does not wait until the server
+        # has what a tool made.
+        self.share_results()
+        early = []
+
+        def store():
+            """Takes the first result only once Six asks for something else."""
+            if early:
+                return
+            early.append(False)
+            asked = len(seen)
+            for _ in range(100):
+                if len(seen) > asked:
+                    early[0] = True
+                    return
+                time.sleep(0.05)
+
+        url, _, _, seen, _ = self.cache_server(store=store)
+        chain = self.work / 'chain'
+        (chain / '.out').mkdir(parents=True)
+        (chain / 'plan.roc').write_text((hidden / 'plan.roc').read_text().replace('sh = |name, script|', 'sh = |name, script, inputs|').replace('inputs: []', 'inputs').split('later = ')[0] + textwrap.dedent("""\
+            plan : Plan
+            plan = { outputs: [sh("//first", "sleep 1", []).and_then(|built| sh("//second", "true", [Build.artifact(built, "text", "in")])), sh("//other0", "true 0", []), sh("//other1", "true 1", []), sh("//other2", "true 2", [])] }
+            """))
+        # Whichever action knows first that it has to run goes first.
+        order = build(chain, '1', SIX_CACHE_SERVER=url)
+        self.assertEqual((len(order), order[order.index('//first') + 1], early), (5, '//second', [True]))
+
+        # The server gets results while the build runs, though every action
+        # that is ready takes a place as soon as one is free. With two places,
+        # no more than three actions have asked the server for theirs when the
+        # first is done. Six sends it then, and not when a place stays free,
+        # which is after the sixth.
+        queue = self.work / 'queue'
+        (queue / '.out').mkdir(parents=True)
+        (queue / 'plan.roc').write_text((chain / 'plan.roc').read_text().split('plan = ')[0] + 'plan = { outputs: [%s] }\n' % ', '.join(f'sh("//each{i}", "sleep 0.2; true {i}", [])' for i in range(7)))
+        asked = len(seen)
+        build(queue, '1', SIX_CACHE_SERVER=url, SIX_DOWNLOADS='1')
+        ways = [way for way, _ in seen[asked:]]
+        self.assertEqual((ways.count('PEEK'), ways.count('PUT')), (7, 7))
+        self.assertLess(ways.index('PUT'), 5)
 
     def test_download_limit(self):
         # Downloads that wait for an action take none of its slots.
@@ -2324,10 +2368,11 @@ fi
                 log = self.cli('build', cwd=self.workspace('across', many('across')), env=env)
                 self.assertEqual(len(ran(log)), 12)
 
-    def cache_server(self, wait=lambda: None):
+    def cache_server(self, wait=lambda: None, store=lambda: None):
         """A server that keeps results, whose archives `broken` can damage. It
-        answers a request for one after `wait`. `seen` has PEEK for the start of
-        an archive. Those in `server.gone` have no more than that."""
+        answers a request for one after `wait`, and takes one after `store`.
+        `seen` has PEEK for the start of an archive. Those in `server.gone` have
+        no more than that."""
         kept, seen, broken = {}, [], []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -2350,6 +2395,7 @@ fi
 
             def do_PUT(self):
                 seen.append(('PUT', self.path))
+                store()
                 if self.headers.get('Expect'):
                     self.send_response_only(100)
                     self.end_headers()

@@ -1623,7 +1623,11 @@ An action that uses only a part of another's output, such as one file of a direc
 the files to compute its key.
 
 An action that waits for the server does not hold up a compiler: up to `SIX_DOWNLOADS`
-more actions than `SIX_JOBS` can wait at once.
+more actions than `SIX_JOBS` can wait at once. When a tool ends, the most urgent action that
+can start gets its place among the `SIX_JOBS`, even if a less urgent one has waited for a
+place longer. The server gets what the tool made after that, two results at a time, so
+what waited for the tool starts before a large result is packed and sent. The build ends
+once the server has them all.
 
 Six gives the server only what it built itself, and not what came from a
 [publisher](#download-prebuilt-results-instead), which that cache already holds. In Docker by
