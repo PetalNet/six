@@ -41,7 +41,8 @@ Cargo := [].{
 	## Cargo.toml names by path, and those that they name in turn. `sources`
 	## adds the package's own files, members that Cargo.toml finds by pattern,
 	## and the only parts to use of a crate that holds more than its build
-	## needs. `name` prefixes the planning task.
+	## needs. The workspace's own crates also see the files it lists that no
+	## crate holds. `name` prefixes the planning task.
 	Workspace : { name : Str, root : Str, sources : List(Str), member : Str, binary : Str, features : List(Str) }
 
 	## A step that Cargo plans: compiling a crate, or running a build script.
@@ -756,12 +757,14 @@ parse_units = |workspace, artifact, units_json, metadata_json, cfg| {
 	metadata = Json.parse(metadata_json.replace_each("\"packages\":", "\"crates\":").replace_each("\"targets\":", "\"builds\":")).map_err(|_| "cannot read Cargo's metadata")?
 	infos = Dict.from_list(metadata.crates.map(|info| (info.id, info)))
 	checkouts = metadata.crates.keep_if(|info| info.source == Err(Null)).map(directory_of)
+	# Files that no crate holds, such as documents that tests read.
+	outside = workspace.sources.drop_if(|path| checkouts.any(|other| within(other, path) or within(path, other)))
 	targeted = plan.roots.fold_try(Set.empty(), |seen, root| for_target(plan.units, seen, root))?
 	on_host = for_host(plan.units)?
 	crates = plan.units.map_with_index(|unit, i| (unit, i)).map_try(
 		|(unit, i)| {
 			info = infos.get(unit.pkg_id).map_err(|_| "Cargo's metadata lacks ${unit.pkg_id}")?
-			describe(workspace, checkouts, unit, info, targeted.contains(i), on_host.contains(i), artifact and plan.roots.contains(i))
+			describe(workspace, checkouts, if (metadata.workspace_members.contains(unit.pkg_id)) outside else [], unit, info, targeted.contains(i), on_host.contains(i), artifact and plan.roots.contains(i))
 		},
 	)?
 	context = { crates, cfg }
@@ -850,9 +853,10 @@ directory_of = |info| info.manifest_path.drop_prefix(Build.input_path("")).drop_
 within : Str, Str -> Bool
 within = |directory, path| directory.is_empty() or path == directory or path.starts_with("${directory}/")
 
-## Finds a unit's sources, or explains why Six cannot build it.
-describe : Placed, List(Str), Planned, Package, Bool, Bool, Bool -> Try(Crate, Str)
-describe = |workspace, checkouts, unit, package_info, targeted, on_host, is_root| {
+## Finds a unit's sources, with `outside` among them, or explains why Six
+## cannot build it.
+describe : Placed, List(Str), List(Str), Planned, Package, Bool, Bool, Bool -> Try(Crate, Str)
+describe = |workspace, checkouts, outside, unit, package_info, targeted, on_host, is_root| {
 	name = unit.target.name.replace_each("-", "_")
 	{ name: member, version, source, .. } = package_info
 	reject = |reason| Err("${member} ${version}: ${reason}")
@@ -902,7 +906,7 @@ describe = |workspace, checkouts, unit, package_info, targeted, on_host, is_root
 	listed = workspace.sources.keep_if(|path| path != directory and within(directory, path) and !inner.any(|other| within(other, path)))
 	sources = match from {
 		Registry => [Artifact({ producer: download_name(member, version), output: "source", path: directory, overlay: Bool.False })]
-		Checkout => (if (listed.is_empty()) [directory] else listed).map(|path| Build.source(under(workspace.root, path), path))
+		Checkout => (if (listed.is_empty()) [directory] else listed).concat(outside).map(|path| Build.source(under(workspace.root, path), path))
 	}
 	lto = link_time(unit.profile.lto, kind, targeted, on_host)
 	Ok({ member, version, directory, name, from, kind, output, task, sources, unit, package_info, target, lto })

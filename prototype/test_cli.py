@@ -3074,6 +3074,7 @@ fi
                         let debug = cfg!(debug_assertions);
                         assert!(debug);
                         assert_eq!(super::show(cases::ONE, 1), "2");
+                        assert_eq!(super::show(3, 4), include_str!("../../notes/seven.md"));
                     }
                 }
                 """,
@@ -3087,6 +3088,7 @@ fi
                 }
                 """,
             'tests/file.txt': '42',
+            '../notes/seven.md': '7',
             '../vendor/cases/Cargo.toml': '[package]\nname = "cases"\nversion = "0.1.0"\nedition = "2021"\n[dependencies.one]\npath = "../one"\n',
             '../vendor/cases/src/lib.rs': 'pub use one::ONE;\n',
             '../vendor/one/Cargo.toml': '[package]\nname = "one"\nversion = "0.1.0"\nedition = "2021"\n',
@@ -3102,7 +3104,7 @@ fi
             import pf.Ci
             import pf.Plan
 
-            sum = { name: "//sum", root: "pkg", sources: ["src", "examples", "tests"], member: "sum", features: [] }
+            sum = { name: "//sum", root: "pkg", sources: ["src", "examples", "tests", "../notes/seven.md"], member: "sum", features: [] }
 
             check = |group, build| Build.target({ name: "//${group}", group, outputs: [] }, build)
 
@@ -3132,6 +3134,14 @@ fi
         self.assertNotIn('building //cargo:cases@', log)
         self.assertIn('assertion `left == right` failed', log)
         (root / 'tests/file.txt').write_text('42')
+
+        # The package sees listed files that no crate holds. Its dependencies do not.
+        (root / '../notes/seven.md').write_text('8')
+        log = self.cli('build', 'test', code=1)
+        self.assertIn('test/lib/sum/run', ran(log))
+        self.assertNotIn('building //cargo:cases@', log)
+        self.assertIn('assertion `left == right` failed', log)
+        (root / '../notes/seven.md').write_text('7')
 
         source = root / 'src/lib.rs'
         text = source.read_text()

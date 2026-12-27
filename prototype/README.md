@@ -555,8 +555,9 @@ Six finds the crates that `Cargo.toml` names as path dependencies, `[patch]` ent
 workspace members, and those that they name in turn, so a plan need not list them. It
 does not find members that `Cargo.toml` gives as a pattern, such as `crates/*`; list
 those in `sources`. If `sources` names parts of a crate, the build sees only those.
-Paths outside `root` start with `../`. [The plan for
-loom-core](examples/repositories/loom-core/plan.roc) checks a crate with 450
+Files that no crate holds, such as a document that a test reads, reach every crate of
+the workspace, but not its dependencies. Paths outside `root` start with `../`. [The
+plan for loom-core](examples/repositories/loom-core/plan.roc) checks a crate with 450
 dependencies.
 
 A function cannot leave the program that defines it, so each choice becomes an
