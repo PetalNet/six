@@ -40,18 +40,27 @@ EOF
   chmod +x "$1/dart"
 }
 
-# Decompresses the archive /six/archive, whose URL ends in $1, if that is most
-# of the work of unpacking it. Runs in the sandbox, where several do at once.
+# Does most of the work of unpacking the archive /six/archive, whose URL ends
+# in $1, in the scratch directory. Zig and Rust become the files in `tree`, and
+# any other .tar.xz the tar file `plain`. Runs in the sandbox, where several do
+# at once.
 inflate() {
-  case $1 in *.tar.xz) xz -dc /six/archive > /six/scratch/plain ;; esac
+  case $1 in
+    node-v*-linux-*.tar.xz|flutter_linux_*.tar.xz) xz -dc /six/archive > plain ;;
+    *.tar.xz) mkdir tree && tar -xf /six/archive -C tree --strip-components=1 ;;
+  esac
 }
 
 # Adds the archive /six/archive, whose URL ends in $1, to /six/root. Runs in the
-# sandbox, because it runs installers and an archive's links can lead anywhere.
+# sandbox, because an archive's links can lead anywhere. The scratch directory
+# is inside /six/root here, so what `inflate` left in `tree` joins the
+# toolchain as links, without another copy.
 unpack() {
   local name=$1 archive=/six/archive root=/six/root
   case $name in
-    zig-*.tar.xz|roc-*.tar.gz)
+    zig-*.tar.xz)
+      cp -alf tree/. "$root/" ;;
+    roc-*.tar.gz)
       tar -xf "$archive" -C "$root" --strip-components=1 ;;
     *.deb)
       # A Debian package, such as glibc for ARM64 or Caddy: its data
@@ -116,30 +125,37 @@ unpack() {
         done < "$root/etc/busybox-paths.d/busybox"
       fi ;;
     *.tar.xz)
-      tar -xf "$archive"
-      (cd "${name%.tar.xz}" && ./install.sh --destdir="$root" --prefix=/usr/local --disable-ldconfig >/dev/null) ;;
+      # A Rust archive: each directory that `components` lists holds what goes
+      # in the prefix, and a list of that for Rust's own installer.
+      mkdir -p "$root/usr/local"
+      while read -r component; do
+        cp -alf "tree/$component/." "$root/usr/local/"
+        rm "$root/usr/local/manifest.in"
+      done < tree/components ;;
     *) echo "unsupported toolchain archive: $name" >&2; exit 1 ;;
   esac
 }
 
 # Runs the function $1 on $archive, whose URL ends in $2, with the host's own
 # tools, and without its other files or network. Only unpack sees the toolchain.
+# The archive's scratch directory is inside the toolchain, and lasts from
+# inflate to unpack.
 sandboxed() {
-  local system=() dir root=()
+  local system=() dir scratch=.six-scratch/${archive##*.} place=()
   for dir in /bin /sbin /lib /lib32 /lib64; do
     if [[ -L $dir ]]; then system+=(--symlink "$(readlink "$dir")" "$dir")
     elif [[ -d $dir ]]; then system+=(--ro-bind "$dir" "$dir"); fi
   done
-  [[ $1 != unpack ]] || root=(--bind "$staging/root" /six/root)
-  mkdir "$archive.scratch"
+  mkdir -p "$staging/root/$scratch"
+  if [[ $1 == unpack ]]; then place=(--bind "$staging/root" /six/root --chdir "/six/root/$scratch")
+  else place=(--bind "$staging/root/$scratch" /six/scratch --chdir /six/scratch); fi
   bwrap --die-with-parent --unshare-all --new-session --clearenv --setenv PATH /usr/local/bin:/usr/bin:/bin \
     --ro-bind /usr /usr "${system[@]}" --ro-bind-try /etc/alternatives /etc/alternatives \
     --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --proc /proc --dev /dev --tmpfs /tmp \
-    --ro-bind "$staging/lock" /six/lock --ro-bind "$archive" /six/archive \
-    "${root[@]}" --bind "$archive.scratch" /six/scratch --chdir /six/scratch \
+    --ro-bind "$staging/lock" /six/lock --ro-bind "$archive" /six/archive "${place[@]}" \
     -- bash -euo pipefail -c "$(declare -f offline_plugins inflate unpack); $1 \"\$1\"" "$1" "$2" </dev/null 9>&-
-  [[ ! -e $archive.scratch/plain ]] || mv "$archive.scratch/plain" "$archive"
-  rm -rf "$archive.scratch"
+  [[ ! -e $staging/root/$scratch/plain ]] || mv "$staging/root/$scratch/plain" "$archive"
+  [[ $1 != unpack ]] || rm -rf "$staging/root/$scratch"
 }
 
 # A copy of https://ziglang.org/download/community-mirrors.txt for when that is
@@ -194,9 +210,9 @@ assemble() (
   [[ ! -f "$base/.complete" ]] || { touch "$base/.complete"; exit 0; }
   echo "Provisioning ${1##*/} in $PWD/$base" >&2
   mkdir -p "$staging"/root/{proc,dev,tmp}
-  # Downloading and decompressing take the longest, so the archives do both
-  # side by side. A later archive can replace an earlier one's files, so they
-  # join the toolchain one at a time, in the lock's order.
+  # Downloading, decompressing and writing files take the longest, so the
+  # archives do those side by side. A later archive can replace an earlier
+  # one's files, so they join the toolchain one at a time, in the lock's order.
   local pids=() names=() archive i
   while read -r checksum url || [[ -n $checksum ]]; do
     [[ $checksum =~ ^[0-9a-f]{64}$ && $url == https://* ]] || exit 1
@@ -210,6 +226,7 @@ assemble() (
     sandboxed unpack "${names[i]}"
     rm "$archive"
   done
+  rmdir "$staging/root/.six-scratch"
   cmp "$1" "$staging/lock"
   touch "$staging/.complete"
   mv -T "$staging" "$base"

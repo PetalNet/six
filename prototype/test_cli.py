@@ -1380,15 +1380,13 @@ fi
         def build(repo, store, code):
             return self.cli('build', cwd=repo, env=dict(env, XDG_CACHE_HOME=str(store.parents[2])), code=code)
 
-        # An installer runs, but sees neither the user's files nor a network.
+        # An installer does not run: its components' files go where it would put them.
         for name in ('file', 'text'):
             repo, store, marker, evil = self.untrusted(f'installer-{name}', 'own.lock')
-            script = evil + f"""\
-                for arg; do case $arg in --destdir=*) root=${{arg#*=}} ;; esac; done
-                test ! -e "{self.work}" && test ! -e "$HOME/.ssh" && echo hidden > "$root/report"
-                tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' >> "$root/report"
-                """.encode()
-            text = lock(**{'tool.tar.xz': tar('w:xz', **{'tool/install.sh': script})})
+            text = lock(**{'tool.tar.xz': tar('w:xz', **{
+                'tool/install.sh': evil, 'tool/components': b'part\n', 'tool/unlisted/bin/other': b'',
+                'tool/part/manifest.in': b'file:bin/tool\n', 'tool/part/bin/tool': b'made\n',
+            })})
             if name == 'file':
                 (repo / 'own.lock').write_text(text)
             else:
@@ -1396,8 +1394,9 @@ fi
                 plan.write_text(plan.read_text().replace('own.lock', text.replace('\n', '\\n')))
             build(repo, store, 1)  # The toolchain has no shell.
             self.assertFalse(marker.exists())
-            report = store / hashlib.sha256(text.encode()).hexdigest() / 'root/report'
-            self.assertEqual(report.read_text(), 'hidden\nlo\n')
+            prefix = store / hashlib.sha256(text.encode()).hexdigest() / 'root/usr/local'
+            self.assertEqual([str(path.relative_to(prefix)) for path in prefix.rglob('*')], ['bin', 'bin/tool'])
+            self.assertEqual((prefix / 'bin/tool').read_text(), 'made\n')
 
         # A later archive cannot write through an earlier one's link.
         repo, store, marker, _ = self.untrusted('link', 'own.lock')
