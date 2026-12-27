@@ -4366,7 +4366,8 @@ fi
             test_api 0.7.16 66fba8bafcac29831bcc317f93836447cdf6dc24da57d773d0be5665f5d8d544
             """).splitlines():
             name, version, digest = row.split(' ')
-            lock += f'  {name}:\n    dependency: {'"direct main"' if name == 'matcher' else 'transitive'}\n    description:\n      name: {name}\n      sha256: "{digest}"\n      url: "https://pub.dev"\n    source: hosted\n    version: "{version}"\n'
+            kind = '"direct main"' if name == 'matcher' else 'transitive'
+            lock += f'  {name}:\n    dependency: {kind}\n    description:\n      name: {name}\n      sha256: "{digest}"\n      url: "https://pub.dev"\n    source: hosted\n    version: "{version}"\n'
         lock += '  shout:\n    dependency: "direct main"\n    description:\n      path: "vendor/shout"\n      relative: true\n    source: path\n    version: "0.0.0"\nsdks:\n  dart: ">=3.11.0 <4.0.0"\n'
         spec = 'environment:\n  sdk: ^3.6.0\n'
         files = {
