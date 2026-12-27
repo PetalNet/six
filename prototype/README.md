@@ -1597,6 +1597,8 @@ enough to know the digests, which the keys of later actions need. The rest comes
 that runs reads the files, or for `result`. `six ci` makes no such link, so when nothing
 changed it brings no large file. A pinned download and a toolchain also wait until a tool
 needs them. If the server has lost the files by then, Six runs that action after all.
+While a toolchain installs, Six goes on asking the server about the other actions, and
+fetches the files that the first tools will read.
 An action that uses only a part of another's output, such as one file of a directory, needs
 the files to compute its key.
 

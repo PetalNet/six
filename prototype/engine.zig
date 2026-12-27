@@ -1567,19 +1567,30 @@ var provisioned: std.ArrayList([32]u8) = .empty;
 
 var provisioning: std.Io.Mutex = .init;
 
+var keeping: std.Io.Mutex = .init;
+
 /// Writes a lock that no workspace file holds where provisioning can read it.
+/// Every action does, to look up its result, so this must not wait for a
+/// toolchain that another action is installing, nor for the disk that the
+/// installation keeps busy: a name's text is the same for as long as Six runs,
+/// so only the first action writes it.
 pub fn keepLock(io: std.Io, a: std.mem.Allocator, name: []const u8, text: []const u8) ![]const u8 {
-    provisioning.lockUncancelable(io);
-    defer provisioning.unlock(io);
+    keeping.lockUncancelable(io);
+    defer keeping.unlock(io);
     const cwd = std.Io.Dir.cwd();
     const copy = try std.fmt.allocPrint(a, ".out/locks/{s}.lock", .{name});
+    if (kept_locks.contains(name)) if (cwd.access(io, copy, .{})) |_| return copy else |_| {};
     try cwd.createDirPath(io, ".out/locks");
     var staged = try cwd.createFileAtomic(io, copy, .{ .replace = true });
     defer staged.deinit(io);
     try staged.file.writeStreamingAll(io, text);
     try staged.replace(io);
+    try kept_locks.put(std.heap.page_allocator, try std.heap.page_allocator.dupe(u8, name), {});
     return copy;
 }
+
+/// The locks that `keepLock` has written.
+var kept_locks: std.StringHashMapUnmanaged(void) = .empty;
 
 /// Six's own lock of this name, for this host.
 fn ownLock(name: []const u8) ?struct { name: []const u8, text: []const u8 } {
