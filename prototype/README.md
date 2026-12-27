@@ -1158,7 +1158,7 @@ everything else.
 
 #### Download prebuilt results instead
 
-A project can offer results that it built already, in a file `six.cache`. Six asks
+A project can offer results that it built already, in the `prebuilt` of its plan. Six asks
 before it compiles any of that project's packages, and builds what doesn't need them:
 
 ```text
@@ -1188,14 +1188,18 @@ Tools can write other bytes each time, and the project's later results fit only 
 
 #### Publish prebuilt results
 
-Commit a `six.cache` at the root of a public GitHub repository:
+In the plan of a public GitHub repository, say where its results go and who signs them:
 
-```json
-{
-  "from": "ghcr.io/acme/tools/six",
-  "github": 31792824,
-  "workflow": "PetalNet/six/.github/workflows/publish.yml",
-  "ref": "refs/heads/main"
+```roc
+plan : Plan
+plan = {
+	exports: [core],
+	prebuilt: At({
+		from: "ghcr.io/acme/tools/six",
+		github: 31792824,
+		workflow: "PetalNet/six/.github/workflows/publish.yml",
+		ref: "refs/heads/main",
+	}),
 }
 ```
 
@@ -1225,7 +1229,9 @@ jobs:
 `sha256` is the checksum of its `six-x86_64-linux`.
 
 One job builds the group `runtime`, and another, which runs none of the repository's
-code, signs and uploads the results. GitHub makes a new package private, so make it
+code, signs and uploads the results. They go to `ghcr.io/OWNER/REPOSITORY/six` in lower
+case, or to what you give the workflow as `from`, and the upload fails if the plan's
+`from` is another place. GitHub makes a new package private, so make it
 public once by hand. Until then, readers find nothing.
 
 Readers get what the plan's packages make for x86-64 Linux. They must

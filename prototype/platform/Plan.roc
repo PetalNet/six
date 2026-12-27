@@ -18,12 +18,37 @@ Plan := {
 	## The packages that other repositories can use from this one. Its own
 	## outputs use them through `Package.resolve`.
 	exports : List(Package) ?? [],
+
+	## Where others download what this repository built already, and who signs
+	## it. Six asks its users before it trusts that. `six export` writes the
+	## results.
+	prebuilt : [Nothing, At(Plan.Prebuilt)] ?? Nothing,
 }.{
+	Prebuilt : {
+		## A registry and a name there, such as `ghcr.io/acme/tools/six`.
+		from : Str,
+
+		## The permanent number of the repository on GitHub.
+		github : U64,
+
+		## The workflow that signs, such as `acme/six/.github/workflows/publish.yml`.
+		workflow : Str,
+
+		## The branch or tag that it publishes, such as `refs/heads/main`.
+		ref : Str,
+	}
+
+	## What a plan offers, for the platform. `from` is empty if that is nothing.
+	offer : Plan -> Prebuilt
+	offer = |{ prebuilt, .. }| match prebuilt {
+		At(offered) => offered
+		Nothing => { from: "", github: 0, workflow: "", ref: "" }
+	}
 
 	## What a request that starts with `name` is about: a package, for another
 	## project's plan, or this plan's own builds.
 	entries : Plan, Str, Str -> List(Build(Build.Built))
-	entries = |{ outputs, workflows, exports }, name, target| if name.starts_with(Package.entry_prefix) {
+	entries = |{ outputs, workflows, exports, .. }, name, target| if name.starts_with(Package.entry_prefix) {
 		Package.entries(exports, name)
 	} else {
 		known = |all| all.map(|build| Build.supply(build, target))

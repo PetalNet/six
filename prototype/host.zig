@@ -139,18 +139,20 @@ fn copyTasks(values: abi.RocList(abi.HostConfigureArg0Tasks)) ![]engine.Task {
     return tasks;
 }
 
+fn copyOffer(value: anytype) !@FieldType(engine.Fragment, "offer") {
+    const from = try copyString(value.from);
+    if (from.len == 0) return null;
+    return .{ .from = from, .github = value.github, .workflow = try copyString(value.workflow), .ref = try copyString(value.ref) };
+}
+
 // The host, not the app, serializes its Zig-owned copies: the plan, or a
 // chosen graph. stdout and stderr stay human-facing.
 fn write(graph: abi.HostConfigureArgs) !void {
-    const tasks = try copyTasks(graph.tasks);
     var buffer: [4096]u8 = undefined;
     var writer = context.out.writerStreaming(context.io, &buffer);
     const w = &writer.interface;
     const result = try copyString(graph.result);
-    if (context.trail.names.len == 0)
-        try std.json.Stringify.value(tasks, .{}, w)
-    else
-        try std.json.Stringify.value(engine.Fragment{ .tasks = tasks, .result = if (result.len > 0) result else null }, .{}, w);
+    try std.json.Stringify.value(engine.Fragment{ .tasks = try copyTasks(graph.tasks), .result = if (result.len > 0) result else null, .offer = try copyOffer(graph.offer) }, .{}, w);
     try w.flush();
 }
 

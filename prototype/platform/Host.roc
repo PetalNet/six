@@ -28,8 +28,11 @@ Host := [].{
 	## and all the data they read, in order.
 	Trail : { target : Str, names : List(Str), data : List(Str) }
 
+	## The prebuilt results that a plan offers, or an empty `from`.
+	Offer : { from : Str, github : U64, workflow : Str, ref : Str }
+
 	## `result` is empty when nothing uses the graph's outputs.
-	Graph : { tasks : List(Task), result : Str }
+	Graph : { tasks : List(Task), result : Str, offer : Offer }
 
 	## No names means the whole plan was requested.
 	trail! : {} => Trail
@@ -38,8 +41,8 @@ Host := [].{
 
 	## Replays the choices in `trail`, starting from the plan. Only the
 	## functions on that path run, each with the data it read before.
-	graph : List(Build(Build.Built)), Trail -> Try(Graph, Str)
-	graph = |plan, trail| {
+	graph : List(Build(Build.Built)), Offer, Trail -> Try(Graph, Str)
+	graph = |plan, offer, trail| {
 		whole = Build.supply(Build.all(plan), trail.target)
 		start = match whole.state {
 			Ready(_) => { tasks: whole.work, result: "", path: [], data: trail.data, seen: Dict.empty() }
@@ -62,7 +65,7 @@ Host := [].{
 			},
 		)?
 		paths = remember(end.seen, end.tasks, end.path)
-		Ok({ tasks: end.tasks.map(|task| lower(trail.target, paths.get(task.name) ?? end.path, task)), result: end.result })
+		Ok({ tasks: end.tasks.map(|task| lower(trail.target, paths.get(task.name) ?? end.path, task)), result: end.result, offer })
 	}
 }
 

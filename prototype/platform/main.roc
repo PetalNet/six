@@ -34,7 +34,7 @@ import Zig
 main_for_host! : {} => I32
 main_for_host! = |{}| {
 	trail = Host.trail!({})
-	match Host.graph(Plan.entries(plan, trail.names.first() ?? "", trail.target), trail) {
+	match Host.graph(Plan.entries(plan, trail.names.first() ?? "", trail.target), Plan.offer(plan), trail) {
 		Ok(graph) => Host.configure!(graph)
 		Err(message) => Host.fail!(message)
 	}

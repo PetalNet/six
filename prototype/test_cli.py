@@ -681,8 +681,10 @@ class Six(unittest.TestCase):
         exported = plan.replace('\n\t],', '\n' + links).replace('PLATFORM', '.out/platform/main.roc').replace('SOURCE', 'Here(Packages.all)').replace('NAME', 'app').replace('SALT', 'x').replace('import pf.Plan\n', 'import pf.Plan\nimport Packages\n').replace('plan = {\n', 'plan = {\n\texports: Packages.all,\n')
 
         def tools(**changes):
-            files = {'plan.roc': exported, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : List(Package)\n\tall = [{package("app", "lib")}, {package("lib")}]\n}}\n',
-                     'six.cache': json.dumps(offer | changes), 'app/text': 'app\n', 'lib/text': 'lib\n'}
+            said = offer | changes
+            prebuilt = f'\tprebuilt: At({{ from: "{said["from"]}", github: {said["github"]}, workflow: "{said["workflow"]}", ref: "{said["ref"]}" }}),\n'
+            files = {'plan.roc': exported.replace('plan = {\n', 'plan = {\n' + prebuilt), 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : List(Package)\n\tall = [{package("app", "lib")}, {package("lib")}]\n}}\n',
+                     'app/text': 'app\n', 'lib/text': 'lib\n'}
             for name, text in files.items():
                 (theirs / name).parent.mkdir(parents=True, exist_ok=True)
                 (theirs / name).write_text(text)
@@ -720,6 +722,8 @@ class Six(unittest.TestCase):
             return log
 
         self.cli('build', env=env)
+        # Only a plan that says where its results go can publish them.
+        self.assertIn('Give the plan a `prebuilt` first', self.cli('export', 'none', code=1, env=env))
         use(commits[0])
         # Without an answer, only what doesn't need the packages is built.
         log = refuses('github.com/acme/tools offers prebuilt results', 'signed by  github:acme/tools#7 at refs/heads/main', 'six trust github.com/acme/tools ')
@@ -774,6 +778,8 @@ class Six(unittest.TestCase):
         config = json.loads((theirs / 'more/blobs/sha256' / name(json.loads((theirs / 'more/blobs/sha256' / name(manifest)).read_text())['config']['digest'])).read_text())
         published = {action['key'] for action in config['actions']}
         self.assertEqual(len(published), 4)
+        # Whoever uploads the results checks where the plan meant them to go.
+        self.assertEqual(config['from'], offer['from'])
         self.assertEqual({path.name for path in (theirs / '.out/actions').iterdir()}, published)
         self.assertFalse(published & {path.name for path in (their_cache / 'actions').iterdir()})
         self.assertEqual(made(self.cli('build', env=by_them, cwd=theirs), 'app@1.0.0', theirs), original)
@@ -810,6 +816,10 @@ class Six(unittest.TestCase):
         fresh()
         use(commits[1], github=8)
         refuses('github.com/acme/tools changed who signs', 'acme/tools#8')
+        # An offer's texts reach the terminal and the user's settings.
+        fresh()
+        use(commits[1], ref='refs/heads/main now')
+        refuses('InvalidOffer', "A plan's `prebuilt` needs")
         # What was never published stops, unless this build may compile it.
         fresh()
         use(commits[1])
@@ -1870,8 +1880,9 @@ fi
         data = io.BytesIO()
         packed = 'Package.new({ name: "app", version: "1.0.0", build: |_| Build.task("//made", "package", Run({ toolchain: "node.lock", argv: ["/bin/true"], env: [], inputs: [Build.source("text", "text")], outputs: [Build.output("result", "result")] })) })'
         with tarfile.open(fileobj=data, mode='w:gz') as tar:
-            for name, text in {'text': '', 'plan.roc': self.exporting, 'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : List(Package)\n\tall = [{packed}]\n}}\n',
-                               'six.cache': '{"from":"ghcr.io/acme/tools/six","github":7,"workflow":"acme/six/.github/workflows/publish.yml","ref":"refs/heads/main"}'}.items():
+            prebuilt = 'prebuilt: At({ from: "ghcr.io/acme/tools/six", github: 7, workflow: "acme/six/.github/workflows/publish.yml", ref: "refs/heads/main" }), '
+            for name, text in {'text': '', 'plan.roc': self.exporting.replace('plan = { ', 'plan = { ' + prebuilt),
+                               'Packages.roc': f'import pf.Build\nimport pf.Package\n\nPackages := [].{{\n\tall : List(Package)\n\tall = [{packed}]\n}}\n'}.items():
                 info = tarfile.TarInfo(f'top/{name}')
                 info.size = len(text)
                 tar.addfile(info, io.BytesIO(text.encode()))

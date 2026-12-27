@@ -124,6 +124,8 @@ pub const Task = struct {
     /// `from` is then that project's archive, which may offer results. Only Six
     /// sets it.
     package: ?[]const u8 = null,
+    /// The prebuilt results that this project offers. Only Six sets it.
+    offer: ?prebuilt.Offer = null,
 
     /// Whether the action only runs a compiled plan. No publisher has its
     /// result, since its key covers the whole plan.
@@ -174,8 +176,12 @@ pub const Workspace = struct {
 
 /// A graph chosen by an action at build time. All its tasks run. They may
 /// depend on each other and on any task their chooser can see. `result` names
-/// one of those, unless nothing uses the graph's outputs.
-pub const Fragment = struct { tasks: []Task, result: ?[]const u8 };
+/// one of those, unless nothing uses the graph's outputs. A plan as a whole is
+/// one too, without a result.
+///
+/// `offer` is what the plan that wrote the graph says of its prebuilt results.
+/// It counts for the plan as a whole, and where a graph enters another project.
+pub const Fragment = struct { tasks: []Task, result: ?[]const u8, offer: ?prebuilt.Offer = null };
 /// Limits on chosen graphs, which could otherwise grow without end.
 const max_tasks = 16384;
 const max_depth = 64;
@@ -188,6 +194,8 @@ pub const Plan = struct {
     offsets: []u32,
     edges: []u32,
     digest: [32]u8,
+    /// Where `six export` publishes to.
+    offer: ?prebuilt.Offer = null,
 
     fn visit(self: *const Plan, states: []u8, order: *std.ArrayList(usize), allocator: std.mem.Allocator, i: usize) !void {
         if (states[i] == 1) return error.DependencyCycle;
@@ -1806,15 +1814,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     // has not said to trust its results.
     const republished = try std.fmt.allocPrint(allocator, ".out/actions/{s}", .{key});
     // A publisher's results fit each other, so they come before the user's own.
-    const publisher: prebuilt.Place = if (task.package == null or task.configures()) .compile else for (deps, results) |dep, built| {
-        const source = tasks[dep].fetch orelse continue;
-        if (!std.mem.eql(u8, source.url, task.from[0])) continue;
-        if (built.?.absent) {
-            try job.missing.append(allocator, dep);
-            return error.FilesNeeded;
-        }
-        break try job.prebuilt.place(io, log, source.url, built.?.path, task.host);
-    } else return error.DependencyNotBuilt;
+    const publisher: prebuilt.Place = if (task.offer == null or task.configures()) .compile else try job.prebuilt.place(io, log, task.from[0], task.offer.?, task.host);
     const work = try inCache(allocator, "work/{s}", .{key});
     const found = switch (publisher) {
         .ready => |ready| try prebuilt.obtain(io, allocator, log, ready.offer, ready.snapshot, &key, action.outputs, work),
@@ -2448,17 +2448,20 @@ fn runNative(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
 
 /// Validates a whole plan without running it: every dependency resolves, no
 /// cycle exists anywhere, and artifact inputs name declared producers' outputs.
-pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, tasks: []const Task) !Plan {
+pub fn analyze(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, tasks: []const Task, offer: ?prebuilt.Offer) !Plan {
+    if (offer) |offered| try offered.check(log);
     // Deterministic internal fingerprint, not a transport or an app-side encoder.
-    const data = try std.json.Stringify.valueAlloc(allocator, tasks, .{});
+    const data = try std.json.Stringify.valueAlloc(allocator, .{ tasks, offer }, .{});
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
     for (tasks, 0..) |task, i| {
+        if (task.package != null or task.offer != null) return error.InvalidTask;
         for (tasks[0..i]) |previous| {
             if (std.mem.eql(u8, previous.name, task.name)) return error.DuplicateTaskName;
         }
     }
-    const plan = try graphFromPlan(io, allocator, log, tasks, digest);
+    var plan = try graphFromPlan(io, allocator, log, tasks, digest);
+    plan.offer = offer;
     const states = try allocator.alloc(u8, tasks.len);
     @memset(states, 0);
     var order: std.ArrayList(usize) = .empty;
@@ -2558,7 +2561,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
             try log.writeAll("Six cannot set the host name that actions see here, as in Docker by default, so others could not rely on these results. Publish from another machine.\n");
             return error.HostNameNotFixed;
         }
-        try published.openBase(io, log, native);
+        try published.openBase(io, log, plan.offer, native);
     }
     while (try scheduler.next(graph.tasks.items)) |i| {
         if (graph.tasks.items[i].chooses) graph.expand(@intCast(i)) catch |err| try scheduler.fail(graph.tasks.items, i, err, &.{});
@@ -2585,7 +2588,7 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
         for (graph.tasks.items, scheduler.results[0..graph.tasks.items.len]) |task, result| {
             if (task.action != null and !task.chooses and result != null and std.mem.eql(u8, task.host, native)) try made.append(allocator, .{ .key = result.?.key, .name = task.name, .outputs = result.?.outputs });
         }
-        try prebuilt.write(io, allocator, dir, native, made.items);
+        try prebuilt.write(io, allocator, dir, plan.offer.?.from, native, made.items);
         try log.print("wrote the results of {d} actions to {s}\n", .{ made.items.len, dir });
     }
     var outcome = try scheduler.outcome(graph.tasks.items, plan.tasks.len, group);
@@ -2660,7 +2663,7 @@ pub fn list(allocator: std.mem.Allocator, out: *std.Io.Writer, plan: *const Plan
 const Graph = struct {
     const Scope = struct { names: std.StringHashMapUnmanaged(u32) = .empty, parent: ?*const Scope, depth: usize, origins: []const []const u8 = &.{}, project: ?*const Project = null };
     /// The other project that a scope belongs to.
-    const Project = struct { package: []const u8, url: []const u8, directory: []const u8, lock: []const u8 };
+    const Project = struct { package: []const u8, url: []const u8, directory: []const u8, lock: []const u8, offer: ?prebuilt.Offer };
     /// What the archive and the compiled plan are called in a project's scopes.
     const project_files = "//project:files";
     const project_plan = "//project:plan";
@@ -2695,10 +2698,12 @@ const Graph = struct {
         const path = try scheduler.results[chooser].?.find(self.a, "graph.json");
         const bytes = try std.Io.Dir.cwd().readFileAlloc(scheduler.io, path, self.a, .limited(16 * 1024 * 1024));
         var fragment = try std.json.parseFromSliceLeaky(Fragment, self.a, bytes, .{});
+        // Whose a task is decides whose prebuilt results stand in for it, so no graph says.
+        for (fragment.tasks) |chosen| if (chosen.package != null or chosen.offer != null) return error.InvalidTask;
 
         const enclosing = self.scopes.get(chooser).?;
         if (enclosing.depth == max_depth) return error.GraphTooDeep;
-        const outer = if (task.workspace) |workspace| try self.enter(chooser, workspace, enclosing) else enclosing;
+        const outer = if (task.workspace) |workspace| try self.enter(chooser, workspace, enclosing, fragment.offer) else enclosing;
         const scope = try self.a.create(Scope);
         // Another project gets the origins that the graph around it has.
         scope.* = .{ .parent = outer, .depth = enclosing.depth + 1, .origins = if (task.workspace == null) task.origins else enclosing.origins, .project = outer.project };
@@ -2763,8 +2768,9 @@ const Graph = struct {
 
     /// The names that another project's graph can see: its own archive and
     /// compiled plan, and what it may use. Nothing of the enclosing graphs is
-    /// among them.
-    fn enter(self: *Graph, chooser: u32, workspace: Workspace, enclosing: *const Scope) !*const Scope {
+    /// among them. `offer` is what the project's plan says of its prebuilt results.
+    fn enter(self: *Graph, chooser: u32, workspace: Workspace, enclosing: *const Scope, offer: ?prebuilt.Offer) !*const Scope {
+        if (offer) |offered| try offered.check(self.scheduler.log);
         const task = self.tasks.items[chooser];
         const scope = try self.a.create(Scope);
         scope.* = .{ .parent = null, .depth = enclosing.depth };
@@ -2782,6 +2788,7 @@ const Graph = struct {
             .url = archive.url,
             .directory = workspace.directory,
             .lock = try download.readLock(self.scheduler.io, self.a, try std.fs.path.join(self.a, &.{ self.scheduler.results[files].?.path, workspace.directory, download.lock_path })),
+            .offer = offer,
         };
         scope.project = project;
         return scope;
@@ -2841,6 +2848,7 @@ const Graph = struct {
         task.deps = deps.items;
         // What a nested project builds is its own.
         task.package = project.package;
+        task.offer = project.offer;
         const from = try self.a.alloc([]const u8, 1 + chosen.from.len);
         from[0] = project.url;
         @memcpy(from[1..], chosen.from);

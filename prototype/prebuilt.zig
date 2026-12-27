@@ -1,7 +1,7 @@
 //! Results that a repository publishes for its own packages, which others can
 //! download instead of compiling.
 //!
-//! A repository suggests its cache in `six.cache`. The user answers for this
+//! A repository suggests its cache in its plan's `prebuilt`. The user answers for this
 //! device, in their own settings. The cache is an OCI registry: a snapshot is one
 //! manifest for each commit and platform. The manifest names every file by its
 //! SHA-256, and GitHub attests the manifest's own.
@@ -21,8 +21,8 @@ const output_type = "application/vnd.six.output.v1.tar+gzip";
 const max_text = 64 * 1024 * 1024;
 const offers_path = ".out/offers";
 
-/// What `six.cache` holds.
-const Offer = struct {
+/// What a plan's `prebuilt` holds.
+pub const Offer = struct {
     /// A registry and a name there, such as `ghcr.io/acme/tools/six`.
     from: Str,
     /// The permanent number of the repository on GitHub.
@@ -33,13 +33,14 @@ const Offer = struct {
     ref: Str,
 
     /// These texts reach the terminal, URLs and the user's settings.
-    fn check(self: Offer) !void {
+    pub fn check(self: Offer, log: *std.Io.Writer) !void {
+        errdefer log.writeAll("A plan's `prebuilt` needs a registry and a name there in `from`, such as ghcr.io/acme/tools/six, and only letters, digits and ._-:/+ in its texts.\n") catch {};
         for ([_]Str{ self.from, self.workflow, self.ref }) |text| {
-            if (text.len == 0 or text.len > 512) return error.InvalidCacheFile;
-            for (text) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "._-:/+", c) == null) return error.InvalidCacheFile;
+            if (text.len == 0 or text.len > 512) return error.InvalidOffer;
+            for (text) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "._-:/+", c) == null) return error.InvalidOffer;
         }
-        const slash = std.mem.findScalar(u8, self.from, '/') orelse return error.InvalidCacheFile;
-        if (slash == 0 or std.mem.find(u8, self.from, "//") != null or std.mem.find(u8, self.from, "..") != null or std.mem.endsWith(u8, self.from, "/")) return error.InvalidCacheFile;
+        const slash = std.mem.findScalar(u8, self.from, '/') orelse return error.InvalidOffer;
+        if (slash == 0 or std.mem.find(u8, self.from, "//") != null or std.mem.find(u8, self.from, "..") != null or std.mem.endsWith(u8, self.from, "/")) return error.InvalidOffer;
     }
 
     fn signer(self: Offer, a: Allocator) !Str {
@@ -50,6 +51,9 @@ const Offer = struct {
 /// A record of the actions that a build ran.
 pub const Snapshot = struct {
     version: u32 = 1,
+    /// Where the plan meant these to go, as its `prebuilt` says. Whoever uploads
+    /// them checks that.
+    from: Str,
     platform: Str,
     actions: []const Action,
 
@@ -271,20 +275,21 @@ pub const Session = struct {
         self.arena.deinit();
     }
 
-    /// What to do about packages from the archive at `url`, unpacked at `tree`.
-    pub fn place(self: *Session, io: std.Io, log: *std.Io.Writer, url: Str, tree: Str, platform: Str) !Place {
+    /// What to do about packages from the archive at `url`, whose plan makes `offer`.
+    pub fn place(self: *Session, io: std.Io, log: *std.Io.Writer, url: Str, offer: Offer, platform: Str) !Place {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const a = self.arena.allocator();
-        if (self.places.get(url)) |known| return known;
-        const found = try self.look(io, a, log, url, tree, platform);
-        try self.places.put(a, try a.dupe(u8, url), found);
+        // An archive can hold several plans.
+        const key = try std.fmt.allocPrint(a, "{s} {s} {s}", .{ url, offer.from, try offer.signer(a) });
+        if (self.places.get(key)) |known| return known;
+        const found = try self.look(io, a, log, url, offer, platform);
+        try self.places.put(a, key, found);
         return found;
     }
 
-    fn look(self: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, url: Str, tree: Str, platform: Str) !Place {
+    fn look(self: *Session, io: std.Io, a: Allocator, log: *std.Io.Writer, url: Str, offer: Offer, platform: Str) !Place {
         const source = Source.parse(url) orelse return .compile;
-        const offer = try readOffer(io, a, log, try std.fs.path.join(a, &.{ tree, "six.cache" })) orelse return .compile;
         const repository = try std.fmt.allocPrint(a, "github.com/{s}", .{source.name});
         const signer = try offer.signer(a);
         const answers = answers: {
@@ -327,18 +332,11 @@ pub const Session = struct {
 
     /// Prepares to publish: finds the last results of this repository, so that
     /// the build reuses their exact bytes. Tools can write others the next time.
-    pub fn openBase(self: *Session, io: std.Io, log: *std.Io.Writer, platform: Str) !void {
+    pub fn openBase(self: *Session, io: std.Io, log: *std.Io.Writer, offered: ?Offer, platform: Str) !void {
         const a = self.arena.allocator();
-        const cwd = std.Io.Dir.cwd();
-        var up: Str = "";
-        const offer = while (true) {
-            if (try readOffer(io, a, log, try std.mem.concat(a, u8, &.{ up, "six.cache" }))) |found| break found;
-            if (cwd.access(io, try std.mem.concat(a, u8, &.{ up, ".git" }), .{})) |_| up = "" else |_| {
-                up = try std.mem.concat(a, u8, &.{ up, "../" });
-                if (up.len < 3 * 32) continue;
-            }
-            try log.writeAll("Add a six.cache to the repository first, which says where its results go and who signs them.\n");
-            return error.MissingCacheFile;
+        const offer = offered orelse {
+            try log.writeAll("Give the plan a `prebuilt` first, which says where its results go and who signs them.\n");
+            return error.MissingOffer;
         };
         const found = fetchSnapshot(io, a, log, offer, try std.fmt.allocPrint(a, "latest-{s}", .{platform}), .{
             .repository = null,
@@ -424,17 +422,6 @@ pub const Session = struct {
 fn packageName(task: Str) Str {
     const at = std.mem.findScalar(u8, task, '@') orelse return task;
     return task[if (std.mem.findScalarLast(u8, task[0..at], ':')) |i| i + 1 else 0..at];
-}
-
-fn readOffer(io: std.Io, a: Allocator, log: *std.Io.Writer, path: Str) !?Offer {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024)) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return err,
-    };
-    errdefer log.print("cannot use {s}\n", .{path}) catch {};
-    const offer = std.json.parseFromSliceLeaky(Offer, a, text, .{}) catch return error.InvalidCacheFile;
-    try offer.check();
-    return offer;
 }
 
 fn parseSnapshot(a: Allocator, text: Str) !Snapshot {
@@ -896,7 +883,7 @@ pub const Made = struct { key: Str, name: Str, outputs: []const engine.Stored };
 
 /// Writes a snapshot of what a build made to the new directory `dir`, as an OCI
 /// image layout. The same results always give the same digest.
-pub fn write(io: std.Io, a: Allocator, dir: Str, platform: Str, made: []Made) !void {
+pub fn write(io: std.Io, a: Allocator, dir: Str, from: Str, platform: Str, made: []Made) !void {
     if (made.len == 0) return error.NothingToPublish;
     const cwd = std.Io.Dir.cwd();
     const blobs = try std.fs.path.join(a, &.{ dir, "blobs", "sha256" });
@@ -929,7 +916,7 @@ pub fn write(io: std.Io, a: Allocator, dir: Str, platform: Str, made: []Made) !v
         }
         try actions.append(a, .{ .key = action.key, .name = action.name, .outputs = outputs });
     }
-    const config = try writeBlob(io, a, blobs, snapshot_type, try std.json.Stringify.valueAlloc(a, Snapshot{ .platform = platform, .actions = actions.items }, .{ .emit_null_optional_fields = false }));
+    const config = try writeBlob(io, a, blobs, snapshot_type, try std.json.Stringify.valueAlloc(a, Snapshot{ .from = from, .platform = platform, .actions = actions.items }, .{ .emit_null_optional_fields = false }));
     const Plain = struct { mediaType: Str, digest: Str, size: u64 };
     var layers: std.ArrayList(Plain) = .empty;
     for (packed_entries.values()) |layer| try layers.append(a, .{ .mediaType = layer.mediaType, .digest = layer.digest, .size = layer.size });

@@ -415,7 +415,7 @@ const wsl_configure =
 /// to `.out`, since a Roc file import can follow `..` or a link anywhere. Roc's
 /// cache is the workspace's own, so no repository can fill another's. Windows
 /// itself has no sandbox.
-fn configure(io: std.Io, allocator: std.mem.Allocator, target: engine.Target, log: *std.Io.Writer) ![]engine.Task {
+fn configure(io: std.Io, allocator: std.mem.Allocator, target: engine.Target, log: *std.Io.Writer) !engine.Fragment {
     const cwd = std.Io.Dir.cwd();
     // Configuring runs the platform's host code, so only Six's own platform may
     // take part.
@@ -478,7 +478,7 @@ fn configure(io: std.Io, allocator: std.mem.Allocator, target: engine.Target, lo
     }
     try forwardLog(io, allocator, log);
     const plan = try cwd.readFileAlloc(io, plan_path, allocator, .limited(max_plan_bytes));
-    return std.json.parseFromSliceLeaky([]engine.Task, allocator, plan, .{ .allocate = .alloc_always });
+    return std.json.parseFromSliceLeaky(engine.Fragment, allocator, plan, .{ .allocate = .alloc_always });
 }
 
 /// Configures and validates a replacement plan before swapping it in; a
@@ -489,9 +489,9 @@ fn replace(io: std.Io, gpa: std.mem.Allocator, scratch: std.mem.Allocator, state
     defer if (!keep) next.deinit();
     const allocator = next.allocator();
     const plan = blk: {
-        const tasks = configure(io, allocator, target, log) catch |err| break :blk err;
-        engine.unlock(io, allocator, tasks) catch |err| break :blk err;
-        break :blk engine.analyze(io, allocator, log, tasks);
+        const configured = configure(io, allocator, target, log) catch |err| break :blk err;
+        engine.unlock(io, allocator, configured.tasks) catch |err| break :blk err;
+        break :blk engine.analyze(io, allocator, log, configured.tasks, configured.offer);
     } catch |err| {
         state.rejected += 1;
         if (state.generation > 0)
