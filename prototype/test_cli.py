@@ -17,6 +17,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1020,12 +1021,13 @@ class Six(unittest.TestCase):
             plan : Plan
             plan = {
                 outputs: [
-                    layer("base", "mkdir bin lib etc; cp /bin/busybox bin; cp /lib/ld-musl-x86_64.so.1 lib; ln -s busybox bin/sh; ln -s busybox bin/cat; echo base >etc/name; echo base >etc/kept; ln -s name etc/alias"),
+                    layer("base", "mkdir bin lib etc; cp /bin/busybox bin; cp /lib/ld-musl-x86_64.so.1 lib; ln -s busybox bin/sh; ln -s busybox bin/cat; echo base >etc/name; echo base >etc/kept; ln -s name etc/alias; chmod 600 etc/kept; ln etc/kept etc/twin; chmod 700 etc"),
                     layer("top", "mkdir etc usr; echo top >etc/name; ln -s kept etc/alias; ln -s ../bin usr/bin; ln -s /etc/kept etc/far; echo x >etc/gone; mkdir etc/more; echo x >etc/more/x"),
                     layer("less", "mkdir etc; touch etc/.wh.gone etc/.wh.more etc/.wh.never"),
                     layer("through", "mkdir -p usr/bin; echo x >usr/bin/x"),
                     layer("scratch", "mkdir tmp; echo x >tmp/x"),
-                    sees("rooted", Build.inputs_as_root, [on("base"), on("top"), on("less")], "cat /etc/name /etc/kept /etc/alias /etc/far; echo mine >/etc/name; /usr/bin/cat /etc/name; busybox readlink /etc/alias; busybox ls -a /etc; busybox id -u; busybox stat -c %Y /etc/kept /bin/busybox"),
+                    sees("rooted", Build.inputs_as_root, [on("base"), on("top"), on("less")], "cat /etc/name /etc/kept /etc/alias /etc/far; echo mine >/etc/name; /usr/bin/cat /etc/name; busybox readlink /etc/alias; busybox ls -a /etc; busybox id -u; busybox stat -c %Y /etc/kept /bin/busybox; busybox stat -c %a /etc; busybox stat -c '%a %h' /etc/kept; busybox rm -r /usr; busybox mv /etc /cfg; cat /cfg/kept; busybox ls /"),
+                    sees("mounted", Build.inputs_as_root, [on("base"), on("top"), on("less"), Build.text("own", "etc/own")], "cat /etc/own /etc/name; test $(busybox stat -c %d /) = $(busybox stat -c %d /tmp/out) && echo copied || echo mounted"),
                     sees("beside", "node.lock", [Build.text("own", "dir/etc/own"), Build.overlay({ producer: "//top" }, "root", "dir")], "cat dir/etc/own dir/etc/name; busybox readlink dir/etc/alias"),
                     sees("linked", Build.inputs_as_root, [on("base"), on("top"), on("through")], "true"),
                     sees("taken", Build.inputs_as_root, [on("base"), on("scratch")], "true"),
@@ -1036,9 +1038,26 @@ class Six(unittest.TestCase):
             """))
         self.cli('build', 'rooted', cwd=repo)
         # A link can name a path of the root. A file `.wh.NAME` takes `NAME` away,
-        # the user is 0, and every file of a layer is as old as the others.
-        self.assertEqual((repo / 'result/rooted').read_text(), 'top\nbase\nbase\nbase\nmine\nkept\n.\n..\nalias\nfar\nkept\nname\n0\n0\n0\n')
+        # the user is 0, and every file of a layer is as old as the others. Each
+        # has the mode of a new one and one name, whatever its action left. The
+        # action can remove and move what the layers have.
+        self.assertEqual((repo / 'result/rooted').read_text(), 'top\nbase\nbase\nbase\nmine\nkept\n.\n..\nalias\nfar\nkept\nname\ntwin\n0\n0\n0\n755\n644 1\nbase\nbin\ncfg\ndev\nlib\nproc\ntmp\n')
         self.assertEqual(sorted(path.read_text() for path in (self.shared / 'store').glob('*/root/etc/name')), ['base\n', 'top\n'])
+        self.assertEqual({path.stat().st_mtime for path in (self.shared / 'store').glob('*/root')}, {0})
+        # The layers are mounted beneath what the action writes where a sandbox
+        # may have such a mount, and are copied where it may not.
+        probe = self.shared / 'probe'
+        for name in ['lower/kept', 'upper', 'work']:
+            (probe / name).mkdir(parents=True)
+        mounts = False
+        with contextlib.suppress(OSError):
+            os.mknod(probe / 'lower/gone', stat.S_IFCHR, 0)
+            mounts = subprocess.run(['bwrap', '--unshare-all', '--uid', '0', '--gid', '0', '--ro-bind', '/', '/', '--tmpfs', '/tmp', '--overlay-src', probe / 'lower', '--overlay', probe / 'upper', probe / 'work', '/tmp/root', 'rmdir', '/tmp/root/kept'], capture_output=True).returncode == 0
+        with contextlib.suppress(OSError):
+            (probe / 'work/work').chmod(0o700)
+        shutil.rmtree(probe)
+        self.cli('build', 'mounted', cwd=repo)
+        self.assertEqual((repo / 'result/mounted').read_text(), 'owntop\n' + ('mounted\n' if mounts else 'copied\n'))
         self.cli('build', 'beside', cwd=repo)
         self.assertEqual((repo / 'result/beside').read_text(), 'owntop\nkept\n')
         # No layer goes through an earlier one's link, or where Six or another

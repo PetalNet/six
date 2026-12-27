@@ -1342,8 +1342,13 @@ be in `proc`, `dev` or `tmp`, and Windows has no such actions. There, a `Build.o
 with the path `""` lays a `Build.tree` on the root itself. Several are the layers of a
 file system: each step of the example installs into its own tree, and the steps after
 it see them all in `/usr`. A file `.wh.NAME` in a layer removes `NAME` from the layers
-before it, as in an OCI image, which is how a step uninstalls a package. These actions
-run as the user 0, without its powers, since scripts that install a system expect it.
+before it, as in an OCI image, which is how a step uninstalls a package. Where
+bubblewrap can make an overlay mount, the layers are its lower directories and the
+action writes above them, so that none is copied. Six tries one such mount, and copies
+the layers into the root where the host refuses it, as a container often does. The
+action sees the same files either way. In a mount it cannot `rename` a directory that a
+layer has, which `mv` does by copying. These actions run as the user 0, without its
+powers, since scripts that install a system expect it.
 
 The same plan runs on ARM64 Linux, where `NAME.lock` means its ARM64 sibling
 `NAME-aarch64.lock`. Six carries siblings for `bootstrap.lock`, `node.lock` and
@@ -1616,7 +1621,10 @@ and `Output` records, which must state every field: `exclude`, `overlay`, and
 `tree`.
 
 Outputs must not contain symlinks, except in `Build.tree`. It keeps an output
-directory as the tool wrote it, including its links. Later actions key
+directory as the tool wrote it, including its links. In the store its
+directories have the mode 0755 and its files 0755 or 0644, each file has one
+name, and everything is as old as the Unix epoch, so that an action sees the
+same tree mounted as copied. Later actions key
 on the tree's digest and mount its entries read-only in place, so it does not
 count toward the 64 MiB limit. They can add entries beside them, such as
 `node_modules/.cache`. Six does not hash a stored tree again on later builds.

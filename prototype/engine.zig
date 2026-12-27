@@ -571,6 +571,212 @@ fn layTree(io: std.Io, a: std.mem.Allocator, host: []const u8, place: []const u8
 /// What the name of a file starts with if it stands for the removal of another.
 const whiteout = ".wh.";
 
+/// Gives a kept tree at `root` the modes and ages that `layTree` gives its
+/// copies, so that an action sees the same whether the tree is copied or
+/// mounted: directories 0755, files 0755 or 0644, no file under two names, and
+/// everything as old as the Unix epoch. The age of `root` itself is last, and
+/// says that the rest is done.
+fn settleTree(io: std.Io, a: std.mem.Allocator, root: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    const entries = try treeEntries(io, a, root);
+    const spare = try std.fmt.allocPrint(a, "{s}.link", .{root});
+    for (entries) |entry| {
+        const at = try std.fs.path.join(a, &.{ root, entry.path });
+        switch (entry.kind) {
+            .directory => try cwd.setFilePermissions(io, at, .fromMode(0o755), .{}),
+            .file => {
+                const mode: std.Io.File.Permissions = .fromMode(if (entry.executable) 0o755 else 0o644);
+                if ((try cwd.statFile(io, at, .{ .follow_symlinks = false })).nlink > 1) {
+                    try copyFile(io, at, spare, .{ .permissions = mode });
+                    try cwd.rename(spare, cwd, at, io);
+                }
+                try cwd.setFilePermissions(io, at, mode, .{});
+            },
+            else => {},
+        }
+    }
+    // After every rename, which makes a directory newer.
+    const epoch: std.Io.Dir.SetTimestampsOptions = .{ .follow_symlinks = false, .modify_timestamp = .{ .new = .zero } };
+    for (entries) |entry| try cwd.setTimestamps(io, try std.fs.path.join(a, &.{ root, entry.path }), epoch);
+    try cwd.setTimestamps(io, root, epoch);
+}
+
+/// Makes `path` a character device 0:0, which removes what a lower directory
+/// of an overlay mount has under that name. Linux 5.8 and later let any user.
+fn whiteOut(a: std.mem.Allocator, path: []const u8) !void {
+    const linux = std.os.linux;
+    if (linux.errno(linux.mknodat(linux.AT.FDCWD, try a.dupeSentinel(u8, path, 0), linux.S.IFCHR, 0)) != .SUCCESS) return error.WhiteoutFailed;
+}
+
+var mounts_layers: std.atomic.Value(enum(u8) { unknown, yes, no }) = .init(.unknown);
+
+/// Whether a sandbox may have an overlay mount that writes beneath `scratch`,
+/// and can remove a directory of a lower one there. bwrap has such mounts from
+/// 0.11 on. A container's system call filter or AppArmor profile can refuse
+/// them, the kernel does where `scratch` is itself in an overlay mount, and
+/// tmpfs cannot record that a lower directory is gone.
+fn mayMountLayers(io: std.Io, a: std.mem.Allocator, scratch: []const u8) bool {
+    if (mounts_layers.load(.monotonic) == .unknown) {
+        const works = probeLayers(io, a, scratch) catch false;
+        mounts_layers.store(if (works) .yes else .no, .monotonic);
+    }
+    return mounts_layers.load(.monotonic) == .yes;
+}
+
+fn probeLayers(io: std.Io, a: std.mem.Allocator, scratch: []const u8) !bool {
+    const cwd = std.Io.Dir.cwd();
+    const lower = try std.fmt.allocPrint(a, "{s}/probe-lower", .{scratch});
+    const upper = try std.fmt.allocPrint(a, "{s}/probe-upper", .{scratch});
+    const work = try std.fmt.allocPrint(a, "{s}/overlay", .{scratch});
+    defer {
+        dropMount(io, a, scratch);
+        cwd.deleteTree(io, lower) catch {};
+        cwd.deleteTree(io, upper) catch {};
+    }
+    try cwd.createDirPath(io, try std.fmt.allocPrint(a, "{s}/kept", .{lower}));
+    try cwd.createDirPath(io, upper);
+    try cwd.createDirPath(io, work);
+    try whiteOut(a, try std.fmt.allocPrint(a, "{s}/gone", .{lower}));
+    var child = try spawn(io, .{
+        .argv = &.{ "bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--overlay-src", lower, "--overlay", upper, work, "/tmp/root", "rmdir", "/tmp/root/kept" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const term = try child.wait(io);
+    return term == .exited and term.exited == 0;
+}
+
+/// Removes the work directory of an overlay mount beneath `scratch`. The
+/// kernel leaves a directory in it that nobody may enter.
+fn dropMount(io: std.Io, a: std.mem.Allocator, scratch: []const u8) void {
+    const cwd = std.Io.Dir.cwd();
+    const work = std.fmt.allocPrint(a, "{s}/overlay", .{scratch}) catch return;
+    cwd.setFilePermissions(io, std.fmt.allocPrint(a, "{s}/work", .{work}) catch return, .fromMode(0o700), .{}) catch {};
+    cwd.deleteTree(io, work) catch {};
+}
+
+/// An overlay mount takes its lower directories as one string of mount
+/// options, which is at most a page. bwrap names each in 18 bytes or fewer.
+const max_layers = 200;
+
+/// The directories that an overlay mount reads for the root of an action whose
+/// inputs are the root, lowest first: its layers as the store has them, so that
+/// none is copied. Null if a sandbox may have no such mount, or if the action
+/// would not see what `layTree` gives it, which then says what is wrong.
+/// `scratch` is the action's own, and gets a directory after each layer that
+/// removes files, to remove them from the mount, and one that holds copies of
+/// the lowest layers where there are more than a mount takes.
+fn mountLayers(io: std.Io, a: std.mem.Allocator, inputs: []const Input, trees: []const ?Tree, placed: []const bool, scratch: []const u8) !?[]const []const u8 {
+    const cwd = std.Io.Dir.cwd();
+    var last: ?usize = null;
+    for (inputs, trees, placed, 0..) |input, tree, file, i| {
+        if (!input.overlay or tree != null or file) continue;
+        if (input.path.len > 0 or !std.mem.startsWith(u8, input.digest.?, tree_pin)) return null;
+        last = i;
+    }
+    // Files of the workspace lie on the layers that come before them.
+    for (inputs[0 .. last orelse return null], trees[0..last.?]) |input, tree| {
+        if (input.overlay and tree != null and input.path.len == 0) return null;
+    }
+    if (!mayMountLayers(io, a, scratch)) return null;
+
+    const Lower = struct { path: []const u8, input: ?usize };
+    var lowers: std.ArrayList(Lower) = .empty;
+    var kinds: std.StringHashMapUnmanaged(std.Io.File.Kind) = .empty;
+    for (inputs[0 .. last.? + 1], trees[0 .. last.? + 1], placed[0 .. last.? + 1], 0..) |input, tree, file, i| {
+        if (!input.overlay or tree != null or file) continue;
+        const host = input.source.?;
+        if ((try statEntry(io, host)).mtime.nanoseconds != 0) {
+            // A tree that an earlier Six kept. No mount reads it yet.
+            const lock = try lockCache(io, a, "settle");
+            defer lock.close(io);
+            if ((try statEntry(io, host)).mtime.nanoseconds != 0) try settleTree(io, a, host);
+        }
+        const entries = try treeEntries(io, a, host);
+        var gone: std.StringHashMapUnmanaged(void) = .empty;
+        for (entries) |entry| {
+            const name = std.fs.path.basenamePosix(entry.path);
+            if (entry.kind != .file or name.len <= whiteout.len or !std.mem.startsWith(u8, name, whiteout)) continue;
+            try gone.put(a, try std.fs.path.join(a, &.{ std.fs.path.dirnamePosix(entry.path) orelse "", name[whiteout.len..] }), {});
+        }
+        for (entries) |entry| {
+            const name = std.fs.path.basenamePosix(entry.path);
+            const removes = entry.kind == .file and name.len > whiteout.len and std.mem.startsWith(u8, name, whiteout);
+            const path = if (removes) try std.fs.path.join(a, &.{ std.fs.path.dirnamePosix(entry.path) orelse "", name[whiteout.len..] }) else entry.path;
+            const joins = entry.kind == .directory;
+            inline for (.{ "proc", "dev", "tmp" }) |taken| {
+                if (std.mem.eql(u8, path, taken) or nested(taken, path)) return null;
+            }
+            for (inputs) |other| {
+                if (other.overlay) continue;
+                if (std.mem.eql(u8, other.path, path) or nested(other.path, path)) return null;
+                if (!joins and nested(path, other.path)) return null;
+            }
+            if (removes) {
+                if (kinds.get(path) == .directory) {
+                    var below: std.ArrayList([]const u8) = .empty;
+                    var it = kinds.keyIterator();
+                    while (it.next()) |key| if (nested(path, key.*)) try below.append(a, key.*);
+                    for (below.items) |key| _ = kinds.remove(key);
+                }
+                _ = kinds.remove(path);
+                continue;
+            }
+            // What the layer has stays, and `layTree` says in which order.
+            if (gone.contains(path)) return null;
+            if (kinds.get(path)) |present| if ((present == .directory) != joins) return null;
+            try kinds.put(a, path, entry.kind);
+        }
+        try lowers.append(a, .{ .path = host, .input = i });
+        if (gone.count() == 0) continue;
+        // Above the layer, so that its `.wh.NAME` is gone as well as `NAME`.
+        const removal = try std.fmt.allocPrint(a, "{s}/gone-{d}", .{ scratch, i });
+        const epoch: std.Io.Dir.SetTimestampsOptions = .{ .modify_timestamp = .{ .new = .zero } };
+        var it = gone.keyIterator();
+        while (it.next()) |key| {
+            const parent = std.fs.path.dirnamePosix(key.*) orelse "";
+            try cwd.createDirPath(io, try std.fs.path.join(a, &.{ removal, parent }));
+            whiteOut(a, try std.fs.path.join(a, &.{ removal, key.* })) catch return null;
+            whiteOut(a, try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ try std.fs.path.join(a, &.{ removal, parent }), whiteout, std.fs.path.basenamePosix(key.*) })) catch return null;
+        }
+        it = gone.keyIterator();
+        while (it.next()) |key| {
+            var parent = std.fs.path.dirnamePosix(key.*);
+            while (parent) |dir| : (parent = std.fs.path.dirnamePosix(dir)) try cwd.setTimestamps(io, try std.fs.path.join(a, &.{ removal, dir }), epoch);
+        }
+        try cwd.setTimestamps(io, removal, epoch);
+        try lowers.append(a, .{ .path = removal, .input = null });
+    }
+    // A file of the workspace takes the place of a layer's file or link. It
+    // cannot be where a layer has a directory, or go through a layer's link.
+    for (inputs, trees) |input, found| {
+        const tree = found orelse continue;
+        if (!input.overlay) continue;
+        for (tree.files) |file| {
+            const path = if (!tree.directory) input.path else if (input.path.len == 0) file.path else try std.fmt.allocPrint(a, "{s}/{s}", .{ input.path, file.path });
+            if (kinds.get(path) == .directory) return null;
+            var parent = std.fs.path.dirnamePosix(path);
+            while (parent) |dir| : (parent = std.fs.path.dirnamePosix(dir)) {
+                if (kinds.get(dir)) |present| if (present != .directory) return null;
+            }
+        }
+    }
+    var first: usize = 0;
+    if (lowers.items.len > max_layers) {
+        first = lowers.items.len - max_layers + 1;
+        while (first < lowers.items.len and lowers.items[first].input == null) first += 1;
+        const base = try std.fmt.allocPrint(a, "{s}/base", .{scratch});
+        for (lowers.items[0..first]) |lower| if (lower.input) |i| try layTree(io, a, lower.path, base, inputs, i, true);
+        try settleTree(io, a, base);
+        first -= 1;
+        lowers.items[first] = .{ .path = base, .input = null };
+    }
+    const paths = try a.alloc([]const u8, lowers.items.len - first);
+    for (paths, lowers.items[first..]) |*path, lower| path.* = lower.path;
+    return paths;
+}
+
 /// `placeTree` for a tree that WSL keeps unpacked at `from`: adds what the
 /// sandbox needs at `place` to the skeleton archive.
 fn placeArchived(a: std.mem.Allocator, command: *std.ArrayList([]const u8), skeleton: *std.Io.Writer, entries: []const TreeEntry, from: []const u8, place: []const u8, dest: []const u8, inner: []const []const u8, mounted: *std.ArrayList([]const u8)) !void {
@@ -966,6 +1172,7 @@ fn hashTree(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ![64]u8 
 fn stageTree(io: std.Io, allocator: std.mem.Allocator, built: []const u8, root: []const u8) ![64]u8 {
     const cwd = std.Io.Dir.cwd();
     const digest = try hashTree(io, allocator, built);
+    if (!windows) try settleTree(io, allocator, built);
     try cwd.createDirPath(io, std.fs.path.dirname(root).?);
     try cwd.rename(built, cwd, root, io);
     if (windows) {
@@ -2039,9 +2246,11 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
     if (windows or mayNameHost(io)) try command.appendSlice(allocator, &.{ "--hostname", "localhost" });
     // Never reopen an editor's live path after hashing it.
     const snapshots = try std.fmt.allocPrint(allocator, "{s}.inputs", .{work});
+    if (!windows) dropMount(io, allocator, snapshots);
     try cwd.deleteTree(io, snapshots);
     try cwd.createDirPath(io, snapshots);
     defer cwd.deleteTree(io, snapshots) catch {};
+    defer if (!windows) dropMount(io, allocator, snapshots);
     // Links and scripts outside copied trees live in one
     // directory bound as /tmp/work: bwrap takes at most 9000 arguments,
     // fewer than a large layout's links would need one by one. On Windows,
@@ -2082,7 +2291,15 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             try materialize(io, place, input);
         }
     }
-    if (rooted) try command.appendSlice(allocator, &.{ "--bind", skeleton, "/" });
+    // The root is the skeleton, which the action writes. Its layers are mounted
+    // beneath it where they can be, and are copied into it where they cannot.
+    const lowers: ?[]const []const u8 = if (windows or !rooted) null else try mountLayers(io, allocator, action.inputs, trees, placed, snapshots);
+    if (lowers) |layers| {
+        for (layers) |layer| try command.appendSlice(allocator, &.{ "--overlay-src", layer });
+        const scratch = try std.fmt.allocPrint(allocator, "{s}/overlay", .{snapshots});
+        try cwd.createDirPath(io, scratch);
+        try command.appendSlice(allocator, &.{ "--overlay", skeleton, scratch, "/" });
+    } else if (rooted) try command.appendSlice(allocator, &.{ "--bind", skeleton, "/" });
     try command.appendSlice(allocator, &.{ "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp" });
     if (!rooted) try command.appendSlice(allocator, &.{ "--bind", if (windows) try std.fmt.allocPrint(allocator, "{s}/work", .{skeleton}) else skeleton, "/tmp/work" });
     // Mount outer directories before the inputs inside them.
@@ -2111,7 +2328,7 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
         const tree = entry orelse {
             const pinned = input.source.?;
             if (input.overlay) {
-                try layTree(io, allocator, pinned, try hostPlace(allocator, action.inputs, trees, snapshots, input.path), action.inputs, i, rooted);
+                if (lowers == null) try layTree(io, allocator, pinned, try hostPlace(allocator, action.inputs, trees, snapshots, input.path), action.inputs, i, rooted);
                 continue;
             }
             const bound = try bindPath(allocator, pinned);

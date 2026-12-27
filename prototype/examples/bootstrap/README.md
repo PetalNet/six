@@ -178,15 +178,20 @@ Six's core has eight changes for this plan.
   as live-bootstrap does in bubblewrap. Other actions are the user 1000. The sandbox
   has no other user, so `tar` needs `--no-same-owner` there, which live-bootstrap's
   scripts pass.
+- **Layers are mounted where the host can mount them.** By GCC 10.5.0 there are
+  150 layers, with 1.3 GB in 42,000 files, and a copy of each takes 54 seconds
+  before an action that compiles one file. Where bubblewrap can make an overlay
+  mount, which it has from 0.11 on, the store's trees are its lower directories
+  and the action writes above them, so nothing is copied. Over 101 layers of 860
+  MiB in 30,000 files, an action that lists the root takes 0.4 seconds mounted and
+  3.0 seconds copied on a machine that can do both. Six tries one such mount
+  and copies the layers where it fails. It fails with `Permission denied` on the
+  machine that built this, where bubblewrap runs inside a container, so these
+  builds copied. A kept tree has the same modes and ages in the store as a copy of
+  it, so that an action sees the same files either way.
 
 The rest are limits that the plan works around.
 
-- **Six copies every layer for every action.** The first 15 layers are 15 MB in 570
-  files, which costs little. By GCC 10.5.0 there are 150, with 1.3 GB in 42,000
-  files, and Six takes 54 seconds to lay them before an action that compiles one
-  file. An overlay mount would share them, which bubblewrap has from 0.11 on.
-  Its own fails with `Permission denied` on the machine that built this, where
-  bubblewrap runs inside a container.
 - **A layer cannot go through a link of an earlier layer.** After `/usr/sbin` leads
   to `bin`, util-linux packs its programs in `usr/sbin`, and its layer failed with
   `OverlappingInputPath`, where live-bootstrap's `tar` follows the link. So each
