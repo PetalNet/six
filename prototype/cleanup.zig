@@ -143,8 +143,10 @@ const Cleanup = struct {
         // What `--remote` left here for other machines: copies of Six, and of
         // workspaces.
         try self.others("remote", "/lock");
-        // What builds that died left. A Six from before the lock may still use these.
-        for ([_]Str{ "work", "locks" }) |name| try self.others(name, "");
+        // What builds that died left. A build holds the cache, so none runs now.
+        for ([_]Str{ "work", "locks" }) |name| for (try self.names(name)) |entry| {
+            try self.toss(try engine.inCache(self.a, "{s}/{s}", .{ name, entry.name }));
+        };
         std.mem.sort(*Item, self.items.items, {}, Item.older);
         for (self.items.items) |item| {
             if (item.entry) |entry| if (linked.contains(entry)) continue;

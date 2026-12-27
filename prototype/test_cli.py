@@ -2283,8 +2283,9 @@ fi
             os.utime(self.shared / place / 'dead', (0, 0))
         build('kept', '--no-link')
         self.assertFalse((self.shared / 'trash').exists())
-        for place in ('work', 'incremental'):
-            self.assertEqual([path.name for path in (self.shared / place).iterdir()], ['live'])
+        # No build runs during a cleanup, so its scratch space is a dead build's.
+        self.assertEqual(list((self.shared / 'work').iterdir()), [])
+        self.assertEqual([path.name for path in (self.shared / 'incremental').iterdir()], ['live'])
         self.assertEqual((self.work / 'result/three').read_text(), 'three\n')
         self.assertIn('0 run', build('pair', '--no-link'))
         age(400)

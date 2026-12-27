@@ -1537,7 +1537,8 @@ Six cleans up its cache by itself, at the end of a build and at most once a day.
 deletes each output, download, toolchain, tool's state and copy of a remote workspace that
 no build has used for 30 days, and says how much space that freed. A build uses whatever
 it finds in the cache, even if it runs nothing. Whatever a `result` link leads to stays,
-however old it is, until you delete the link.
+however old it is, until you delete the link. A cleanup also deletes the scratch space and
+lock files of builds that died.
 
 If the disk has less than 5 GiB free, or a twentieth of a small disk, any build also
 deletes what was used least recently until twice that is free. It keeps what builds used
