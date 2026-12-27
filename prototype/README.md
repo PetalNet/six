@@ -1519,6 +1519,11 @@ outputs that the action made. Actions that make the same output share one copy. 
 collection publishes nothing. If an output is missing from the store, the action that made
 it runs again.
 
+The syncs keep a loss of power from leaving a record of outputs that the disk never got.
+Each one waits for the disk, which is slow while a toolchain installs or a compiler writes.
+A CI server's machine is thrown away after its job, so if `CI` is set to anything but
+`false`, Six does not sync.
+
 Any number of builds can use the store at once. Six holds a file lock for each action that
 it runs, so a second build that needs the same action waits and takes the result. The
 first result for a key stays. Scratch space is in the cache too, so your repositories can

@@ -833,9 +833,7 @@ fn variable(env: std.process.Environ, a: std.mem.Allocator, comptime name: []con
 /// earlier builds, so it is only for a person's own: not in CI, whose services set
 /// `CI`, nor where a cache server passes results on.
 fn mayResume(env: std.process.Environ) bool {
-    if (windows or prebuilt.server.len > 0) return false;
-    const ci = env.getPosix("CI") orelse "";
-    return ci.len == 0 or std.mem.eql(u8, ci, "false");
+    return !windows and prebuilt.server.len == 0 and !engine.inCi(env);
 }
 
 /// Whether to draw a build as it runs. Windows consoles rarely show UTF-8.

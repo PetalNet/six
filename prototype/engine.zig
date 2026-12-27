@@ -840,7 +840,7 @@ pub const Tree = struct {
 };
 
 fn syncDir(io: std.Io, path: []const u8) !void {
-    if (windows) return;
+    if (windows or !lasting) return;
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     if (std.os.linux.errno(std.os.linux.fsync(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
@@ -967,9 +967,10 @@ fn stageTree(io: std.Io, allocator: std.mem.Allocator, built: []const u8, root: 
     if (windows) {
         const archive = try cwd.openFile(io, root, .{ .mode = .read_write });
         defer archive.close(io);
-        try archive.sync(io);
+        if (lasting) try archive.sync(io);
         return digest;
     }
+    if (!lasting) return digest;
     const dir = try cwd.openDir(io, root, .{ .iterate = true });
     defer dir.close(io);
     if (std.os.linux.errno(std.os.linux.syncfs(dir.handle)) != .SUCCESS) return error.DirectorySyncFailed;
@@ -996,6 +997,7 @@ fn stageCopy(io: std.Io, allocator: std.mem.Allocator, built: []const u8, stage:
         hashBytes(hash, entry.path);
         hashBytes(hash, if (entry.executable) "x" else "-");
         try hashContents(io, hash, file, 0, (try file.stat(io)).size, &buffer);
+        if (!lasting) continue;
         try file.sync(io);
         var parent = std.fs.path.dirname(staged).?;
         while (parent.len >= stage.len) : (parent = std.fs.path.dirname(parent).?) {
@@ -1055,7 +1057,7 @@ fn writeReceipt(io: std.Io, allocator: std.mem.Allocator, receipt: []const u8, s
     var staged = try cwd.createFileAtomic(io, receipt, .{ .replace = true });
     defer staged.deinit(io);
     try staged.file.writeStreamingAll(io, try std.json.Stringify.valueAlloc(allocator, stored, .{}));
-    try staged.file.sync(io);
+    if (lasting) try staged.file.sync(io);
     try staged.replace(io);
     try syncDir(io, receipts);
 }
@@ -1163,6 +1165,16 @@ pub fn lockHostFile(io: std.Io, allocator: std.mem.Allocator, lock: []const u8) 
 /// - `lock` is for cleanups, which cleanup.zig explains with `cleaned` and `trash`.
 var cache: []const u8 = "";
 
+/// Whether what Six keeps must survive a loss of power, which means waiting for
+/// the disk after each file. A machine in CI is thrown away instead.
+var lasting = true;
+
+/// Whether this is a CI server's machine, which sets `CI` to anything but `false`.
+pub fn inCi(env: std.process.Environ) bool {
+    const ci = env.getPosix("CI") orelse "";
+    return ci.len > 0 and !std.mem.eql(u8, ci, "false");
+}
+
 /// A path in Six's user cache.
 pub fn inCache(a: std.mem.Allocator, comptime format: []const u8, args: anytype) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}/" ++ format, .{cache} ++ args);
@@ -1196,6 +1208,7 @@ pub fn openCache(io: std.Io, a: std.mem.Allocator, env: std.process.Environ) !vo
             // A relative one would lie in the workspace.
             if (!std.fs.path.isAbsolute(base)) return error.RelativeCacheDirectory;
             cache = try std.fs.path.join(a, &.{ base, name[1], "six" });
+            lasting = !inCi(env);
             try std.Io.Dir.cwd().createDirPath(io, cache);
             if (!windows) _ = std.os.linux.syscall1(.umask, 0o022);
             return;
