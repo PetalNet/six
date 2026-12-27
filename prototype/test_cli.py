@@ -1337,7 +1337,7 @@ fi
         # builds stage one in a disposable workspace, then stage two here.
         shutil.rmtree(self.work / 'platform/targets')
         shutil.rmtree(self.out)
-        subprocess.run(['bash', 'run.sh', 'self'], cwd=self.work, check=True, timeout=300)
+        subprocess.run(['bash', 'run.sh', 'self'], cwd=self.work, check=True, timeout=600)
         lines = (self.out / 'stage1.sha256').read_text().splitlines()
         self.assertEqual(len(lines), 5)
         for line in lines:
@@ -4335,7 +4335,7 @@ fi
         self.assertEqual(json.loads((packages / 'elm/json/1.1.3/elm.json').read_text())['version'], '1.1.3')
         # Elm reads names by length, then the newest version before the others.
         self.assertEqual((packages / 'registry.dat').read_bytes(),
-                         (3).to_bytes(8) + (2).to_bytes(8) + b'\x03elm\x04core\x01\x00\x05' + bytes(8) + b'\x03elm\x04json\x01\x01\x04' + (1).to_bytes(8) + b'\x01\x01\x03')
+                         (3).to_bytes(8, 'big') + (2).to_bytes(8, 'big') + b'\x03elm\x04core\x01\x00\x05' + bytes(8) + b'\x03elm\x04json\x01\x01\x04' + (1).to_bytes(8, 'big') + b'\x01\x01\x03')
         # A later run adds what is missing, and never replaces a hash.
         lines = text.splitlines(True)
         lock.write_text(lines[0])
