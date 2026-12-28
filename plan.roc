@@ -17,7 +17,7 @@ run! = |arch| {
 	zig = Build.input("zig", "source", "sdk")
 	roc = Build.input("roc", "source/roc", "roc")
 	runtime = [Build.source!("runtime/main.roc"), Build.source!("runtime/Kernel.roc"), Build.source!("runtime/Build.roc")]
-	sources = [Build.source!("platform.zig")]
+	sources = [Build.source!("platform.zig"), Build.source!("cache.zig")]
 	Build.run!("worker", ["./sdk/zig", "build-exe", "platform.zig", "-mcpu=baseline", "-O", "ReleaseSafe", "-fstrip", "-femit-bin=/tmp/out/worker"], sources.append(zig), "worker")
 	Build.run!("abi", ["./roc", "glue", "ZigGlue.roc", "/tmp/out", "runtime/main.roc"], runtime.concat([roc, Build.input("glue", "source", "ZigGlue.roc")]), "roc_platform_abi.zig")
 	host = sources.concat([zig, Build.source!("host.zig"), Build.source!("session.zig"), Build.input("abi", "roc_platform_abi.zig", ".six/roc_platform_abi.zig")])

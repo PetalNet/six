@@ -328,7 +328,13 @@ fn start(s: *Session, id: usize) !void {
     try s.jobs.ensureUnusedCapacity(s.alloc, 1);
     const args = [_]Str{ s.worker, try s.cache("store"), file, "--copy-root" };
     const argc: usize = if (std.c.getenv("SIX_COPY_ROOT") != null) 4 else 3;
-    const child = try std.process.spawn(s.io, .{ .argv = args[0..argc], .stdout = .pipe, .stdin = .ignore });
+    var env = std.process.Environ.Map.init(s.alloc);
+    if (req == .run) {
+        inline for (.{ "SIX_CACHE", "SIX_CACHE_PUBLIC_KEY", "SIX_CACHE_SIGNING_KEY" }) |key| {
+            if (std.c.getenv(key)) |value| try env.put(key, std.mem.span(value));
+        }
+    }
+    const child = try std.process.spawn(s.io, .{ .argv = args[0..argc], .stdout = .pipe, .stdin = .ignore, .environ_map = &env });
     s.jobs.appendAssumeCapacity(.{ .id = id, .child = child, .output = if (req == .run) try s.alloc.dupe(u8, req.run.output) else "source" });
 }
 
@@ -356,6 +362,7 @@ fn wait(s: *Session) !Str {
 pub fn call(s: *Session, message: Str) !Str {
     var parts = std.mem.splitScalar(u8, message, '\t');
     const op = parts.next().?;
+    if (eql(u8, op, "cache")) try @import("cache.zig").serve(s.io, s.alloc, std.mem.span(std.c.getenv("SIX_CACHE") orelse return error.MissingCacheDirectory));
     if (eql(u8, op, "restore")) return s.restore(eql(u8, parts.rest(), "build"));
     if (eql(u8, op, "update-header")) try s.updateHeader();
     if (eql(u8, op, "compile")) try s.compilePlan();

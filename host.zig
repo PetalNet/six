@@ -34,7 +34,7 @@ export fn roc_call(request: abi.RocStr) abi.RocStr {
 }
 fn entry(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
     if (argc != 2) {
-        std.debug.print("usage: six build|lock|update\n", .{});
+        std.debug.print("usage: six build|lock|update|cache\n", .{});
         return 2;
     }
     const arg = std.mem.span(argv[1]);

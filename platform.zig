@@ -5,8 +5,9 @@ const Str = []const u8;
 const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
+const Cache = @import("cache.zig").Client;
 
-const Format = enum { @"tar.gz", @"tar.xz", @"tar.zst", file };
+const Format = enum { @"tar.gz", @"tar.xz", @"tar.zst", file, tar };
 pub const Request = union(enum) {
     fetch: struct { url: Str, sha256: Str, strip: u8 = 0, format: Format = .@"tar.gz" },
     text: struct { path: ?Str = null, bytes: Str = "", executable: bool = false },
@@ -46,7 +47,8 @@ fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8, format: Format) !void {
     const alloc = std.heap.page_allocator;
     const buffer = try alloc.alloc(u8, if (format == .@"tar.zst") std.compress.zstd.default_window_len + std.compress.zstd.block_size_max else 0);
     defer alloc.free(buffer);
-    const input = switch (format) {
+    const input: *Io.Reader = switch (format) {
+        .tar => &compressed,
         .@"tar.gz" => blk: {
             gzip = std.compress.flate.Decompress.init(&compressed, .gzip, &window);
             break :blk &gzip.reader;
@@ -238,6 +240,7 @@ const Store = struct {
     alloc: Allocator,
     dir: Dir,
     copy_root: bool = false,
+    cache: ?Cache = null,
 
     fn download(s: Store, req: Request, dest: Dir) !void {
         const f = req.fetch;
@@ -358,12 +361,21 @@ const Store = struct {
         const tmp = try dir.createDirPathOpen(io, stage, .{});
         defer clean(io, dir, stage) catch {};
         defer tmp.close(io);
-        const dest = try tmp.createDirPathOpen(io, "result", .{});
+        const dest = try tmp.createDirPathOpen(io, "result", .{ .open_options = .{ .iterate = true } });
         defer dest.close(io);
         switch (req) {
             .fetch => try s.download(req, dest),
             .text => |t| try dest.writeFile(io, .{ .sub_path = "source", .data = t.bytes, .flags = .{ .permissions = .fromMode(if (t.executable) 0o755 else 0o644) } }),
-            .run => try s.run(req, tmp, dest),
+            .run => {
+                const hit = if (s.cache) |cache| cache.get(key) catch null else null;
+                if (hit) |bytes| {
+                    try unpack(io, dest, bytes, 0, .tar);
+                    try normalizeDirs(io, s.alloc, dest);
+                } else {
+                    try s.run(req, tmp, dest);
+                    if (s.cache) |cache| cache.put(key, dest) catch |err| std.debug.print("cache upload: {s}\n", .{@errorName(err)});
+                }
+            },
         }
         try dest.setTimestamps(io, if (req == .run) req.run.output else "source", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
         try tmp.rename("result", dir, &key, io);
@@ -493,7 +505,13 @@ pub fn main(init: std.process.Init) !void {
         .{ .text = .{ .bytes = data[1..], .executable = data[0] == 1 } }
     else
         try std.json.parseFromSliceLeaky(Request, alloc, data, .{});
-    const store: Store = .{ .dir = dir, .io = init.io, .alloc = alloc, .copy_root = copy or init.environ_map.get("SIX_COPY_ROOT") != null };
+    const store: Store = .{
+        .dir = dir,
+        .io = init.io,
+        .alloc = alloc,
+        .copy_root = copy or init.environ_map.get("SIX_COPY_ROOT") != null,
+        .cache = if (req == .run) try Cache.init(init.io, alloc, init.environ_map) else null,
+    };
     const key = try store.execute(req);
     try Io.File.stdout().writeStreamingAll(init.io, &key);
 }

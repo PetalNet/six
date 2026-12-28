@@ -6,6 +6,10 @@ import Lock
 
 run! : Str => I32
 run! = |command| {
+	if command == "cache" {
+		_ = Kernel.call!("cache")
+		return 0
+	}
 	if command != "build" and command != "lock" and command != "update" {
 		return 2
 	}

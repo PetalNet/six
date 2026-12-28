@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as temp:
@@ -70,3 +71,40 @@ run! = |_| {
         result = subprocess.run(command, cwd=project, env=env, check=True, capture_output=True)
         assert b'unchanged' in result.stderr
     assert keys[0] == keys[1]
+
+    cache = project / 'cache'
+    env = dict(os.environ, SIX_CACHE=str(cache), SIX_COPY_ROOT='1')
+    # Public test vector from RFC 8032, section 7.1.
+    test_seed = project / 'test-seed'
+    test_seed.write_bytes(bytes.fromhex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60'))
+    env['SIX_CACHE_PUBLIC_KEY'] = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
+
+    def fresh(name, tools):
+        home = project / name
+        subprocess.run(['strace', '-qq', '-f', '-e', 'execve', '-o', 'trace', *command],
+                       cwd=project, env=dict(env, HOME=str(home)), check=True, timeout=20)
+        assert (project / 'trace').read_text().count('execve("/bin/check"') == tools
+        store, = home.glob('.cache/six-0.2/*/store')
+        assert (store / keys[0][0] / 'usr/bin/result').read_bytes() == b'result'
+        assert (store / keys[0][1] / 'message').read_bytes() == b'read only\n'
+
+    server = subprocess.Popen([root / '.six/six', 'cache'], cwd=project, env=env)
+    try:
+        deadline = time.monotonic() + 5
+        while not (cache / 'socket').is_socket():
+            assert server.poll() is None and time.monotonic() < deadline
+            time.sleep(0.01)
+        env['SIX_CACHE_SIGNING_KEY'] = str(test_seed)
+        fresh('publish', 2)
+        del env['SIX_CACHE_SIGNING_KEY']
+        assert {p.name for p in cache.iterdir() if len(p.name) == 64} == set(keys[0])
+        fresh('reuse', 0)
+        tree, message = (cache / key for key in keys[0])
+        tree.write_bytes(message.read_bytes())
+        fresh('substituted', 1)
+        message.write_bytes(message.read_bytes()[:-1])
+        fresh('damaged', 2)
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
+    fresh('offline', 2)
