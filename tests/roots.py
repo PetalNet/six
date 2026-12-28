@@ -42,6 +42,7 @@ run! = |_| {
 }
 '''.replace('PLATFORM', platform))
     subprocess.run(['roc', 'build', 'plan.roc', '--output=plan'], cwd=project, check=True)
+    (project / 'plan.roc').unlink()
     keys = []
     for mode in ('auto', 'copy'):
         home = project / mode

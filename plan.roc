@@ -22,9 +22,10 @@ run! = |arch| {
 	Build.run!("abi", ["./roc", "glue", "ZigGlue.roc", "/tmp/out", "runtime/main.roc"], runtime.concat([roc, Build.input("glue", "source", "ZigGlue.roc")]), "roc_platform_abi.zig")
 	host = sources.concat([zig, Build.source!("host.zig"), Build.source!("session.zig"), Build.input("abi", "roc_platform_abi.zig", ".six/roc_platform_abi.zig")])
 	Build.run!("object", ["./sdk/zig", "build-obj", "host.zig", "-target", "${arch}-linux-musl", "-mcpu=baseline", "-O", "ReleaseSafe", "-fstrip", "-fPIC", "-fcompiler-rt", "-lc", "-femit-bin=/tmp/out/host.o"], host, "host.o")
-	Build.run!("archive", ["./sdk/zig", "ar", "rcsD", "/tmp/out/libhost.a", ".six/host.o"], [zig, Build.input("object", "host.o", ".six/host.o")], "libhost.a")
+	object = if arch == "aarch64" ".six/arm.o" else ".six/host.o"
+	Build.run!("archive", ["./sdk/zig", "ar", "rcsD", "/tmp/out/libhost.a", object], [zig, Build.input("object", "host.o", object)], "libhost.a")
 	linker = ["rcrt1.o", "libc.a", "libzigc.a"].map(|file| Build.input("linker", "source/targets/${target}/${file}", "runtime/targets/${target}/${file}"))
-	driver = [roc, Build.source!("driver/main.roc"), Build.source!("driver/Scheduler.roc"), Build.input("archive", "libhost.a", "runtime/targets/${target}/libhost.a")]
+	driver = [roc, Build.source!("driver/main.roc"), Build.source!("driver/Scheduler.roc"), Build.source!("driver/Lock.roc"), Build.input("archive", "libhost.a", "runtime/targets/${target}/libhost.a")]
 	Build.run!("six", ["./roc", "build", "driver/main.roc", "--opt=speed", "--output=/tmp/out/six"], driver.concat(runtime).concat(linker), "six")
 	Build.finish!({})
 }

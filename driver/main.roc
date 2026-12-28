@@ -2,19 +2,31 @@ app [run!] { pf: platform "../runtime/main.roc", roc: "0.1.0" }
 
 import pf.Kernel
 import Scheduler
+import Lock
 
 run! : Str => I32
 run! = |command| {
-	if command != "build" {
+	if command != "build" and command != "lock" and command != "update" {
 		return 2
 	}
-	if Kernel.call!("restore") == "hit" {
+	if Kernel.call!("restore\t${command}") == "hit" {
 		return 0
+	}
+	_ = Kernel.call!("compile")
+	lock = Kernel.call!("read-lock")
+	if !Lock.valid(lock) {
+		_ = Kernel.call!("invalid-lock")
+		return 1
+	}
+	if command != "build" {
+		return Lock.write!(command, lock)
 	}
 	var $nodes = []
 	var $query = Kernel.call!("plan")
 	while $query != "done" {
-		graph = if $query.starts_with("\t") {
+		graph = if $query.starts_with("@package\t") or $query.starts_with("@scan\t") {
+			Lock.graph!(lock, $query)
+		} else if $query.starts_with("\t") {
 			$query.drop_prefix("\t")
 		} else {
 			key = Kernel.call!("identify\t${$query}")

@@ -406,11 +406,66 @@ fn actionKey(s: Store, req: Request) ![64]u8 {
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
+fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, refs: bool) !void {
+    if (std.mem.countScalar(u8, repo, '/') != 1) return error.InvalidPackage;
+    for ([_]Str{ repo, selector }) |part| {
+        try relative(part);
+        for (part) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "./_-", c) == null) return error.InvalidPackage;
+    }
+    var client: std.http.Client = .{ .io = io, .allocator = alloc };
+    defer client.deinit();
+    var buf = Io.Writer.fixed(try std.heap.page_allocator.alloc(u8, 512 << 20));
+    defer std.heap.page_allocator.free(buf.buffer);
+    if (refs) {
+        // Git's v0 advertisement lists all branches and tags in one request.
+        const api = try std.fmt.allocPrint(alloc, "https://github.com/{s}.git/info/refs?service=git-upload-pack", .{repo});
+        const response = try client.fetch(.{ .location = .{ .url = api }, .response_writer = &buf, .redirect_behavior = .not_allowed });
+        if (response.status == .forbidden or response.status == .too_many_requests) return error.GitHubRateLimited;
+        if (response.status != .ok) return error.RefsUnavailable;
+        var packets: Str = buf.buffered();
+        var rows: std.ArrayList(u8) = .empty;
+        while (packets.len >= 4) {
+            const n = try std.fmt.parseInt(u16, packets[0..4], 16);
+            if (n == 0) {
+                packets = packets[4..];
+                continue;
+            }
+            if (n < 5 or n > packets.len) return error.InvalidRefs;
+            const row = std.mem.sliceTo(packets[4..n], 0);
+            packets = packets[n..];
+            if (std.mem.startsWith(u8, row, "# service=")) continue;
+            if (row.len < 42 or row[40] != ' ') return error.InvalidRefs;
+            for (row[0..40]) |c| if (!std.ascii.isHex(c)) return error.InvalidRevision;
+            const ref = std.mem.trimEnd(u8, row[41..], "\n");
+            if (!std.mem.startsWith(u8, ref, "refs/heads/") and !std.mem.startsWith(u8, ref, "refs/tags/") and !eql(u8, ref, "HEAD")) continue;
+            if (std.mem.indexOfAny(u8, ref, "\t\r\n") != null or !std.unicode.utf8ValidateSlice(ref)) continue;
+            try rows.print(alloc, "{s}\t{s}\n", .{ ref, row[0..40] });
+        }
+        if (packets.len != 0) return error.InvalidRefs;
+        return Io.File.stdout().writeStreamingAll(io, rows.items);
+    }
+    if (selector.len != 40) return error.InvalidRevision;
+    for (selector) |c| if (!std.ascii.isHex(c)) return error.InvalidRevision;
+    const url = try std.fmt.allocPrint(alloc, "https://codeload.github.com/{s}/tar.gz/{s}", .{ repo, selector });
+    const archive = try client.fetch(.{ .location = .{ .url = url }, .response_writer = &buf, .redirect_behavior = .not_allowed });
+    if (archive.status == .forbidden or archive.status == .too_many_requests) return error.GitHubRateLimited;
+    if (archive.status != .ok) return error.DownloadFailed;
+    var sha: [32]u8 = undefined;
+    Sha.hash(buf.buffered(), &sha, .{});
+    try Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(alloc, "{s}\t{x}", .{ selector, sha }));
+}
+
 pub fn main(init: std.process.Init) !void {
     _ = std.os.linux.syscall1(.umask, 0o022);
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
     if (args.len == 2 and eql(u8, args[1], "probe")) return;
+    if (args.len == 4 and (eql(u8, args[1], "resolve") or eql(u8, args[1], "refs"))) {
+        var timer = std.mem.zeroes(std.os.linux.itimerspec);
+        timer.it_value.sec = 300;
+        if (std.os.linux.setitimer(0, &timer, null) != 0) return error.TimerUnavailable;
+        return resolve(init.io, alloc, args[2], args[3], eql(u8, args[1], "refs"));
+    }
     const copy = args.len == 4 and eql(u8, args[3], "--copy-root");
     if (args.len != 3 and !copy) return error.ExpectedStoreAndRequestFile;
     const dir = try Dir.cwd().createDirPathOpen(init.io, args[1], .{});

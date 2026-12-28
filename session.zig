@@ -17,9 +17,11 @@ io: Io,
 alloc: std.mem.Allocator,
 root: Str = "",
 worker: Str = "",
+program: Str = "plan",
 lock: ?Io.File = null,
 plan: ?Child = null,
 libraries: std.StringHashMapUnmanaged(Child) = .empty,
+refs: std.StringHashMapUnmanaged(Str) = .empty,
 digests: std.StringHashMapUnmanaged([32]u8) = .empty,
 library: Str = "",
 payload: Str = "",
@@ -61,9 +63,9 @@ pub fn exchange(s: *Session, message: Str) !Str {
     return s.receive(.stdin());
 }
 
-fn launch(s: *Session, path: Str) !Child {
+fn launch(s: *Session, path: Str, arg: Str) !Child {
     return std.process.spawn(s.io, .{
-        .argv = &.{ "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--clearenv", "--ro-bind", path, "/app", "--", "/app", "guest" },
+        .argv = &.{ "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--clearenv", "--ro-bind", path, "/app", "--", "/app", arg },
         .stdin = .pipe,
         .stdout = .pipe,
     });
@@ -95,7 +97,7 @@ fn write(s: *Session, name: Str, contents: Str) !void {
     try cwd.rename(tmp, cwd, try s.cache(name), s.io);
 }
 
-fn restore(s: *Session) !Str {
+fn restore(s: *Session, build: bool) !Str {
     const bin = try std.process.executableDirPathAlloc(s.io, s.alloc);
     s.worker = try std.fs.path.join(s.alloc, &.{ bin, "worker" });
     const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHome);
@@ -106,7 +108,13 @@ fn restore(s: *Session) !Str {
     s.lock = try cwd.createFile(s.io, try s.cache("lock"), .{ .lock = .exclusive, .truncate = false });
     try s.files.append(s.alloc, try s.stamp(try std.process.executablePathAlloc(s.io, s.alloc)));
     try s.files.append(s.alloc, try s.stamp(s.worker));
-    try s.files.append(s.alloc, try s.stamp("plan"));
+    const source = cwd.access(s.io, "plan.roc", .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (source != null) s.program = try s.cache("compiled-plan");
+    try s.files.append(s.alloc, try s.stamp(if (source != null) "plan.roc" else "plan"));
+    if (!build) return "miss";
     const data = cwd.readFileAlloc(s.io, try s.cache("snapshot"), s.alloc, .limited(64 << 20)) catch |e| switch (e) {
         error.FileNotFound => return "miss",
         else => return e,
@@ -118,6 +126,70 @@ fn restore(s: *Session) !Str {
     for (snapshot.graphs) |graph| cwd.access(s.io, try s.cache(graph), .{}) catch return "miss";
     std.debug.print("unchanged\n", .{});
     return "hit";
+}
+
+fn compilePlan(s: *Session) !void {
+    if (eql(u8, s.program, "plan")) return;
+    const io = s.io;
+    const alloc = s.alloc;
+    const record = try s.cache("compiled-inputs");
+    if (cwd.readFileAlloc(io, record, alloc, .limited(16 << 20))) |data| {
+        const files = std.json.parseFromSliceLeaky([]const Record, alloc, data, .{}) catch &.{};
+        if (files.len > 3 and s.unchanged(files) and eql(u8, files[0].path, s.files.items[0].path) and eql(u8, files[files.len - 1].path, s.program)) {
+            try s.files.appendSlice(alloc, files[3..]);
+            return;
+        }
+    } else |err| if (err != error.FileNotFound) return err;
+
+    const sdk = try s.cache("../compilers");
+    const pin = try s.cache("roc-request");
+    const arm = @import("builtin").cpu.arch == .aarch64;
+    const cpu = if (arm) "arm64" else "x86_64";
+    const request: Request = .{ .fetch = .{
+        .url = "https://github.com/roc-lang/roc/releases/download/0.1.0/roc-linux_" ++ cpu ++ "-0.1.0.tar.gz",
+        .sha256 = if (arm) "635c38a0128fdc77cfe4f225ecd2e213e24f04fe65e3ccbafea5ca20e041d01f" else "40f3e43f762dbf18597201739a6f645badcd05edbf9ea353805c5453a9336cfd",
+        .strip = 1,
+    } };
+    try cwd.writeFile(io, .{ .sub_path = pin, .data = try std.json.Stringify.valueAlloc(alloc, request, .{}) });
+    const fetch = try std.process.run(alloc, io, .{ .argv = &.{ s.worker, sdk, pin } });
+    if (!fetch.term.success()) {
+        try Io.File.stderr().writeStreamingAll(io, fetch.stderr);
+        return error.CompilerUnavailable;
+    }
+    const roc = try std.fs.path.join(alloc, &.{ sdk, fetch.stdout, "source/roc" });
+    const cache_dir = try s.cache("roc-cache");
+    const output = try s.cache("compiler-out");
+    try cwd.createDirPath(io, cache_dir);
+    try cwd.createDirPath(io, output);
+    var args: std.ArrayList(Str) = .empty;
+    try args.appendSlice(alloc, &.{ "/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--share-net", "--unshare-user", "--disable-userns", "--clearenv", "--ro-bind", roc, "/roc", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf", "--bind", cache_dir, "/cache", "--bind", output, "/out", "--setenv", "HOME", "/tmp", "--setenv", "XDG_CACHE_HOME", "/cache" });
+    const project = try cwd.openDir(io, ".", .{ .iterate = true });
+    defer project.close(io);
+    var walker = try project.walkSelectively(alloc);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.basename[0] == '.') continue;
+        if (entry.kind == .directory) {
+            try walker.enter(io, entry);
+            continue;
+        }
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".roc") and !std.mem.startsWith(u8, entry.path, "runtime/targets/")) continue;
+        const name = try alloc.dupe(u8, entry.path);
+        if (!eql(u8, name, "plan.roc")) try s.files.append(alloc, try s.stamp(name));
+        try args.appendSlice(alloc, &.{ "--ro-bind", name, try std.fs.path.join(alloc, &.{ "/src", name }) });
+    }
+    try args.appendSlice(alloc, &.{ "--chdir", "/src", "--", "/roc", "build", "plan.roc", "--opt=speed", "--output=/out/plan" });
+    const result = try std.process.run(alloc, io, .{ .argv = args.items });
+    if (!result.term.success()) {
+        try Io.File.stderr().writeStreamingAll(io, result.stdout);
+        try Io.File.stderr().writeStreamingAll(io, result.stderr);
+        return error.PlanCompilationFailed;
+    }
+    if (!s.unchanged(s.files.items)) return error.InputChanged;
+    try cwd.rename(try s.cache("compiler-out/plan"), cwd, s.program, io);
+    try s.files.append(alloc, try s.stamp(s.program));
+    try s.write("compiled-inputs", try std.json.Stringify.valueAlloc(alloc, s.files.items, .{}));
 }
 
 fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executable: bool } {
@@ -144,7 +216,7 @@ fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executa
     return .{ .bytes = try reader.interface.allocRemaining(s.alloc, .limited(limit)), .executable = stat.permissions.toMode() & 0o111 != 0 };
 }
 
-fn identify(s: *Session, query: Str) !Str {
+fn identify(s: *Session, query: Str, scan: bool) !Str {
     var fields = std.mem.splitScalar(u8, try s.alloc.dupe(u8, query), '\t');
     s.library = fields.next().?;
     if (s.library.len == 0 or std.mem.indexOfAny(u8, s.library, "/\x00") != null) return error.InvalidLibrary;
@@ -166,6 +238,7 @@ fn identify(s: *Session, query: Str) !Str {
     }
     s.payload = data.items;
     hash.update(s.payload);
+    if (scan) return std.fmt.allocPrint(s.alloc, "scan\t{x}", .{hash.finalResult()});
     const key = try std.fmt.allocPrint(s.alloc, "choice-v2-{x}", .{hash.finalResult()});
     try s.graphs.append(s.alloc, key);
     return key;
@@ -220,8 +293,42 @@ fn wait(s: *Session) !Str {
 pub fn call(s: *Session, message: Str) !Str {
     var parts = std.mem.splitScalar(u8, message, '\t');
     const op = parts.next().?;
-    if (eql(u8, op, "restore")) return s.restore();
-    if (eql(u8, op, "plan")) s.plan = try s.launch("plan");
+    if (eql(u8, op, "restore")) return s.restore(eql(u8, parts.rest(), "build"));
+    if (eql(u8, op, "compile")) try s.compilePlan();
+    if (eql(u8, op, "read-lock")) {
+        const input = s.readInput("six.lock", 16 << 20) catch |err| switch (err) {
+            error.FileNotFound => return "",
+            else => return err,
+        };
+        if (input.bytes.len == 0 or !std.unicode.utf8ValidateSlice(input.bytes)) return error.InvalidLock;
+        return input.bytes;
+    }
+    if (eql(u8, op, "write-lock")) {
+        if (!s.unchanged(s.files.items)) return error.InputChanged;
+        var dest = try cwd.createFileAtomic(s.io, "six.lock", .{ .replace = true });
+        defer dest.deinit(s.io);
+        try dest.file.writeStreamingAll(s.io, parts.rest());
+        try dest.replace(s.io);
+    }
+    if (eql(u8, op, "no-match")) return error.NoMatchingVersion;
+    if (eql(u8, op, "invalid-package")) return error.InvalidPackage;
+    const refs = eql(u8, op, "refs");
+    if (eql(u8, op, "resolve") or refs) {
+        const repo = parts.next() orelse return error.InvalidPackage;
+        const selector = if (refs) "all" else parts.rest();
+        if (std.mem.indexOfScalar(u8, message, 0) != null) return error.InvalidPackage;
+        if (refs) if (s.refs.get(repo)) |rows| return rows;
+        const result = try std.process.run(s.alloc, s.io, .{ .argv = &.{ s.worker, op, repo, selector } });
+        if (!result.term.success()) {
+            try Io.File.stderr().writeStreamingAll(s.io, result.stderr);
+            return error.ResolutionFailed;
+        }
+        if (refs) try s.refs.put(s.alloc, try s.alloc.dupe(u8, repo), result.stdout);
+        return result.stdout;
+    }
+    if (eql(u8, op, "unlocked")) return error.RunSixLock;
+    if (eql(u8, op, "invalid-lock")) return error.InvalidLock;
+    if (eql(u8, op, "plan")) s.plan = try s.launch(s.program, parts.next() orelse "guest");
     if (eql(u8, op, "plan") or eql(u8, op, "next")) {
         const plan = &s.plan.?;
         if (eql(u8, op, "next")) try s.send(plan.stdin.?, "ok");
@@ -239,14 +346,15 @@ pub fn call(s: *Session, message: Str) !Str {
         }
         return query;
     }
-    if (eql(u8, op, "identify")) return s.identify(parts.rest());
+    if (eql(u8, op, "identify")) return s.identify(parts.rest(), false);
+    if (eql(u8, op, "scan")) return s.identify(parts.rest(), true);
     if (eql(u8, op, "lookup")) return s.pending.get(parts.rest()) orelse cwd.readFileAlloc(s.io, try s.cache(parts.rest()), s.alloc, .limited(16 << 20)) catch |e| switch (e) {
         error.FileNotFound => "",
         else => return e,
     };
     if (eql(u8, op, "choose")) {
         if (!s.libraries.contains(s.library)) {
-            var child = try s.launch(s.library);
+            var child = try s.launch(s.library, "guest");
             errdefer child.kill(s.io);
             if (!eql(u8, try s.receive(child.stdout.?), "ready")) return error.LibraryHandshake;
             try s.libraries.put(s.alloc, s.library, child);

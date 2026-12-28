@@ -21,6 +21,18 @@ Build := [].{
 		task!(name, "{\"fetch\":{\"url\":${quote(url)},\"sha256\":${quote(sha)},\"format\":${quote(format)},\"strip\":${strip.to_str()}}}")
 	}
 
+	github! : Str, Str, Str => {}
+	github! = |name, repo, selector| {
+		_ = Kernel.call!("@package\t${name}\t${repo}\t${selector}")
+		{}
+	}
+
+	scan! : Str, Str, Str, List(Str) => {}
+	scan! = |name, library, argument, reads| {
+		_ = Kernel.call!(Str.join_with(["@scan", name, library, argument].concat(reads), "\t"))
+		{}
+	}
+
 	input : Str, Str, Str -> Str
 	input = |name, output, path| {
 		ref = "@${name}"

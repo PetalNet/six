@@ -18,6 +18,7 @@ def compile_program(project, name, body):
         source = f'app [choose] {{ pf: platform "{platform}", roc: "0.1.0" }}\nchoose : Str -> Str\nchoose = |request| {{\n{body}\n}}\n'
     (project / f'{name}.roc').write_text(source)
     subprocess.run(['roc', 'build', f'{name}.roc', '--opt=speed', f'--output={name}'], cwd=project, check=True)
+    (project / f'{name}.roc').unlink()
 
 
 def build(project, expected, trace=False):

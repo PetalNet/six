@@ -30,5 +30,6 @@ if [[ ${1-} == bundle ]]; then
     exit 0
 fi
 roc test driver/Scheduler.roc
+roc test driver/Lock.roc
 roc build driver/main.roc --opt=speed --output=.six/six
 zig build-exe platform.zig -mcpu=baseline -O ReleaseSafe -fstrip -femit-bin=.six/worker
