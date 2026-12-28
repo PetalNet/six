@@ -159,6 +159,19 @@ pub const Task = struct {
 pub const configurer_path = ".out/six-configure";
 pub const platform_path = ".out/platform";
 
+/// The workspace's compiled plan. Each of its choices runs it, so a build reads
+/// and hashes it once for them all.
+const Configurer = struct {
+    bytes: []const u8,
+    digest: [32]u8,
+
+    fn read(io: std.Io, allocator: std.mem.Allocator) !Configurer {
+        var configurer: Configurer = .{ .bytes = try std.Io.Dir.cwd().readFileAlloc(io, configurer_path, allocator, .limited(64 * 1024 * 1024)), .digest = undefined };
+        std.crypto.hash.sha2.Sha256.hash(configurer.bytes, &configurer.digest, .{});
+        return configurer;
+    }
+};
+
 /// Another project, whose compiled plan chooses a graph. Nobody vouches for that
 /// plan, so Six holds its graph to the project: see `Graph.adopt`.
 pub const Workspace = struct {
@@ -1706,6 +1719,15 @@ fn runAction(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, job:
             hashBytes(&hash, bytes);
             continue;
         }
+        if (task.chooses and input.source != null and std.mem.eql(u8, input.source.?, configurer_path)) {
+            const configurer = job.configurer.?;
+            const tree = Tree{ .directory = false, .files = try allocator.dupe(Tree.File, &.{.{ .path = "", .executable = true }}) };
+            trees[i] = tree;
+            contents[i] = try allocator.dupe([]const u8, &.{configurer.bytes});
+            hashBytes(&hash, "configurer");
+            hashBytes(&hash, &configurer.digest);
+            continue;
+        }
         if (input.digest) |digest| {
             if (!isCached(input.source.?)) return error.InvalidInput;
             hashBytes(&hash, "pinned");
@@ -2521,7 +2543,9 @@ pub fn build(io: std.Io, allocator: std.mem.Allocator, log: *std.Io.Writer, stat
     defer scheduler.deinit();
     defer scheduler.times.save(io) catch |err| log.print("cannot write {s}: {s}\n", .{ times.path, @errorName(err) }) catch {};
     scheduler.report = report;
+    const configurer: ?Configurer = if (dynamic) try .read(io, allocator) else null;
     for (scheduler.jobs) |*job| {
+        job.configurer = configurer;
         job.locking = options.locking;
         job.group = group;
         job.prebuilt = &published;
@@ -3806,6 +3830,8 @@ pub const Job = struct {
     /// Takes what the user must see at once, with events or without.
     notices: *std.Io.Queue(Scheduler.Message) = undefined,
     prebuilt: *prebuilt.Session = undefined,
+    /// What the build's choices run, if it has any.
+    configurer: ?Configurer = null,
     turns: *Scheduler.Turns = undefined,
     has_turn: bool = false,
     /// As in the scheduler.
