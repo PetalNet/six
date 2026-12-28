@@ -51,7 +51,7 @@ jobs:
         with:
           persist-credentials: false
       # Its cache could hold what another job made, so each run starts empty.
-      - uses: PetalNet/setup-six@1bb3d7cae36f7923135b18f4e9b6099d5f1355cfc79fd329c6cd4c035c32f168 # v0.0.2
+      - uses: PetalNet/setup-six@61808deffe9bbf067fc63f59eee5df35e436836b5e69b1f6ed8b86b45aa383ad # v0.0.3
         with:
           version: ${{ inputs.version }}
           sha256: ${{ inputs.sha256 }}
