@@ -12,6 +12,9 @@ run! = |command| {
 	if Kernel.call!("restore\t${command}") == "hit" {
 		return 0
 	}
+	if command == "update" {
+		_ = Kernel.call!("update-header")
+	}
 	_ = Kernel.call!("compile")
 	lock = Kernel.call!("read-lock")
 	if !Lock.valid(lock) {
@@ -19,7 +22,15 @@ run! = |command| {
 		return 1
 	}
 	if command != "build" {
-		return Lock.write!(command, lock)
+		status = Lock.write!(command, lock)
+		if command == "update" and status == 0 {
+			_ = Kernel.call!("write-header")
+		}
+		return status
+	}
+	if lock.contains("\npending\t") {
+		_ = Kernel.call!("unlocked")
+		return 1
 	}
 	var $nodes = []
 	var $query = Kernel.call!("plan")

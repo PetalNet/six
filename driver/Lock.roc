@@ -53,7 +53,12 @@ Lock := [].{
 			if fields.len() != 4 {
 				return Bool.False
 			}
-			if line.starts_with("scan\t") {
+			if line.starts_with("pending\t") {
+				arch = fields.get(2) ?? ""
+				if !hex(fields.get(1) ?? "", 64) or (arch != "aarch64" and arch != "x86_64") or (fields.last() ?? "") != "scan" {
+					return Bool.False
+				}
+			} else if line.starts_with("scan\t") {
 				if !hex(fields.get(1) ?? "", 64) or !valid_package(fields.get(2) ?? "", fields.get(3) ?? "") {
 					return Bool.False
 				}
@@ -150,6 +155,7 @@ Lock := [].{
 	write! : Str, Str => I32
 	write! = |command, prior| {
 		var $lock = "six 1\n"
+		var $missing = ""
 		for arch in ["x86_64", "aarch64"] {
 			var $query = Kernel.call!("plan\tguest:${arch}")
 			while $query != "done" {
@@ -158,15 +164,28 @@ Lock := [].{
 					name = $query.split_on("\t").get(1) ?? ""
 					cached = find($lock, scan)
 					dependency = if cached == "" {
-						result = Kernel.call!("choose")
-						if result.contains("\n") or result.split_on("\t").len() != 2 {
-							_ = Kernel.call!("invalid")
-							return 1
+						old_scan = find(prior, scan)
+						host = if old_scan == "" Kernel.call!("scan-host") else ""
+						if host != "" {
+							$missing = host
+							digest = scan.drop_prefix("scan\t")
+							if find($lock, "pending\t${digest}") == "" {
+								$lock = "${$lock}pending\t${digest}\t${host}\tscan\n"
+							}
+							""
+						} else {
+							result = if old_scan != "" old_scan else Kernel.call!("choose")
+							if result.contains("\n") or result.split_on("\t").len() != 2 {
+								_ = Kernel.call!("invalid-package")
+								return 1
+							}
+							$lock = "${$lock}${scan}\t${result}\n"
+							result
 						}
-						$lock = "${$lock}${scan}\t${result}\n"
-						result
 					} else cached
-					$query = "@package\t${name}\t${dependency}"
+					if dependency != "" {
+						$query = "@package\t${name}\t${dependency}"
+					}
 				}
 				if $query.starts_with("@package\t") {
 					parts = $query.split_on("\t")
@@ -194,12 +213,16 @@ Lock := [].{
 				$query = Kernel.call!("next")
 			}
 		}
-		if $lock != prior {
+		if $lock != prior and ($missing == "" or command == "lock") {
 			if !valid($lock) {
 				_ = Kernel.call!("invalid-lock")
 				return 1
 			}
 			_ = Kernel.call!("write-lock\t${$lock}")
+		}
+		if $missing != "" {
+			_ = Kernel.call!("needs-scan\t${$missing}")
+			return 1
 		}
 		0
 	}

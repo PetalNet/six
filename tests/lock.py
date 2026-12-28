@@ -106,6 +106,8 @@ choose = |input| {
     scanned = lock.read_text()
     assert 'scan\t' in scanned and x64 in scanned
     (project / 'scan').chmod(0o644)
+    run('lock')
+    assert lock.read_text() == scanned
     assert '0 choices' in run('build')
     (project / 'main.c').write_text('use six')
     run('build', 'RunSixLock')
@@ -113,3 +115,19 @@ choose = |input| {
     (project / 'scan').chmod(0o755)
     run('lock')
     assert 'PetalNet/six\t~0.1.0\t' in lock.read_text() and x64 not in lock.read_text()
+
+    # Keep the native record for CI, but never use a partial lock for builds.
+    target, foreign = ('arm64musl', 'aarch64') if os.uname().machine == 'x86_64' else ('x64musl', 'x86_64')
+    if (project / 'runtime/targets' / target / 'libhost.a').exists():
+        subprocess.run(['roc', 'build', 'scan.roc', f'--target={target}', '--output=foreign'], cwd=project, check=True)
+        module.write_text(source.replace('if arch == "x86_64"', f'if arch != "{foreign}"')
+                          .replace('Build.github!("src", "oriansj/bootstrap-seeds", "master")',
+                                   'Build.scan!("src", "scan", "", ["main.c"])')
+                          .replace('Build.github!("src", "oriansj/stage0-posix-x86", "3b9c2bb6d4155e4f2e5f642b5e0f59255dfc5934")',
+                                   'Build.scan!("src", "foreign", "", ["main.c"])'))
+        run('lock', f'run six lock on {foreign}')
+        partial = lock.read_text()
+        assert '\npending\t' in partial and '\nscan\t' in partial
+        run('build', 'RunSixLock')
+        run('update', 'IncompleteLock')
+        assert lock.read_text() == partial

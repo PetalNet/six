@@ -26,7 +26,10 @@ for arch in "${arches[@]}"; do
     zig ar rcsD runtime/targets/"$target"/libhost.a ".six/$object"
 done
 if [[ ${1-} == bundle ]]; then
-    (cd runtime && roc bundle main.roc Build.roc Kernel.roc targets/{arm64musl,x64musl}/{libc.a,libhost.a,libzigc.a,rcrt1.o} --output-dir ../.six)
+    mkdir -p .six/release
+    rm -f .six/release/*.tar.zst
+    (cd runtime && roc bundle main.roc Build.roc Kernel.roc targets/{arm64musl,x64musl}/{libc.a,libhost.a,libzigc.a,rcrt1.o} --output-dir ../.six/release)
+    printf '%s/%s\n' "${2:-0.2.0}" "$(basename .six/release/*.tar.zst)" > .six/release/six-package
     exit 0
 fi
 roc test driver/Scheduler.roc

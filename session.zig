@@ -18,11 +18,12 @@ alloc: std.mem.Allocator,
 root: Str = "",
 worker: Str = "",
 program: Str = "plan",
+candidate: ?Str = null,
 lock: ?Io.File = null,
 plan: ?Child = null,
 libraries: std.StringHashMapUnmanaged(Child) = .empty,
 refs: std.StringHashMapUnmanaged(Str) = .empty,
-digests: std.StringHashMapUnmanaged([32]u8) = .empty,
+digests: std.StringHashMapUnmanaged(struct { hash: [32]u8, machine: u16 }) = .empty,
 library: Str = "",
 payload: Str = "",
 files: std.ArrayList(Record) = .empty,
@@ -128,6 +129,43 @@ fn restore(s: *Session, build: bool) !Str {
     return "hit";
 }
 
+fn updateHeader(s: *Session) !void {
+    if (eql(u8, s.program, "plan")) return;
+    const text = (try s.readInput("plan.roc", 16 << 20)).bytes;
+    var output: std.ArrayList(u8) = .empty;
+    var cursor: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) switch (text[i]) {
+        '}' => break,
+        '#' => i = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse break,
+        '"' => {
+            const first = i + 1;
+            i = std.mem.indexOfScalarPos(u8, text, first, '"') orelse return error.InvalidHeader;
+            const url = text[first..i];
+            const prefix = "https://github.com/";
+            if (!std.mem.startsWith(u8, url, prefix) or !std.mem.endsWith(u8, url, ".tar.zst")) continue;
+            const end = std.mem.indexOf(u8, url, "/releases/download/") orelse continue;
+            if (end <= prefix.len) return error.InvalidHeader;
+            const repo = url[prefix.len..end];
+            const result = try std.process.run(s.alloc, s.io, .{ .argv = &.{ s.worker, "release", repo, "latest" } });
+            if (!result.term.success()) {
+                try Io.File.stderr().writeStreamingAll(s.io, result.stderr);
+                return error.ReleaseUnavailable;
+            }
+            if (eql(u8, url, result.stdout)) continue;
+            try output.appendSlice(s.alloc, text[cursor..first]);
+            try output.appendSlice(s.alloc, result.stdout);
+            cursor = i;
+        },
+        else => {},
+    };
+    if (cursor == 0) return;
+    try output.appendSlice(s.alloc, text[cursor..]);
+    s.candidate = output.items;
+    try s.write("candidate.roc", output.items);
+    s.program = try s.cache("candidate-plan");
+}
+
 fn compilePlan(s: *Session) !void {
     if (eql(u8, s.program, "plan")) return;
     const io = s.io;
@@ -177,11 +215,35 @@ fn compilePlan(s: *Session) !void {
         if (!std.mem.endsWith(u8, entry.path, ".roc") and !std.mem.startsWith(u8, entry.path, "runtime/targets/")) continue;
         const name = try alloc.dupe(u8, entry.path);
         if (!eql(u8, name, "plan.roc")) try s.files.append(alloc, try s.stamp(name));
-        try args.appendSlice(alloc, &.{ "--ro-bind", name, try std.fs.path.join(alloc, &.{ "/src", name }) });
+        const source = if (s.candidate != null and eql(u8, name, "plan.roc")) try s.cache("candidate.roc") else name;
+        try args.appendSlice(alloc, &.{ "--ro-bind", source, try std.fs.path.join(alloc, &.{ "/src", name }) });
     }
     try args.appendSlice(alloc, &.{ "--chdir", "/src", "--", "/roc", "build", "plan.roc", "--opt=speed", "--output=/out/plan" });
-    const result = try std.process.run(alloc, io, .{ .argv = args.items });
-    if (!result.term.success()) {
+    const original = args.items.len;
+    while (true) {
+        const result = try std.process.run(alloc, io, .{ .argv = args.items });
+        if (result.term.success()) break;
+        // Roc 0.1.0 rejects mismatched platforms even in `roc deps`. Its
+        // diagnostic gives both URLs, wrapped at the terminal width.
+        if (std.mem.indexOf(u8, result.stderr, "platform dependency mismatch") != null and args.items.len < original + 3 * 64) {
+            const prefix = "https://github.com/PetalNet/six/releases/download/";
+            var sections = std.mem.splitSequence(u8, result.stderr, "\n\n");
+            var root: ?Str = null;
+            var other: ?Str = null;
+            while (sections.next()) |section| {
+                const url = try std.mem.replaceOwned(u8, alloc, std.mem.trim(u8, section, " \n"), "\n    ", "");
+                if (!std.mem.startsWith(u8, url, prefix) or !std.mem.endsWith(u8, url, ".tar.zst")) continue;
+                if (root == null) root = url else other = url;
+            }
+            if (root != null and other != null) {
+                for (args.items[original..]) |existing| {
+                    if (eql(u8, existing, other.?)) break;
+                } else {
+                    try args.appendSlice(alloc, &.{ "--replace-dep", other.?, root.? });
+                    continue;
+                }
+            }
+        }
         try Io.File.stderr().writeStreamingAll(io, result.stdout);
         try Io.File.stderr().writeStreamingAll(io, result.stderr);
         return error.PlanCompilationFailed;
@@ -189,7 +251,7 @@ fn compilePlan(s: *Session) !void {
     if (!s.unchanged(s.files.items)) return error.InputChanged;
     try cwd.rename(try s.cache("compiler-out/plan"), cwd, s.program, io);
     try s.files.append(alloc, try s.stamp(s.program));
-    try s.write("compiled-inputs", try std.json.Stringify.valueAlloc(alloc, s.files.items, .{}));
+    if (s.candidate == null) try s.write("compiled-inputs", try std.json.Stringify.valueAlloc(alloc, s.files.items, .{}));
 }
 
 fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executable: bool } {
@@ -225,9 +287,10 @@ fn identify(s: *Session, query: Str, scan: bool) !Str {
     const lib = try s.digests.getOrPut(s.alloc, s.library);
     if (!lib.found_existing) {
         const binary = try s.readInput(s.library, 64 << 20);
-        Sha.hash(binary.bytes, lib.value_ptr, .{});
+        Sha.hash(binary.bytes, &lib.value_ptr.hash, .{});
+        lib.value_ptr.machine = if (binary.bytes.len >= 20 and std.mem.startsWith(u8, binary.bytes, "\x7fELF")) std.mem.readInt(u16, binary.bytes[18..20], .little) else 0;
     }
-    hash.update(lib.value_ptr);
+    hash.update(&lib.value_ptr.hash);
     var data: std.ArrayList(u8) = .empty;
     try data.appendSlice(s.alloc, args);
     while (fields.next()) |p| {
@@ -294,6 +357,7 @@ pub fn call(s: *Session, message: Str) !Str {
     var parts = std.mem.splitScalar(u8, message, '\t');
     const op = parts.next().?;
     if (eql(u8, op, "restore")) return s.restore(eql(u8, parts.rest(), "build"));
+    if (eql(u8, op, "update-header")) try s.updateHeader();
     if (eql(u8, op, "compile")) try s.compilePlan();
     if (eql(u8, op, "read-lock")) {
         const input = s.readInput("six.lock", 16 << 20) catch |err| switch (err) {
@@ -303,12 +367,19 @@ pub fn call(s: *Session, message: Str) !Str {
         if (input.bytes.len == 0 or !std.unicode.utf8ValidateSlice(input.bytes)) return error.InvalidLock;
         return input.bytes;
     }
-    if (eql(u8, op, "write-lock")) {
+    if (eql(u8, op, "write-lock") or eql(u8, op, "write-header")) {
+        const header = eql(u8, op, "write-header");
+        if (header and s.candidate == null) return "";
         if (!s.unchanged(s.files.items)) return error.InputChanged;
-        var dest = try cwd.createFileAtomic(s.io, "six.lock", .{ .replace = true });
+        var dest = try cwd.createFileAtomic(s.io, if (header) "plan.roc" else "six.lock", .{ .replace = true });
         defer dest.deinit(s.io);
-        try dest.file.writeStreamingAll(s.io, parts.rest());
+        try dest.file.writeStreamingAll(s.io, if (header) s.candidate.? else parts.rest());
         try dest.replace(s.io);
+        if (!header) {
+            for (s.files.items) |*file| {
+                if (eql(u8, file.path, "six.lock")) file.* = try s.stamp("six.lock");
+            }
+        }
     }
     if (eql(u8, op, "no-match")) return error.NoMatchingVersion;
     if (eql(u8, op, "invalid-package")) return error.InvalidPackage;
@@ -348,6 +419,18 @@ pub fn call(s: *Session, message: Str) !Str {
     }
     if (eql(u8, op, "identify")) return s.identify(parts.rest(), false);
     if (eql(u8, op, "scan")) return s.identify(parts.rest(), true);
+    if (eql(u8, op, "scan-host")) {
+        const arch = switch (s.digests.get(s.library).?.machine) {
+            62 => "x86_64",
+            183 => "aarch64",
+            else => return error.InvalidScanner,
+        };
+        return if (eql(u8, arch, @tagName(@import("builtin").cpu.arch))) "" else arch;
+    }
+    if (eql(u8, op, "needs-scan")) {
+        std.debug.print("six: run six lock on {s} to complete the scan\n", .{parts.rest()});
+        return error.IncompleteLock;
+    }
     if (eql(u8, op, "lookup")) return s.pending.get(parts.rest()) orelse cwd.readFileAlloc(s.io, try s.cache(parts.rest()), s.alloc, .limited(16 << 20)) catch |e| switch (e) {
         error.FileNotFound => "",
         else => return e,

@@ -406,7 +406,7 @@ fn actionKey(s: Store, req: Request) ![64]u8 {
     return std.fmt.bytesToHex(hash.finalResult(), .lower);
 }
 
-fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, refs: bool) !void {
+fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, op: Str) !void {
     if (std.mem.countScalar(u8, repo, '/') != 1) return error.InvalidPackage;
     for ([_]Str{ repo, selector }) |part| {
         try relative(part);
@@ -416,7 +416,23 @@ fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, refs: bool) !void
     defer client.deinit();
     var buf = Io.Writer.fixed(try std.heap.page_allocator.alloc(u8, 512 << 20));
     defer std.heap.page_allocator.free(buf.buffer);
-    if (refs) {
+    if (eql(u8, op, "release")) {
+        const api = try std.fmt.allocPrint(alloc, "https://github.com/{s}/releases/latest/download/six-package", .{repo});
+        var manifest = Io.Writer.fixed(buf.buffer[0..1024]);
+        const response = try client.fetch(.{ .location = .{ .url = api }, .response_writer = &manifest, .redirect_behavior = .init(5) });
+        if (response.status == .forbidden or response.status == .too_many_requests) return error.GitHubRateLimited;
+        if (response.status != .ok) return error.ReleaseUnavailable;
+        const path = std.mem.trimEnd(u8, manifest.buffered(), "\r\n");
+        try relative(path);
+        const slash = std.mem.indexOfScalar(u8, path, '/') orelse return error.InvalidRelease;
+        for (path[0..slash]) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-", c) == null) return error.InvalidTag;
+        const asset = path[slash + 1 ..];
+        if (asset.len < 40 or asset.len > 52 or !std.mem.endsWith(u8, asset, ".tar.zst")) return error.InvalidRelease;
+        for (asset[0 .. asset.len - 8]) |c| if (!std.ascii.isAlphanumeric(c)) return error.InvalidRelease;
+        const url = try std.fmt.allocPrint(alloc, "https://github.com/{s}/releases/download/{s}", .{ repo, path });
+        return Io.File.stdout().writeStreamingAll(io, url);
+    }
+    if (eql(u8, op, "refs")) {
         // Git's v0 advertisement lists all branches and tags in one request.
         const api = try std.fmt.allocPrint(alloc, "https://github.com/{s}.git/info/refs?service=git-upload-pack", .{repo});
         const response = try client.fetch(.{ .location = .{ .url = api }, .response_writer = &buf, .redirect_behavior = .not_allowed });
@@ -460,11 +476,11 @@ pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
     if (args.len == 2 and eql(u8, args[1], "probe")) return;
-    if (args.len == 4 and (eql(u8, args[1], "resolve") or eql(u8, args[1], "refs"))) {
+    if (args.len == 4 and (eql(u8, args[1], "resolve") or eql(u8, args[1], "refs") or eql(u8, args[1], "release"))) {
         var timer = std.mem.zeroes(std.os.linux.itimerspec);
         timer.it_value.sec = 300;
         if (std.os.linux.setitimer(0, &timer, null) != 0) return error.TimerUnavailable;
-        return resolve(init.io, alloc, args[2], args[3], eql(u8, args[1], "refs"));
+        return resolve(init.io, alloc, args[2], args[3], args[1]);
     }
     const copy = args.len == 4 and eql(u8, args[3], "--copy-root");
     if (args.len != 3 and !copy) return error.ExpectedStoreAndRequestFile;
