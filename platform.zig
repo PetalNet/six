@@ -349,6 +349,17 @@ const Store = struct {
         try dest.writeFile(io, .{ .sub_path = a.output, .data = bytes, .flags = .{ .exclusive = true, .permissions = .fromMode(if (executable) 0o755 else 0o644) } });
     }
 
+    fn restore(s: Store, cache: Cache, key: [64]u8, tmp: Dir, output: Str, tree: bool) !bool {
+        const bytes = try cache.get(key);
+        const dest = try tmp.createDirPathOpen(s.io, "result", .{ .open_options = .{ .iterate = true } });
+        defer dest.close(s.io);
+        try unpack(s.io, dest, bytes, 0, .tar);
+        const stat = try dest.statFile(s.io, output, .{ .follow_symlinks = false });
+        if (stat.kind != if (tree) Io.File.Kind.directory else Io.File.Kind.file) return error.InvalidOutput;
+        try normalizeDirs(s.io, s.alloc, dest);
+        return true;
+    }
+
     fn execute(s: Store, req: Request) ![64]u8 {
         const io = s.io;
         const dir = s.dir;
@@ -361,22 +372,19 @@ const Store = struct {
         const tmp = try dir.createDirPathOpen(io, stage, .{});
         defer clean(io, dir, stage) catch {};
         defer tmp.close(io);
+        // A cache that fails in any way, or a result that does not unpack, is a miss.
+        const restored = req == .run and s.cache != null and (s.restore(s.cache.?, key, tmp, req.run.output, req.run.tree != null) catch false);
+        if (!restored) try clean(io, tmp, "result");
         const dest = try tmp.createDirPathOpen(io, "result", .{ .open_options = .{ .iterate = true } });
         defer dest.close(io);
-        switch (req) {
+        if (!restored) switch (req) {
             .fetch => try s.download(req, dest),
             .text => |t| try dest.writeFile(io, .{ .sub_path = "source", .data = t.bytes, .flags = .{ .permissions = .fromMode(if (t.executable) 0o755 else 0o644) } }),
             .run => {
-                const hit = if (s.cache) |cache| cache.get(key) catch null else null;
-                if (hit) |bytes| {
-                    try unpack(io, dest, bytes, 0, .tar);
-                    try normalizeDirs(io, s.alloc, dest);
-                } else {
-                    try s.run(req, tmp, dest);
-                    if (s.cache) |cache| cache.put(key, dest) catch |err| std.debug.print("cache upload: {s}\n", .{@errorName(err)});
-                }
+                try s.run(req, tmp, dest);
+                if (s.cache) |cache| cache.put(key, dest) catch |err| std.debug.print("cache upload: {s}\n", .{@errorName(err)});
             },
-        }
+        };
         try dest.setTimestamps(io, if (req == .run) req.run.output else "source", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
         try tmp.rename("result", dir, &key, io);
         return key;

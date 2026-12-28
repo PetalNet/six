@@ -1,8 +1,13 @@
 """Exercise project inputs and root isolation through the built driver."""
+import base64
+import hashlib
+import io
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
+import tarfile
 import tempfile
 import time
 
@@ -75,18 +80,39 @@ run! = |_| {
     cache = project / 'cache'
     env = dict(os.environ, SIX_CACHE=str(cache), SIX_COPY_ROOT='1')
     # Public test vector from RFC 8032, section 7.1.
+    seed = bytes.fromhex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60')
     test_seed = project / 'test-seed'
-    test_seed.write_bytes(bytes.fromhex('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60'))
+    test_seed.write_bytes(seed)
     env['SIX_CACHE_PUBLIC_KEY'] = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a'
 
-    def fresh(name, tools):
+    def fresh(name, tools, directory=cache):
         home = project / name
         subprocess.run(['strace', '-qq', '-f', '-e', 'execve', '-o', 'trace', *command],
-                       cwd=project, env=dict(env, HOME=str(home)), check=True, timeout=20)
+                       cwd=project, env=dict(env, HOME=str(home), SIX_CACHE=str(directory)), check=True, timeout=60)
         assert (project / 'trace').read_text().count('execve("/bin/check"') == tools
         store, = home.glob('.cache/six-0.2/*/store')
         assert (store / keys[0][0] / 'usr/bin/result').read_bytes() == b'result'
         assert (store / keys[0][1] / 'message').read_bytes() == b'read only\n'
+
+    def upload(key, blob):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(10)
+            client.connect(str(cache / 'socket'))
+            client.sendall(b'P' + key.encode() + len(blob).to_bytes(4, 'little') + blob)
+            return client.recv(1)
+
+    def signed(key, name):
+        """A result that the trusted key signed for `key`, holding one file called `name`."""
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w', format=tarfile.USTAR_FORMAT) as tar:
+            tar.addfile(tarfile.TarInfo(name))
+        pem = project / 'test-key.pem'
+        der = bytes.fromhex('302e020100300506032b657004220420') + seed
+        pem.write_text('-----BEGIN PRIVATE KEY-----\n' + base64.b64encode(der).decode() + '\n-----END PRIVATE KEY-----\n')
+        digest = project / 'digest'
+        digest.write_bytes(hashlib.sha256(b'six:cache:v1:' + key.encode() + archive.getvalue()).digest())
+        sign = ['openssl', 'pkeyutl', '-sign', '-inkey', pem, '-rawin', '-in', digest]
+        return subprocess.run(sign, check=True, capture_output=True).stdout + archive.getvalue()
 
     server = subprocess.Popen([root / '.six/six', 'cache'], cwd=project, env=env)
     try:
@@ -99,12 +125,34 @@ run! = |_| {
         del env['SIX_CACHE_SIGNING_KEY']
         assert {p.name for p in cache.iterdir() if len(p.name) == 64} == set(keys[0])
         fresh('reuse', 0)
+
+        # The server keeps only what the key signed for that action, and keeps the first.
         tree, message = (cache / key for key in keys[0])
+        published = tree.read_bytes()
+        unused = '0' * 64
+        assert upload(unused, published) == b'' and upload(unused, b'x' * 100) == b''
+        assert upload(keys[0][0], signed(keys[0][0], 'other')) == b'\x01'
+        assert tree.read_bytes() == published and not (cache / unused).exists()
+
+        # Whoever can write the directory still cannot make a client accept anything else.
         tree.write_bytes(message.read_bytes())
         fresh('substituted', 1)
+        tree.unlink()
+        assert upload(keys[0][0], signed(keys[0][0], 'other')) == b'\x01'
+        fresh('without-output', 1)
         message.write_bytes(message.read_bytes()[:-1])
         fresh('damaged', 2)
     finally:
         server.terminate()
         server.wait(timeout=5)
     fresh('offline', 2)
+
+    # A server that accepts connections and never answers costs time, not the build.
+    silent = project / 'silent'
+    silent.mkdir()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(silent / 'socket'))
+        listener.listen()
+        start = time.monotonic()
+        fresh('stalled', 2, silent)
+        assert 5 < time.monotonic() - start < 40

@@ -362,7 +362,11 @@ fn wait(s: *Session) !Str {
 pub fn call(s: *Session, message: Str) !Str {
     var parts = std.mem.splitScalar(u8, message, '\t');
     const op = parts.next().?;
-    if (eql(u8, op, "cache")) try @import("cache.zig").serve(s.io, s.alloc, std.mem.span(std.c.getenv("SIX_CACHE") orelse return error.MissingCacheDirectory));
+    if (eql(u8, op, "cache")) {
+        const dir = std.c.getenv("SIX_CACHE") orelse return error.MissingCacheDirectory;
+        const public = std.c.getenv("SIX_CACHE_PUBLIC_KEY") orelse return error.MissingCacheKey;
+        try @import("cache.zig").serve(s.io, s.alloc, std.mem.span(dir), std.mem.span(public));
+    }
     if (eql(u8, op, "restore")) return s.restore(eql(u8, parts.rest(), "build"));
     if (eql(u8, op, "update-header")) try s.updateHeader();
     if (eql(u8, op, "compile")) try s.compilePlan();
