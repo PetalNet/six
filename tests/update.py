@@ -90,3 +90,8 @@ run! = |_| {
     plan.write_text(broken)
     run('update', 'PlanCompilationFailed')
     assert plan.read_text() == broken
+
+    # A repository that publishes no manifest keeps its URL: the real lookup answers nothing.
+    lookup = subprocess.run([root / '.six/worker', 'release', 'lukewilliamboswell/roc-platform-template-zig', 'latest'],
+                            capture_output=True, timeout=60)
+    assert lookup.returncode == 0 and lookup.stdout == b'', lookup.stderr

@@ -430,12 +430,12 @@ fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, op: Str) !void {
     defer std.heap.page_allocator.free(buf.buffer);
     if (eql(u8, op, "release")) {
         const api = try std.fmt.allocPrint(alloc, "https://github.com/{s}/releases/latest/download/six-package", .{repo});
-        var manifest = Io.Writer.fixed(buf.buffer[0..1024]);
-        const response = try client.fetch(.{ .location = .{ .url = api }, .response_writer = &manifest, .redirect_behavior = .init(5) });
+        const response = try client.fetch(.{ .location = .{ .url = api }, .response_writer = &buf, .redirect_behavior = .init(5) });
         if (response.status == .not_found) return;
         if (response.status == .forbidden or response.status == .too_many_requests) return error.GitHubRateLimited;
         if (response.status != .ok) return error.ReleaseUnavailable;
-        const path = std.mem.trimEnd(u8, manifest.buffered(), "\r\n");
+        if (buf.buffered().len > 1024) return error.InvalidRelease;
+        const path = std.mem.trimEnd(u8, buf.buffered(), "\r\n");
         try relative(path);
         const slash = std.mem.indexOfScalar(u8, path, '/') orelse return error.InvalidRelease;
         for (path[0..slash]) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-", c) == null) return error.InvalidTag;

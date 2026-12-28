@@ -118,23 +118,26 @@ choose = |input| {
 
     # Keep the native record for CI, but never use a partial lock for builds.
     target, foreign = ('arm64musl', 'aarch64') if os.uname().machine == 'x86_64' else ('x64musl', 'x86_64')
-    if (project / 'runtime/targets' / target / 'libhost.a').exists():
-        subprocess.run(['roc', 'build', 'scan.roc', f'--target={target}', '--output=foreign'], cwd=project, check=True)
-        module.write_text(source.replace('if arch == "x86_64"', f'if arch != "{foreign}"')
-                          .replace('Build.github!("src", "oriansj/bootstrap-seeds", "master")',
-                                   'Build.scan!("src", "scan", "", ["main.c"])')
-                          .replace('Build.github!("src", "oriansj/stage0-posix-x86", "3b9c2bb6d4155e4f2e5f642b5e0f59255dfc5934")',
-                                   'Build.scan!("src", "foreign", "", ["main.c"])'))
-        run('lock', f'run six lock on {foreign}')
-        partial = lock.read_text()
-        assert '\npending\t' in partial and '\nscan\t' in partial
-        run('build', f'run six lock on {foreign}')
-        run('update', 'IncompleteLock')
-        assert lock.read_text() == partial
-        # Simulate receipt of a peer's lock with only our scan pending.
-        completed = partial.replace(f'\t{foreign}\tscan', '\tPetalNet/six\t~0.1.0').replace('pending\t', 'scan\t')
-        local = next(line for line in partial.splitlines() if line.startswith('scan\t'))
-        digest = local.split('\t')[1]
-        lock.write_text(completed.replace(local, f'pending\t{digest}\t{os.uname().machine}\tscan'))
-        run('lock')
-        assert lock.read_text() == completed
+    assert (project / 'runtime/targets' / target / 'libhost.a').exists(), 'run `bash build.sh bundle` first to build both hosts'
+    subprocess.run(['roc', 'build', 'scan.roc', f'--target={target}', '--output=foreign'], cwd=project, check=True)
+    module.write_text(source.replace('if arch == "x86_64"', f'if arch != "{foreign}"')
+                      .replace('Build.github!("src", "oriansj/bootstrap-seeds", "master")',
+                               'Build.scan!("src", "scan", "", ["main.c"])')
+                      .replace('Build.github!("src", "oriansj/stage0-posix-x86", "3b9c2bb6d4155e4f2e5f642b5e0f59255dfc5934")',
+                               'Build.scan!("src", "foreign", "", ["main.c"])'))
+    run('lock', f'run six lock on {foreign}')
+    partial = lock.read_text()
+    assert '\npending\t' in partial and '\nscan\t' in partial
+    run('build', f'run six lock on {foreign}')
+    run('update', 'IncompleteLock')
+    assert lock.read_text() == partial
+    # Simulate receipt of a peer's lock with only our scan pending.
+    completed = partial.replace(f'\t{foreign}\tscan', '\tPetalNet/six\t~0.1.0').replace('pending\t', 'scan\t')
+    local = next(line for line in partial.splitlines() if line.startswith('scan\t'))
+    digest = local.split('\t')[1]
+    # An older pin shows that completing the scan resolves nothing again.
+    pin = next(line for line in completed.splitlines() if line.startswith('PetalNet/six\t'))
+    completed = completed.replace(pin, 'PetalNet/six\t~0.1.0\t27c862d6f3e15cc0ca2d27994b1c40ded65165ce\t' + 'a' * 64)
+    lock.write_text(completed.replace(local, f'pending\t{digest}\t{os.uname().machine}\tscan'))
+    run('lock')
+    assert lock.read_text() == completed
