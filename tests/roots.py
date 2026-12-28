@@ -87,12 +87,13 @@ run! = |_| {
 
     def fresh(name, tools, directory=cache):
         home = project / name
-        subprocess.run(['strace', '-qq', '-f', '-e', 'execve', '-o', 'trace', *command],
-                       cwd=project, env=dict(env, HOME=str(home), SIX_CACHE=str(directory)), check=True, timeout=60)
-        assert (project / 'trace').read_text().count('execve("/bin/check"') == tools
+        result = subprocess.run(['strace', '-qq', '-f', '-e', 'execve', '-o', 'trace', *command], cwd=project, check=True, timeout=60,
+                                env=dict(env, HOME=str(home), SIX_CACHE=str(directory)), stderr=subprocess.PIPE, text=True)
+        assert (project / 'trace').read_text().count('execve("/bin/check"') == tools, result.stderr
         store, = home.glob('.cache/six-0.2/*/store')
         assert (store / keys[0][0] / 'usr/bin/result').read_bytes() == b'result'
         assert (store / keys[0][1] / 'message').read_bytes() == b'read only\n'
+        return result.stderr
 
     def upload(key, blob):
         with socket.socket(socket.AF_UNIX) as client:
@@ -134,9 +135,26 @@ run! = |_| {
         assert upload(keys[0][0], signed(keys[0][0], 'other')) == b'\x01'
         assert tree.read_bytes() == published and not (cache / unused).exists()
 
+        # Connections that say nothing do not hold up one that asks.
+        idle = [socket.socket(socket.AF_UNIX) for _ in range(3)]
+        for client in idle:
+            client.connect(str(cache / 'socket'))
+        start = time.monotonic()
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(10)
+            client.connect(str(cache / 'socket'))
+            client.sendall(b'G' + keys[0][1].encode())
+            assert int.from_bytes(client.recv(4, socket.MSG_WAITALL), 'little') == len(message.read_bytes())
+        assert time.monotonic() - start < 1
+        for client in idle:
+            client.close()
+
         # Whoever can write the directory still cannot make a client accept anything else.
         tree.write_bytes(message.read_bytes())
         fresh('substituted', 1)
+        # An entry that could never be served gives way to a result that verifies.
+        assert upload(keys[0][0], published) == b'\x01' and tree.read_bytes() == published
+        fresh('repaired', 0)
         tree.unlink()
         assert upload(keys[0][0], signed(keys[0][0], 'other')) == b'\x01'
         fresh('without-output', 1)
@@ -153,6 +171,7 @@ run! = |_| {
     with socket.socket(socket.AF_UNIX) as listener:
         listener.bind(str(silent / 'socket'))
         listener.listen()
+        # The first step waits once; the driver then leaves the cache out of the rest.
         start = time.monotonic()
-        fresh('stalled', 2, silent)
-        assert 5 < time.monotonic() - start < 40
+        assert 'did not answer in time' in fresh('stalled', 2, silent)
+        assert 5 < time.monotonic() - start < 12

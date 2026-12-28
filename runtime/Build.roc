@@ -48,6 +48,8 @@ Build := [].{
 	}
 
 	# A read for a library call: the file at `path` in the output of the step `name`.
+	# Every step declared before that call is built first, so none of them can
+	# take an input from a step declared after it.
 	produced : Str, Str -> Str
 	produced = |name, path| "@${name}\t${path}"
 

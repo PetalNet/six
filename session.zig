@@ -32,6 +32,7 @@ pending: std.StringHashMapUnmanaged(Str) = .empty,
 jobs: std.ArrayList(Job) = .empty,
 results: std.AutoHashMapUnmanaged(usize, Str) = .empty,
 choices: usize = 0,
+stalled: bool = false,
 
 pub fn close(s: *Session) void {
     if (s.plan) |*p| p.kill(s.io);
@@ -348,7 +349,7 @@ fn start(s: *Session, id: usize) !void {
     const args = [_]Str{ s.worker, try s.cache("store"), file, "--copy-root" };
     const argc: usize = if (std.c.getenv("SIX_COPY_ROOT") != null) 4 else 3;
     var env = std.process.Environ.Map.init(s.alloc);
-    if (req == .run) {
+    if (req == .run and !s.stalled) {
         inline for (.{ "SIX_CACHE", "SIX_CACHE_PUBLIC_KEY", "SIX_CACHE_SIGNING_KEY" }) |key| {
             if (std.c.getenv(key)) |value| try env.put(key, std.mem.span(value));
         }
@@ -370,6 +371,12 @@ fn wait(s: *Session) !Str {
         const key = try s.alloc.alloc(u8, 64);
         var reader = pipe.readerStreaming(s.io, &.{});
         try reader.interface.readSliceAll(key);
+        // A worker that waited on the cache in vain says so; later steps do not ask it.
+        var note: [1]u8 = undefined;
+        if (try reader.interface.readSliceShort(&note) == 1 and note[0] == 'T' and !s.stalled) {
+            s.stalled = true;
+            std.debug.print("six: the cache did not answer in time; the rest of this build runs without it\n", .{});
+        }
         const output = try std.fs.path.join(s.alloc, &.{ s.root, "store", key, job.output });
         try s.files.append(s.alloc, try s.stamp(output));
         try s.results.put(s.alloc, job.id, key);

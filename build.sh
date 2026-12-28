@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run with Zig 0.17.1 and Roc 0.1.0 on PATH.
+# `build.sh bundle [VERSION]` builds the host for both Linux targets and the
+# release bundle; tests/lock.py needs both hosts.
 set -euo pipefail
 mkdir -p .six
 arches=("$(uname -m)")

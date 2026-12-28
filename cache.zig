@@ -9,6 +9,7 @@ const limit = 256 << 20;
 // Archives with more entries are refused when a result is unpacked.
 const max_entries = 200_000;
 // A cache that takes longer than this counts as a miss; the step then runs here.
+// A blob adds one second for every 8 MiB it announces.
 const header_ms = 2_000;
 const exchange_ms = 5_000;
 
@@ -34,6 +35,10 @@ const Conn = struct {
         // A full backlog answers EAGAIN, which is a miss like any other failure.
         if (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.ConnectFailed;
         return .{ .fd = fd, .deadline = now() + exchange_ms };
+    }
+
+    fn extended(c: Conn, size: usize) Conn {
+        return .{ .fd = c.fd, .deadline = now() + exchange_ms + @as(i64, @intCast(size >> 13)) };
     }
 
     fn wait(c: Conn, events: i16) !void {
@@ -82,7 +87,7 @@ const Conn = struct {
         const n = std.mem.readInt(u32, &size, .little);
         if (n <= 64 or n > limit) return error.BadSize;
         const bytes = try alloc.alloc(u8, n);
-        try c.read(bytes);
+        try c.extended(n).read(bytes);
         return bytes;
     }
 
@@ -90,7 +95,7 @@ const Conn = struct {
         var size: [4]u8 = undefined;
         std.mem.writeInt(u32, &size, @intCast(blob.len), .little);
         try c.write(&size);
-        try c.write(blob);
+        try c.extended(blob.len).write(blob);
     }
 };
 
@@ -114,8 +119,9 @@ fn verify(public: Ed.PublicKey, key: [64]u8, blob: Str) !void {
     try Ed.Signature.fromBytes(blob[0..64].*).verifyStrict(&message(key, blob[64..]), public);
 }
 
-// Serves one request per connection: `G` or `P`, a hex action key, and for `P` a blob.
-// It stores only blobs the trusted key signed for that action, and never replaces one.
+// Serves one request per connection, each on its own thread: `G` or `P`, a hex
+// action key, and for `P` a blob. It stores only blobs the trusted key signed for
+// that action, and replaces an entry only if that entry does not verify.
 pub fn serve(io: Io, alloc: Allocator, path: Str, public_hex: Str) !void {
     const public = try publicKey(public_hex);
     const dir = try Io.Dir.cwd().createDirPathOpen(io, path, .{});
@@ -128,11 +134,30 @@ pub fn serve(io: Io, alloc: Allocator, path: Str, public_hex: Str) !void {
     defer server.deinit(io);
     while (true) {
         const connection = try server.accept(io);
-        defer connection.close(io);
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        handle(io, arena.allocator(), dir, public, connection.socket.handle) catch continue;
+        // Without a thread to spare, the connection is served here and others wait.
+        const thread = std.Thread.spawn(.{}, connected, .{ io, dir, public, connection }) catch {
+            connected(io, dir, public, connection);
+            continue;
+        };
+        thread.detach();
     }
+}
+
+fn connected(io: Io, dir: Io.Dir, public: Ed.PublicKey, connection: Io.net.Stream) void {
+    defer connection.close(io);
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    handle(io, arena.allocator(), dir, public, connection.socket.handle) catch {};
+}
+
+// Whoever can write the directory must not make the server read elsewhere or wait.
+fn stored(io: Io, alloc: Allocator, dir: Io.Dir, key: [64]u8) !Str {
+    const stat = try dir.statFile(io, &key, .{ .follow_symlinks = false });
+    if (stat.kind != .file or stat.size > limit) return error.InvalidEntry;
+    const file = try dir.openFile(io, &key, .{ .follow_symlinks = false, .allow_directory = false });
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(alloc, .limited(limit + 1));
 }
 
 fn handle(io: Io, alloc: Allocator, dir: Io.Dir, public: Ed.PublicKey, fd: linux.fd_t) !void {
@@ -146,23 +171,23 @@ fn handle(io: Io, alloc: Allocator, dir: Io.Dir, public: Ed.PublicKey, fd: linux
         else => return error.InvalidKey,
     };
     switch (head[0]) {
-        'G' => {
-            // Whoever can write the directory must not make the server read elsewhere or wait.
-            const stat = try dir.statFile(io, &key, .{ .follow_symlinks = false });
-            if (stat.kind != .file or stat.size > limit) return error.InvalidEntry;
-            const file = try dir.openFile(io, &key, .{ .follow_symlinks = false, .allow_directory = false });
-            defer file.close(io);
-            var reader = file.reader(io, &.{});
-            try conn.writeBlob(try reader.interface.allocRemaining(alloc, .limited(limit + 1)));
-        },
+        'G' => try conn.writeBlob(try stored(io, alloc, dir, key)),
         'P' => {
             const blob = try conn.readBlob(alloc);
             try verify(public, key, blob);
             var file = try dir.createFileAtomic(io, &key, .{});
             defer file.deinit(io);
             try file.file.writeStreamingAll(io, blob);
-            file.link(io) catch |err| if (err != error.PathAlreadyExists) return err;
-            try conn.write(&.{1});
+            file.link(io) catch |err| {
+                if (err != error.PathAlreadyExists) return err;
+                // The first result stays, unless what is there could never be served.
+                const kept = stored(io, alloc, dir, key) catch "";
+                if (kept.len <= 64 or std.meta.isError(verify(public, key, kept))) {
+                    try dir.deleteFile(io, &key);
+                    file.link(io) catch |again| if (again != error.PathAlreadyExists) return again;
+                }
+            };
+            try conn.extended(0).write(&.{1});
         },
         else => return error.BadOperation,
     }
@@ -233,8 +258,9 @@ pub const Client = struct {
         defer _ = linux.close(conn.fd);
         try conn.write("P" ++ key);
         try conn.writeBlob(mem[0 .. 64 + payload.len]);
+        // The server verifies and stores the result before it answers.
         var reply: [1]u8 = undefined;
-        try conn.read(&reply);
+        try conn.extended(payload.len).read(&reply);
         if (reply[0] != 1) return error.UploadFailed;
     }
 };
