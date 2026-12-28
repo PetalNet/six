@@ -39,6 +39,18 @@ Build := [].{
 		"{\"key\":${quote(ref)},\"output\":${quote(output)},\"path\":${quote(path)}}"
 	}
 
+	# Asks the library program `library` for steps. Its answer is cached by the
+	# program, the argument and the contents of the files in `reads`.
+	choose! : Str, Str, List(Str) => {}
+	choose! = |library, argument, reads| {
+		_ = Kernel.call!(Str.join_with([library, argument].concat(reads), "\t"))
+		{}
+	}
+
+	# A read for a library call: the file at `path` in the output of the step `name`.
+	produced : Str, Str -> Str
+	produced = |name, path| "@${name}\t${path}"
+
 	source! : Str => Str
 	source! = |path| {
 		name = "source:${path}"

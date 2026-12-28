@@ -40,6 +40,7 @@ run! = |command| {
 		}
 	}
 	var $nodes = []
+	var $built = []
 	var $query = Kernel.call!("plan")
 	while $query != "done" {
 		graph = if $query.starts_with("@package\t") or $query.starts_with("@scan\t") {
@@ -47,7 +48,12 @@ run! = |command| {
 		} else if $query.starts_with("\t") {
 			$query.drop_prefix("\t")
 		} else {
-			key = Kernel.call!("identify\t${$query}")
+			# A choice may read the output of a step declared earlier; build what is declared first.
+			first = Kernel.call!("identify\t${$query}")
+			key = if first == "flush" {
+				$built = build!($nodes, $built)
+				Kernel.call!("identify\t${$query}")
+			} else first
 			cached = Kernel.call!("lookup\t${key}")
 			if cached == "" {
 				response = Kernel.call!("choose")
@@ -71,8 +77,18 @@ run! = |command| {
 		}
 		$query = Kernel.call!("next")
 	}
-	var $tasks = []
-	for name in $nodes {
+	_ = build!($nodes, $built)
+	_ = Kernel.call!("commit")
+	0
+}
+
+# Runs every declared step that has not run yet. `built` holds the dependencies
+# of the steps that already ran, and the result adds those of the new ones.
+build! : List(Str), List(List(U64)) => List(List(U64))
+build! = |nodes, built| {
+	done = built.len()
+	var $tasks = built
+	for name in nodes.drop_first(done) {
 		dependencies = Kernel.call!("inputs\t${name}")
 		var $deps = []
 		for d in dependencies.split_on(",") {
@@ -83,10 +99,10 @@ run! = |command| {
 		$tasks = $tasks.append($deps)
 	}
 	tasks = $tasks
-	var $state = match Scheduler.prepare(tasks) {
+	var $state = match Scheduler.prepare(tasks, done) {
 		Err(_) => {
 			_ = Kernel.call!("invalid")
-			return 1
+			return tasks
 		}
 		Ok(s) => s
 	}
@@ -95,7 +111,7 @@ run! = |command| {
 		match Scheduler.dispatch($state, 4) {
 			Err(_) => {
 				_ = Kernel.call!("invalid")
-				return 1
+				return tasks
 			}
 			Ok((state, batch)) => {
 				for id in batch {
@@ -103,7 +119,10 @@ run! = |command| {
 				}
 				completed = Kernel.call!("wait")
 				match U64.from_str(completed) {
-					Err(_) => return 1
+					Err(_) => {
+						_ = Kernel.call!("invalid")
+						return tasks
+					}
 					Ok(id) => {
 						$state = Scheduler.finish(state, id)
 					}
@@ -111,6 +130,5 @@ run! = |command| {
 			}
 		}
 	}
-	_ = Kernel.call!("commit")
-	0
+	tasks
 }

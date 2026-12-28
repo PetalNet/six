@@ -1,23 +1,25 @@
 Scheduler := [].{
 	State : { waiting : List(U64), children : List(List(U64)), ready : List(U64), running : List(U64), left : U64 }
 
-	prepare : List(List(U64)) -> Try(State, [Cycle])
-	prepare = |tasks| {
+	# The first `done` tasks finished in an earlier round and are never dispatched again.
+	prepare : List(List(U64)), U64 -> Try(State, [Cycle])
+	prepare = |tasks, done| {
 		var $children = tasks.map(|_| [])
 		var $waiting = []
 		var $ready = []
 		for deps in tasks {
 			id = $waiting.len()
-			if deps.is_empty() {
+			pending = if id < done [] else deps.drop_if(|dep| dep < done)
+			if id >= done and pending.is_empty() {
 				$ready = $ready.append(id)
 			}
-			$waiting = $waiting.append(deps.len())
-			for dep in deps {
+			$waiting = $waiting.append(pending.len())
+			for dep in pending {
 				old = $children.get(dep) ?? []
 				$children = $children.set(dep, old.append(id)) ?? []
 			}
 		}
-		initial = { waiting: $waiting, children: $children, ready: $ready, running: [], left: tasks.len() }
+		initial = { waiting: $waiting, children: $children, ready: $ready, running: [], left: tasks.len() - done }
 		var $probe = initial
 		while $probe.left != 0 {
 			match dispatch($probe, 1) {
@@ -66,7 +68,7 @@ Scheduler := [].{
 
 expect {
 	graph = [[1, 2], [], []]
-	match Scheduler.prepare(graph) {
+	match Scheduler.prepare(graph, 0) {
 		Err(_) => Bool.False
 		Ok(s) => {
 			(start, batch) = Scheduler.dispatch(s, 2) ?? (s, [])
@@ -77,5 +79,20 @@ expect {
 }
 
 expect {
-	Scheduler.prepare([[1], [0], []]) == Err(Cycle)
+	Scheduler.prepare([[1], [0], []], 0) == Err(Cycle)
+}
+
+expect {
+	# Task 0 is finished: 1 waits only for 2, and 3 has nothing left to wait for.
+	match Scheduler.prepare([[], [0, 2], [], [0]], 1) {
+		Err(_) => Bool.False
+		Ok(s) => {
+			(start, batch) = Scheduler.dispatch(s, 4) ?? (s, [])
+			s.left == 3 and batch == [2, 3] and Scheduler.finish(start, 2).ready == [1]
+		}
+	}
+}
+
+expect {
+	Scheduler.prepare([[], [2], [1]], 1) == Err(Cycle)
 }

@@ -283,6 +283,14 @@ fn identify(s: *Session, query: Str, scan: bool) !Str {
     s.library = fields.next().?;
     if (s.library.len == 0 or std.mem.indexOfAny(u8, s.library, "/\x00") != null) return error.InvalidLibrary;
     const args = fields.next() orelse return error.NoArguments;
+    // A read of `@step` and the path that follows names a file in that step's output.
+    var reads = fields;
+    while (reads.next()) |p| {
+        if (!std.mem.startsWith(u8, p, "@")) continue;
+        if (scan or reads.next() == null) return error.InvalidRead;
+        const id = s.names.get(p[1..]) orelse return error.MissingDependency;
+        if (!s.results.contains(id)) return "flush";
+    }
     var hash = Sha.init(.{});
     const lib = try s.digests.getOrPut(s.alloc, s.library);
     if (!lib.found_existing) {
@@ -294,10 +302,21 @@ fn identify(s: *Session, query: Str, scan: bool) !Str {
     var data: std.ArrayList(u8) = .empty;
     try data.appendSlice(s.alloc, args);
     while (fields.next()) |p| {
-        const bytes = (try s.readInput(p, 16 << 20)).bytes;
+        var name = p;
+        const bytes = if (std.mem.startsWith(u8, p, "@")) blk: {
+            const rel = fields.next().?;
+            var parts = std.mem.splitScalar(u8, rel, '/');
+            while (parts.next()) |part| if (part.len == 0 or eql(u8, part, ".") or eql(u8, part, "..")) return error.InvalidRead;
+            if (std.mem.indexOfScalar(u8, rel, 0) != null) return error.InvalidRead;
+            // Store trees hold no links, and a finished step's output never changes.
+            const path = try std.fs.path.join(s.alloc, &.{ s.root, "store", s.results.get(s.names.get(p[1..]).?).?, rel });
+            try s.files.append(s.alloc, try s.stamp(path));
+            name = try std.fmt.allocPrint(s.alloc, "{s}/{s}", .{ p, rel });
+            break :blk try cwd.readFileAlloc(s.io, path, s.alloc, .limited((16 << 20) + 1));
+        } else (try s.readInput(p, 16 << 20)).bytes;
         if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         try data.append(s.alloc, '\t');
-        try data.appendSlice(s.alloc, try std.json.Stringify.valueAlloc(s.alloc, .{ .path = p, .bytes = bytes }, .{}));
+        try data.appendSlice(s.alloc, try std.json.Stringify.valueAlloc(s.alloc, .{ .path = name, .bytes = bytes }, .{}));
     }
     s.payload = data.items;
     hash.update(s.payload);
@@ -491,6 +510,7 @@ pub fn call(s: *Session, message: Str) !Str {
         if (!s.unchanged(s.files.items)) return error.InputChanged;
         var it = s.pending.iterator();
         while (it.next()) |pair| try s.write(pair.key_ptr.*, pair.value_ptr.*);
+        s.pending.clearRetainingCapacity();
     }
     if (eql(u8, op, "commit")) {
         if (s.results.count() != s.requests.items.len) return error.Incomplete;
