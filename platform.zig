@@ -420,6 +420,7 @@ fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, op: Str) !void {
         const api = try std.fmt.allocPrint(alloc, "https://github.com/{s}/releases/latest/download/six-package", .{repo});
         var manifest = Io.Writer.fixed(buf.buffer[0..1024]);
         const response = try client.fetch(.{ .location = .{ .url = api }, .response_writer = &manifest, .redirect_behavior = .init(5) });
+        if (response.status == .not_found) return;
         if (response.status == .forbidden or response.status == .too_many_requests) return error.GitHubRateLimited;
         if (response.status != .ok) return error.ReleaseUnavailable;
         const path = std.mem.trimEnd(u8, manifest.buffered(), "\r\n");

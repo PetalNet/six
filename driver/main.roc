@@ -28,9 +28,12 @@ run! = |command| {
 		}
 		return status
 	}
-	if lock.contains("\npending\t") {
-		_ = Kernel.call!("unlocked")
-		return 1
+	for line in lock.split_on("\n") {
+		if line.starts_with("pending\t") {
+			arch = line.split_on("\t").get(2) ?? ""
+			_ = Kernel.call!("needs-scan\t${arch}")
+			return 1
+		}
 	}
 	var $nodes = []
 	var $query = Kernel.call!("plan")

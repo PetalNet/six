@@ -128,6 +128,13 @@ choose = |input| {
         run('lock', f'run six lock on {foreign}')
         partial = lock.read_text()
         assert '\npending\t' in partial and '\nscan\t' in partial
-        run('build', 'RunSixLock')
+        run('build', f'run six lock on {foreign}')
         run('update', 'IncompleteLock')
         assert lock.read_text() == partial
+        # Simulate receipt of a peer's lock with only our scan pending.
+        completed = partial.replace(f'\t{foreign}\tscan', '\tPetalNet/six\t~0.1.0').replace('pending\t', 'scan\t')
+        local = next(line for line in partial.splitlines() if line.startswith('scan\t'))
+        digest = local.split('\t')[1]
+        lock.write_text(completed.replace(local, f'pending\t{digest}\t{os.uname().machine}\tscan'))
+        run('lock')
+        assert lock.read_text() == completed

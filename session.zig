@@ -152,7 +152,7 @@ fn updateHeader(s: *Session) !void {
                 try Io.File.stderr().writeStreamingAll(s.io, result.stderr);
                 return error.ReleaseUnavailable;
             }
-            if (eql(u8, url, result.stdout)) continue;
+            if (result.stdout.len == 0 or eql(u8, url, result.stdout)) continue;
             try output.appendSlice(s.alloc, text[cursor..first]);
             try output.appendSlice(s.alloc, result.stdout);
             cursor = i;
