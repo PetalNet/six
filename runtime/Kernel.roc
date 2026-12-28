@@ -1,0 +1,3 @@
+Kernel := [].{
+	call! : Str => Str
+}
