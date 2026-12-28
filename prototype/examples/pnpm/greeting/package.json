@@ -1,9 +1,0 @@
-{
-  "name": "greeting",
-  "version": "1.0.0",
-  "type": "module",
-  "exports": "./dist/index.js",
-  "scripts": {
-    "build": "mkdir -p dist && cp src/index.js dist/index.js"
-  }
-}
