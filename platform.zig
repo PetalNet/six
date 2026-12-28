@@ -7,7 +7,9 @@ const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 const Cache = @import("cache.zig").Client;
 
-const Format = enum { @"tar.gz", @"tar.xz", @"tar.zst", file, tar, deb };
+/// What a download is: an archive to unpack, or one file kept as it is, which
+/// `executable` also marks as a program.
+const Format = enum { @"tar.gz", @"tar.xz", @"tar.zst", file, executable, tar, deb };
 pub const Request = union(enum) {
     fetch: struct { url: Str, sha256: Str, strip: u8 = 0, format: Format = .@"tar.gz" },
     text: struct { path: ?Str = null, bytes: Str = "", executable: bool = false },
@@ -83,7 +85,7 @@ fn unpack(io: Io, dir: Dir, archive: Str, strip: u8, outer: Format) !void {
             zstd = std.compress.zstd.Decompress.init(&compressed, buffer, .{});
             break :blk &zstd.reader;
         },
-        .file, .deb => unreachable,
+        .file, .executable, .deb => unreachable,
     };
     defer if (format == .@"tar.xz") xz.deinit();
     var name: [4096]u8 = undefined;
@@ -308,7 +310,7 @@ const Store = struct {
         var hash: [32]u8 = undefined;
         Sha.hash(buf.buffered(), &hash, .{});
         if (!eql(u8, &std.fmt.bytesToHex(hash, .lower), f.sha256)) return error.HashMismatch;
-        if (f.format == .file) return dest.writeFile(s.io, .{ .sub_path = "source", .data = buf.buffered() });
+        if (f.format == .file or f.format == .executable) return dest.writeFile(s.io, .{ .sub_path = "source", .data = buf.buffered(), .flags = .{ .permissions = .fromMode(if (f.format == .file) 0o644 else 0o755) } });
         const src = try dest.createDirPathOpen(s.io, "source", .{ .open_options = .{ .iterate = true } });
         defer src.close(s.io);
         try unpack(s.io, src, buf.buffered(), f.strip, f.format);
@@ -490,7 +492,7 @@ fn actionKey(s: Store, req: Request) ![64]u8 {
         },
         .fetch => |f| {
             try digest(f.sha256);
-            if (f.format == .file and f.strip != 0) return error.InvalidStrip;
+            if ((f.format == .file or f.format == .executable) and f.strip != 0) return error.InvalidStrip;
             hash.update(@tagName(f.format));
             hash.update(":");
             hash.update(&.{f.strip});
@@ -657,6 +659,13 @@ test "archive keys pin content and strip count, independent of mirror" {
     try std.testing.expectEqual(key, try actionKey(store, req));
     req.fetch.strip = 0;
     try std.testing.expect(!eql(u8, &key, &try actionKey(store, req)));
+    // The same bytes kept as a file and as a program are two results, and neither has directories to strip.
+    req.fetch.format = .file;
+    const file = try actionKey(store, req);
+    req.fetch.format = .executable;
+    try std.testing.expect(!eql(u8, &file, &try actionKey(store, req)));
+    req.fetch.strip = 1;
+    try std.testing.expectError(error.InvalidStrip, actionKey(store, req));
 }
 
 test "action keys depend on file bytes and executable mode" {

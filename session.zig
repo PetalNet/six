@@ -330,11 +330,29 @@ fn pack(s: *Session, tar: *std.tar.Writer, dir: Io.Dir, path: Str, prefix: Str) 
     }
 }
 
+/// Refuses a path that could leave the store entry it is read from.
+fn contained(path: Str) !void {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| if (part.len == 0 or eql(u8, part, ".") or eql(u8, part, "..")) return error.InvalidRead;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidRead;
+}
+
 fn identify(s: *Session, query: Str, scan: bool) !Str {
     var fields = std.mem.splitScalar(u8, try s.alloc.dupe(u8, query), '\t');
     s.library = fields.next().?;
-    if (s.library.len == 0 or std.mem.indexOfAny(u8, s.library, "/\x00") != null) return error.InvalidLibrary;
+    // A library is a project file, or `/step` and the path of a file in that step's output.
+    const produced = std.mem.startsWith(u8, s.library, "/");
+    const name = s.library[@intFromBool(produced)..];
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null or (!produced and std.mem.indexOfScalar(u8, name, '/') != null)) return error.InvalidLibrary;
+    const inside = if (produced) fields.next() orelse return error.InvalidLibrary else "";
+    if (produced and scan) return error.InvalidLibrary;
     const args = fields.next() orelse return error.NoArguments;
+    if (produced) {
+        try contained(inside);
+        const id = s.names.get(name) orelse return error.MissingDependency;
+        const key = s.results.get(id) orelse return "flush";
+        s.library = try std.fs.path.join(s.alloc, &.{ s.root, "store", key, inside });
+    }
     // A read of `@step` and the path that follows names a file in that step's output.
     var reads = fields;
     while (reads.next()) |p| {
@@ -346,29 +364,30 @@ fn identify(s: *Session, query: Str, scan: bool) !Str {
     var hash = Sha.init(.{});
     const lib = try s.digests.getOrPut(s.alloc, s.library);
     if (!lib.found_existing) {
-        const binary = try s.readInput(s.library, 64 << 20);
-        Sha.hash(binary.bytes, &lib.value_ptr.hash, .{});
-        lib.value_ptr.machine = if (binary.bytes.len >= 20 and std.mem.startsWith(u8, binary.bytes, "\x7fELF")) std.mem.readInt(u16, binary.bytes[18..20], .little) else 0;
+        // Store trees hold no links, and a finished step's output never changes.
+        const binary = if (produced) blk: {
+            try s.files.append(s.alloc, try s.stamp(s.library));
+            break :blk try cwd.readFileAlloc(s.io, s.library, s.alloc, .limited(64 << 20));
+        } else (try s.readInput(s.library, 64 << 20)).bytes;
+        Sha.hash(binary, &lib.value_ptr.hash, .{});
+        lib.value_ptr.machine = if (binary.len >= 20 and std.mem.startsWith(u8, binary, "\x7fELF")) std.mem.readInt(u16, binary[18..20], .little) else 0;
     }
     hash.update(&lib.value_ptr.hash);
     var data: std.ArrayList(u8) = .empty;
     try data.appendSlice(s.alloc, args);
     while (fields.next()) |p| {
-        var name = p;
+        var read = p;
         const bytes = if (std.mem.startsWith(u8, p, "@")) blk: {
             const rel = fields.next().?;
-            var parts = std.mem.splitScalar(u8, rel, '/');
-            while (parts.next()) |part| if (part.len == 0 or eql(u8, part, ".") or eql(u8, part, "..")) return error.InvalidRead;
-            if (std.mem.indexOfScalar(u8, rel, 0) != null) return error.InvalidRead;
-            // Store trees hold no links, and a finished step's output never changes.
+            try contained(rel);
             const path = try std.fs.path.join(s.alloc, &.{ s.root, "store", s.results.get(s.names.get(p[1..]).?).?, rel });
             try s.files.append(s.alloc, try s.stamp(path));
-            name = try std.fmt.allocPrint(s.alloc, "{s}/{s}", .{ p, rel });
+            read = try std.fmt.allocPrint(s.alloc, "{s}/{s}", .{ p, rel });
             break :blk try cwd.readFileAlloc(s.io, path, s.alloc, .limited((16 << 20) + 1));
         } else (try s.readInput(p, 16 << 20)).bytes;
         if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         try data.append(s.alloc, '\t');
-        try data.appendSlice(s.alloc, try std.json.Stringify.valueAlloc(s.alloc, .{ .path = name, .bytes = bytes }, .{}));
+        try data.appendSlice(s.alloc, try std.json.Stringify.valueAlloc(s.alloc, .{ .path = read, .bytes = bytes }, .{}));
     }
     s.payload = data.items;
     hash.update(s.payload);

@@ -86,6 +86,16 @@ BODY
     (project / 'words').write_text('alpha epsilon')
     assert build(chained, '1 choices, 7 steps')[0] == 1
 
+    # The program of a choice can itself come from a step. It is known by its
+    # bytes, so the graph it gave as a project file still counts.
+    def staged(argument, step='source:expand', path='source'):
+        return [listing, '_ = Build.source!("expand")',
+                f'Build.choose!(Build.produced("{step}", "{path}"), "{argument}", [Build.produced("list", "list")])']
+    assert build(staged(''), '0 choices, 6 steps')[0] == 0
+    assert build(staged('other'), '1 choices, 6 steps')[0] == 0
+    build(staged('', step='absent'), 'MissingDependency')
+    build(staged('', path='../source'), 'InvalidRead')
+
     # A step that fails, or steps that need each other, end the build by name.
     failing = [emit('list', 'Build.source!("host")'), 'Build.choose!("expand", "", [Build.produced("list", "list")])']
     assert build(failing, 'ActionFailed')[0] == 1

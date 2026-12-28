@@ -40,16 +40,18 @@ Build := [].{
 	}
 
 	# Asks the library program `library` for steps. Its answer is cached by the
-	# program, the argument and the contents of the files in `reads`.
+	# program, the argument and the contents of the files in `reads`. The program
+	# is a file in the project, or with `produced` a file an earlier step made.
 	choose! : Str, Str, List(Str) => {}
 	choose! = |library, argument, reads| {
-		_ = Kernel.call!(Str.join_with([library, argument].concat(reads), "\t"))
+		program = if library.starts_with("@") "/${library.drop_prefix("@")}" else library
+		_ = Kernel.call!(Str.join_with([program, argument].concat(reads), "\t"))
 		{}
 	}
 
-	# A read for a library call: the file at `path` in the output of the step `name`.
-	# Every step declared before that call is built first, so none of them can
-	# take an input from a step declared after it.
+	# A read for a library call, or its program: the file at `path` in the output
+	# of the step `name`. Every step declared before that call is built first, so
+	# none of them can take an input from a step declared after it.
 	produced : Str, Str -> Str
 	produced = |name, path| "@${name}\t${path}"
 
