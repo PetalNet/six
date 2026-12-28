@@ -68,6 +68,8 @@ BODY
     assert build([tree(), read], '0 choices, 4 steps') == 1
 
     for body, error in [
+        ([tree(), read.replace('"tree", "tree"', '"tree", "digest"')], 'InvalidInput'),
+        ([tree(data='"/out/tree/data"')], 'InvalidPath'),
         ([tree(data='"/tmp/out/data"')], 'InvalidPath'),
         ([tree(data='"/proc/data"')], 'InvalidPath'),
         ([tree(data='"/opt/../data"')], 'InvalidPath'),

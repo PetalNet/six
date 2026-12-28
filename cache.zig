@@ -133,7 +133,15 @@ pub fn serve(io: Io, alloc: Allocator, path: Str, public_hex: Str) !void {
     var server = try addr.listen(io, .{});
     defer server.deinit(io);
     while (true) {
-        const connection = try server.accept(io);
+        const connection = server.accept(io) catch |err| switch (err) {
+            // Too many clients at once is no reason to stop serving the next ones.
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
+                var pause: linux.timespec = .{ .sec = 0, .nsec = 50_000_000 };
+                _ = linux.nanosleep(&pause, null);
+                continue;
+            },
+            else => return err,
+        };
         // Without a thread to spare, the connection is served here and others wait.
         const thread = std.Thread.spawn(.{}, connected, .{ io, dir, public, connection }) catch {
             connected(io, dir, public, connection);
@@ -183,7 +191,8 @@ fn handle(io: Io, alloc: Allocator, dir: Io.Dir, public: Ed.PublicKey, fd: linux
                 // The first result stays, unless what is there could never be served.
                 const kept = stored(io, alloc, dir, key) catch "";
                 if (kept.len <= 64 or std.meta.isError(verify(public, key, kept))) {
-                    try dir.deleteFile(io, &key);
+                    // Whatever is there, and whoever else is repairing it at the same time.
+                    try dir.deleteTree(io, &key);
                     file.link(io) catch |again| if (again != error.PathAlreadyExists) return again;
                 }
             };

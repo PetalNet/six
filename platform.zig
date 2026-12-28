@@ -140,24 +140,37 @@ fn unpack(io: Io, dir: Dir, archive: Str, strip: u8, outer: Format) !void {
     if (stream.remaining == .nothing) return error.ArchiveTooLarge;
     // Resolve chains without ever creating a host symlink. A directory
     // containing another link could expand recursively or depend on order.
-    for (links.keys(), links.values()) |path, first| {
-        var target = first;
-        var hops: usize = 0;
-        while (links.get(target)) |next| {
-            hops += 1;
-            if (hops > 40) return error.UnsafeLink;
-            target = next;
+    // A link whose target appears only once another link exists waits for a
+    // later pass, so the order of the archive does not decide the result.
+    var waiting = links.count();
+    var done = try a.alloc(bool, waiting);
+    @memset(done, false);
+    while (waiting != 0) {
+        const before = waiting;
+        for (links.keys(), links.values(), 0..) |path, first, i| {
+            if (done[i]) continue;
+            var target = first;
+            var hops: usize = 0;
+            while (links.get(target)) |next| {
+                hops += 1;
+                if (hops > 40) return error.UnsafeLink;
+                target = next;
+            }
+            const stat = dir.statFile(io, target, .{}) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => continue,
+                else => return err,
+            };
+            if (stat.kind == .directory) {
+                for (links.keys()) |p| if (std.mem.startsWith(u8, p, target) and p.len > target.len and p[target.len] == '/') return error.UnsafeLink;
+            }
+            if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
+            try transfer(io, dir, target, dir, path, .archive, 0);
+            done[i] = true;
+            waiting -= 1;
         }
-        // A link to a path the archive does not hold stays absent: it could not be read either.
-        const stat = dir.statFile(io, target, .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => return err,
-        };
-        if (stat.kind == .directory) {
-            for (links.keys()) |p| if (std.mem.startsWith(u8, p, target) and p.len > target.len and p[target.len] == '/') return error.UnsafeLink;
-        }
-        if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
-        try transfer(io, dir, target, dir, path, .archive, 0);
+        // What is left points at paths the archive does not hold; such a link
+        // stays absent, as it could not be read either.
+        if (waiting == before) break;
     }
 }
 
@@ -349,10 +362,7 @@ const Store = struct {
                 try args.appendSlice(gpa, &.{ "--ro-bind", try s.dir.realPathFileAlloc(io, src, gpa), dst });
             }
         }
-        for (a.env) |v| {
-            if (v.name.len == 0 or std.mem.indexOfScalar(u8, v.name, '=') != null) return error.InvalidEnvironment;
-            try args.appendSlice(gpa, &.{ "--setenv", v.name, v.value });
-        }
+        for (a.env) |v| try args.appendSlice(gpa, &.{ "--setenv", v.name, v.value });
         try args.append(gpa, "--");
         try args.appendSlice(gpa, a.argv);
         for (args.items) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArgument;
@@ -492,15 +502,22 @@ fn actionKey(s: Store, req: Request) ![64]u8 {
                 inline for (.{ "proc", "dev" }) |own| if (eql(u8, top, own)) return error.InvalidTreeOutput;
                 if (a.root == .work and eql(u8, top, "tmp")) return error.InvalidTreeOutput;
             }
+            for (a.env) |v| if (v.name.len == 0 or std.mem.indexOfAny(u8, v.name, "=\x00") != null or std.mem.indexOfScalar(u8, v.value, 0) != null) return error.InvalidEnvironment;
+            for (a.argv) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArgument;
             for (a.inputs) |input| {
                 try digest(input.key);
                 try relative(input.output);
+                // The digest stored beside an output stands for that output in a key, so it is never an input itself.
+                if (eql(u8, input.output, "digest")) return error.InvalidInput;
                 if (a.root == .work and std.mem.startsWith(u8, input.path, "/")) {
                     // An absolute path is a read-only mount outside the work directory.
-                    try relative(input.path[1..]);
-                    var parts = std.mem.splitScalar(u8, input.path[1..], '/');
+                    const path = input.path[1..];
+                    try relative(path);
+                    var parts = std.mem.splitScalar(u8, path, '/');
                     const top = parts.first();
                     inline for (.{ "proc", "dev", "tmp" }) |own| if (eql(u8, top, own)) return error.InvalidPath;
+                    // A mount in the tree a step publishes would leave an entry the step did not write.
+                    if (a.tree) |tree| if (std.mem.startsWith(u8, path, tree) and (path.len == tree.len or path[tree.len] == '/')) return error.InvalidPath;
                 } else if (a.root == .work or !eql(u8, input.path, ".")) try relative(input.path);
                 hash.update(input.path);
                 hash.update("\x00");
@@ -676,6 +693,20 @@ test "action keys depend on file bytes and executable mode" {
         source.run.output = name;
         try std.testing.expectError(error.InvalidOutput, actionKey(store, source));
     }
+    // The stored digest cannot be mounted in place of the output it describes.
+    source = req;
+    source.run.inputs = &.{.{ .path = "tool", .key = key, .output = "digest" }};
+    try std.testing.expectError(error.InvalidInput, actionKey(store, source));
+    // Nothing is mounted inside the tree a step publishes.
+    source = req;
+    source.run.capture = false;
+    source.run.tree = "out/tree";
+    for ([_]Str{ "/out/tree", "/out/tree/lib" }) |mount| {
+        source.run.inputs = &.{.{ .path = mount, .key = key, .output = "file" }};
+        try std.testing.expectError(error.InvalidPath, actionKey(store, source));
+    }
+    source.run.inputs = &.{.{ .path = "/out/trees", .key = key, .output = "file" }};
+    _ = try actionKey(store, source);
 }
 
 test "materialize forward link chains without creating filesystem symlinks" {
@@ -690,10 +721,16 @@ test "materialize forward link chains without creating filesystem symlinks" {
     try tar.writeLink("src/second", "target", .{});
     try tar.writeFileBytes("src/target", "content", .{});
     try tar.writeLink("src/share/doc", "../another-package/doc", .{});
+    // A link through a linked directory works whichever of the two comes first.
+    try tar.writeLink("src/early", "linked/inner", .{});
+    try tar.writeLink("src/linked", "real", .{});
+    try tar.writeFileBytes("src/real/inner", "inside", .{});
+    try tar.writeLink("src/late", "linked/inner", .{});
     try tar.finishPedantically();
     try gzip.finish();
     try unpack(std.testing.io, tmp.dir, out.buffered(), 1, .@"tar.gz");
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "share", .{}));
+    for ([_]Str{ "early", "late", "linked/inner" }) |path| try std.testing.expectEqualStrings("inside", try tmp.dir.readFile(std.testing.io, path, &buf));
     const st = try tmp.dir.statFile(std.testing.io, "bin/first", .{ .follow_symlinks = false });
     try std.testing.expect(st.kind == .file);
     try std.testing.expectEqualStrings("content", try tmp.dir.readFile(std.testing.io, "bin/first", &buf));
