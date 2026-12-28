@@ -174,7 +174,10 @@ const Store = struct {
         try relative(a.output);
         if (std.mem.indexOfScalar(u8, a.output, '/') != null) return error.InvalidOutput;
         if (a.argv.len == 0) return error.NoCommand;
-        const out = try tmp.createDirPathOpen(io, "out", .{});
+        // A sandbox still starting after its parent dies must never bind a retry's output.
+        var nonce: [16]u8 = undefined;
+        try io.randomSecure(&nonce);
+        const out = try tmp.createDirPathOpen(io, "out-" ++ std.fmt.bytesToHex(nonce, .lower), .{});
         defer out.close(io);
         var args: std.ArrayList(Str) = .empty;
         try args.appendSlice(gpa, &.{ "bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--clearenv" });
@@ -279,6 +282,32 @@ test "archive keys pin content and strip count, independent of mirror" {
     try std.testing.expectEqual(key, try actionKey(store, req));
     req.fetch.strip = 0;
     try std.testing.expect(!eql(u8, &key, &try actionKey(store, req)));
+}
+
+test "action keys depend on file bytes and executable mode" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const store: Store = .{ .dir = tmp.dir, .io = io, .alloc = arena.allocator() };
+    const key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    try tmp.dir.createDirPath(io, key);
+    const req: Request = .{ .run = .{
+        .argv = &.{"./tool"},
+        .env = &.{},
+        .output = "log",
+        .capture = true,
+        .inputs = &.{.{ .path = "tool", .key = key, .output = "file" }},
+    } };
+    const path = key ++ "/file";
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "ab" });
+    const first = try actionKey(store, req);
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "ba" });
+    const second = try actionKey(store, req);
+    try std.testing.expect(!eql(u8, &first, &second));
+    try tmp.dir.setFilePermissions(io, path, .fromMode(0o755), .{});
+    try std.testing.expect(!eql(u8, &second, &try actionKey(store, req)));
 }
 
 test "reject archive traversal and symlinks before extraction" {

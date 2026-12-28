@@ -1,8 +1,10 @@
 """Replay a Six 0.1.2 stage0 graph against the platform, checking every artifact."""
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import tempfile
 
 
 def manifest(path):
@@ -47,6 +49,14 @@ for name, reference in expected.items():
     keys[name] = subprocess.check_output([worker.resolve(), store, request], text=True)
     actual = store / keys[name] / output
     assert manifest(actual) == manifest(reference), name
+    if name == '//stage0:source/bootstrap-seeds':
+        with tempfile.TemporaryDirectory(dir=store) as empty:
+            command = [worker.resolve(), empty, request]
+            killed = subprocess.run(['strace', '-o', '/dev/null', '-e', 'inject=fchmod:signal=SIGKILL:when=1', *command])
+            assert killed.returncode == -signal.SIGKILL
+            assert not (Path(empty) / keys[name]).exists()
+            retry = subprocess.check_output(command, text=True)
+            assert manifest(Path(empty) / retry / output) == manifest(reference)
     if name == '//stage0:artifact/hex0':
         subprocess.run([sys.executable, Path(__file__).with_name('recovery.py'), worker, store, request], check=True)
     print(len(keys), name, flush=True)

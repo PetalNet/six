@@ -10,7 +10,7 @@ import tempfile
 
 
 worker, store, request = map(Path, sys.argv[1:])
-syscalls = 'mkdirat,openat,write,writev,pwrite64,pwritev,renameat,renameat2,unlinkat,fchmod'
+syscalls = 'mkdirat,openat,write,writev,pwrite64,pwritev,renameat,renameat2,unlinkat,fchmod,clone,clone3,vfork,fork'
 with tempfile.TemporaryDirectory(dir=store) as scratch:
     root = Path(scratch)
     command = [worker.resolve(), root, request]

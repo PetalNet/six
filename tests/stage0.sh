@@ -3,6 +3,7 @@
 set -euo pipefail
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
+zig test platform.zig
 zig build-exe platform.zig -femit-bin="$scratch/worker"
 gh release download 0.1.2 -R PetalNet/six -p six-x86_64-linux -O "$scratch/six"
 echo "25a6abcdce24b2614042ab899f05376c1e8b8dce7d2e1feb1f493fa852a7c671  $scratch/six" | sha256sum -c -
@@ -10,7 +11,9 @@ chmod +x "$scratch/six"
 
 # Only the reference process sees the Guix checkout. Its empty toolchain
 # needs mount points for bubblewrap, which the release cannot provision.
-git archive f69431e09660654f2499be0c5aa36356f8f199a4 prototype/examples/bootstrap | tar -x -C "$scratch" --strip-components=2
+guix=f69431e09660654f2499be0c5aa36356f8f199a4
+git cat-file -e "$guix" || git fetch --quiet origin "$guix"
+git archive "$guix" prototype/examples/bootstrap | tar -x -C "$scratch" --strip-components=2
 (
     cd "$scratch/bootstrap"
     sed -i '/^import /{ /import Stage0\|import pf.Plan/!d; };s/Stage0.builds.concat.*/Stage0.builds }/' plan.roc
