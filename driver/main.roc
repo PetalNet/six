@@ -14,13 +14,17 @@ run! = |command| {
 	var $nodes = []
 	var $query = Kernel.call!("plan")
 	while $query != "done" {
-		key = Kernel.call!("identify\t${$query}")
-		cached = Kernel.call!("lookup\t${key}")
-		graph = if cached == "" {
-			response = Kernel.call!("choose")
-			_ = Kernel.call!("save\t${key}\t+${response}")
-			response
-		} else cached.drop_prefix("+")
+		graph = if $query.starts_with("\t") {
+			$query.drop_prefix("\t")
+		} else {
+			key = Kernel.call!("identify\t${$query}")
+			cached = Kernel.call!("lookup\t${key}")
+			if cached == "" {
+				response = Kernel.call!("choose")
+				_ = Kernel.call!("save\t${key}\t+${response}")
+				response
+			} else cached.drop_prefix("+")
+		}
 		for line in graph.split_on("\n") {
 			if line != "" {
 				parts = line.split_on("\t")
@@ -30,8 +34,9 @@ run! = |command| {
 					return 1
 				}
 				action = parts.last() ?? ""
-				_ = Kernel.call!("declare\t${name}\t${action}")
-				$nodes = $nodes.append(name)
+				if Kernel.call!("declare\t${name}\t${action}") != "shared" {
+					$nodes = $nodes.append(name)
+				}
 			}
 		}
 		$query = Kernel.call!("next")

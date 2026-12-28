@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as temp:
         (prefix + task.replace('@bootstrap-seeds', '@task2'), 'InvalidGraph'),
         (prefix + task.replace('@bootstrap-seeds', '@absent'), 'MissingDependency'),
         (prefix + task.replace('@bootstrap-seeds', 'a' * 64), 'ExpectedDependency'),
-        (prefix + steps[1].replace('\t', '|'), 'DuplicateTask'),
+        (prefix + steps[1].replace('\t', '|').replace('"strip": 1', '"strip": 0'), 'DuplicateTask'),
         (prefix + 'broken', 'InvalidGraph'),
         ('../actions\tbad', 'InvalidLibrary'),
         ('actions\tbad\t../settings', 'InvalidRead'),

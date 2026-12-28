@@ -45,7 +45,7 @@ fn entry(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
     defer arena.deinit();
     session = .{ .io = threaded.io(), .alloc = arena.allocator() };
     defer session.close();
-    return abi.roc_driver(abi.RocStr.fromSlice(arg, &host));
+    return abi.roc_driver(abi.RocStr.fromSlice(if (guest) @tagName(@import("builtin").cpu.arch) else arg, &host));
 }
 comptime {
     @export(&entry, .{ .name = "main" });

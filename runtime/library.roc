@@ -9,6 +9,7 @@ platform "six-library"
 	targets: {
 		inputs_dir: "targets/",
 		x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a", "libzigc.a"] },
+		arm64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a", "libzigc.a"] },
 	}
 
 import Kernel

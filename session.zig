@@ -11,6 +11,7 @@ const Snapshot = struct { files: []const Record, graphs: []const Str };
 const Job = struct { id: usize, child: Child, output: Str };
 const Request = @import("platform.zig").Request;
 names: std.StringHashMapUnmanaged(usize) = .empty,
+declarations: std.ArrayList(Str) = .empty,
 requests: std.ArrayList(Request) = .empty,
 io: Io,
 alloc: std.mem.Allocator,
@@ -71,7 +72,9 @@ fn launch(s: *Session, path: Str) !Child {
 fn stamp(s: *Session, path: Str) !Record {
     const st = try cwd.statFile(s.io, path, .{ .follow_symlinks = false });
     if (st.kind != .file and st.kind != .directory) return error.NotRegular;
-    return .{ .path = path, .size = st.size, .inode = st.inode, .mtime = st.mtime.nanoseconds, .ctime = st.ctime.nanoseconds };
+    // Linking immutable store files into sandbox roots changes their ctime.
+    const stored = std.mem.startsWith(u8, path, s.root) and std.mem.startsWith(u8, path[s.root.len..], "/store/");
+    return .{ .path = path, .size = st.size, .inode = st.inode, .mtime = st.mtime.nanoseconds, .ctime = if (stored) 0 else st.ctime.nanoseconds };
 }
 
 fn unchanged(s: *Session, files: []const Record) bool {
@@ -117,15 +120,28 @@ fn restore(s: *Session) !Str {
     return "hit";
 }
 
-fn readInput(s: *Session, path: Str, limit: usize) !Str {
-    if (path.len == 0 or std.mem.indexOfAny(u8, path, "/\x00") != null) return error.InvalidRead;
+fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executable: bool } {
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidRead;
+    var parent = cwd;
+    defer if (parent.handle != cwd.handle) parent.close(s.io);
+    var components = std.mem.splitScalar(u8, path, '/');
+    var name = components.next().?;
+    while (true) {
+        if (name.len == 0 or eql(u8, name, ".") or eql(u8, name, "..")) return error.InvalidRead;
+        const next = components.next() orelse break;
+        const child = try parent.openDir(s.io, name, .{ .follow_symlinks = false });
+        if (parent.handle != cwd.handle) parent.close(s.io);
+        parent = child;
+        name = next;
+    }
     const record = try s.stamp(path);
-    const file = try cwd.openFile(s.io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    const file = try parent.openFile(s.io, name, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(s.io);
-    if ((try file.stat(s.io)).inode != record.inode) return error.InputChanged;
+    const stat = try file.stat(s.io);
+    if (stat.inode != record.inode) return error.InputChanged;
     try s.files.append(s.alloc, record);
     var reader = file.reader(s.io, &.{});
-    return reader.interface.allocRemaining(s.alloc, .limited(limit));
+    return .{ .bytes = try reader.interface.allocRemaining(s.alloc, .limited(limit)), .executable = stat.permissions.toMode() & 0o111 != 0 };
 }
 
 fn identify(s: *Session, query: Str) !Str {
@@ -137,13 +153,13 @@ fn identify(s: *Session, query: Str) !Str {
     const lib = try s.digests.getOrPut(s.alloc, s.library);
     if (!lib.found_existing) {
         const binary = try s.readInput(s.library, 64 << 20);
-        Sha.hash(binary, lib.value_ptr, .{});
+        Sha.hash(binary.bytes, lib.value_ptr, .{});
     }
     hash.update(lib.value_ptr);
     var data: std.ArrayList(u8) = .empty;
     try data.appendSlice(s.alloc, args);
     while (fields.next()) |p| {
-        const bytes = try s.readInput(p, 16 << 20);
+        const bytes = (try s.readInput(p, 16 << 20)).bytes;
         if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
         try data.append(s.alloc, '\t');
         try data.appendSlice(s.alloc, try std.json.Stringify.valueAlloc(s.alloc, .{ .path = p, .bytes = bytes }, .{}));
@@ -164,9 +180,19 @@ fn start(s: *Session, id: usize) !void {
         }
     }
     const file = try s.cache(try std.fmt.allocPrint(s.alloc, "task-{d}", .{id}));
-    try cwd.writeFile(s.io, .{ .sub_path = file, .data = try std.json.Stringify.valueAlloc(s.alloc, req, .{}) });
+    if (req == .text and req.text.path != null) {
+        const input = try s.readInput(req.text.path.?, 512 << 20);
+        const task = try cwd.createFile(s.io, file, .{});
+        defer task.close(s.io);
+        try task.writeStreamingAll(s.io, &.{@intFromBool(input.executable)});
+        try task.writeStreamingAll(s.io, input.bytes);
+    } else {
+        try cwd.writeFile(s.io, .{ .sub_path = file, .data = try std.json.Stringify.valueAlloc(s.alloc, req, .{}) });
+    }
     try s.jobs.ensureUnusedCapacity(s.alloc, 1);
-    const child = try std.process.spawn(s.io, .{ .argv = &.{ s.worker, try s.cache("store"), file }, .stdout = .pipe, .stdin = .ignore });
+    const args = [_]Str{ s.worker, try s.cache("store"), file, "--copy-root" };
+    const argc: usize = if (std.c.getenv("SIX_COPY_ROOT") != null) 4 else 3;
+    const child = try std.process.spawn(s.io, .{ .argv = args[0..argc], .stdout = .pipe, .stdin = .ignore });
     s.jobs.appendAssumeCapacity(.{ .id = id, .child = child, .output = if (req == .run) try s.alloc.dupe(u8, req.run.output) else "source" });
 }
 
@@ -237,13 +263,18 @@ pub fn call(s: *Session, message: Str) !Str {
     if (eql(u8, op, "invalid")) return error.InvalidGraph;
     if (eql(u8, op, "declare")) {
         const name = try s.alloc.dupe(u8, parts.next().?);
-        if (s.names.contains(name)) return error.DuplicateTask;
+        if (s.names.get(name)) |id| {
+            if (!eql(u8, s.declarations.items[id], parts.rest())) return error.DuplicateTask;
+            return "shared";
+        }
         try s.names.put(s.alloc, name, s.requests.items.len);
-        try s.requests.append(s.alloc, try std.json.parseFromSliceLeaky(Request, s.alloc, parts.rest(), .{ .allocate = .alloc_always }));
+        const data = try s.alloc.dupe(u8, parts.rest());
+        try s.declarations.append(s.alloc, data);
+        try s.requests.append(s.alloc, try std.json.parseFromSliceLeaky(Request, s.alloc, data, .{}));
     }
     if (eql(u8, op, "inputs")) {
         const req = s.requests.items[s.names.get(parts.rest()).?];
-        if (req == .fetch) return "";
+        if (req != .run) return "";
         var ids: std.ArrayList(u8) = .empty;
         for (req.run.inputs) |input| {
             if (!std.mem.startsWith(u8, input.key, "@")) return error.ExpectedDependency;

@@ -6,14 +6,18 @@ const Sha = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 
+const Format = enum { @"tar.gz", @"tar.xz", @"tar.zst", file };
 pub const Request = union(enum) {
-    fetch: struct { url: Str, sha256: Str, strip: u8 },
+    fetch: struct { url: Str, sha256: Str, strip: u8 = 0, format: Format = .@"tar.gz" },
+    text: struct { path: ?Str = null, bytes: Str = "", executable: bool = false },
     run: struct {
         argv: []const Str,
         env: []const struct { name: Str, value: Str },
         inputs: []const struct { key: Str, output: Str, path: Str },
         output: Str,
         capture: bool,
+        root: enum { work, readonly, writable } = .work,
+        tree: ?Str = null,
     },
 };
 
@@ -33,15 +37,40 @@ fn digest(s: Str) !void {
     };
 }
 
-fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8) !void {
+fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8, format: Format) !void {
     var compressed = Io.Reader.fixed(bytes);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
-    var gzip = std.compress.flate.Decompress.init(&compressed, .gzip, &window);
+    var gzip: std.compress.flate.Decompress = undefined;
+    var xz: std.compress.xz.Decompress = undefined;
+    var zstd: std.compress.zstd.Decompress = undefined;
+    const alloc = std.heap.page_allocator;
+    const buffer = try alloc.alloc(u8, if (format == .@"tar.zst") std.compress.zstd.default_window_len + std.compress.zstd.block_size_max else 0);
+    defer alloc.free(buffer);
+    const input = switch (format) {
+        .@"tar.gz" => blk: {
+            gzip = std.compress.flate.Decompress.init(&compressed, .gzip, &window);
+            break :blk &gzip.reader;
+        },
+        .@"tar.xz" => blk: {
+            xz = try std.compress.xz.Decompress.init(&compressed, alloc, &.{});
+            break :blk &xz.reader;
+        },
+        .@"tar.zst" => blk: {
+            zstd = std.compress.zstd.Decompress.init(&compressed, buffer, .{});
+            break :blk &zstd.reader;
+        },
+        .file => unreachable,
+    };
+    defer if (format == .@"tar.xz") xz.deinit();
     var name: [4096]u8 = undefined;
     var link: [4096]u8 = undefined;
     var buf_tar: [16384]u8 = undefined;
-    var stream = gzip.reader.limited(.limited(2 << 30), &buf_tar);
+    var stream = input.limited(.limited(2 << 30), &buf_tar);
     var tar = std.tar.Iterator.init(&stream.interface, .{ .file_name_buffer = &name, .link_name_buffer = &link });
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var links: std.StringArrayHashMapUnmanaged(Str) = .empty;
     var entries: usize = 0;
     while (try tar.next()) |entry| {
         entries += 1;
@@ -58,7 +87,13 @@ fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8) !void {
         }
         if (path.len == 0) continue;
         switch (entry.kind) {
-            .sym_link => return error.UnsafeLink,
+            .sym_link => {
+                if (std.fs.path.isAbsolute(entry.link_name)) return error.UnsafeLink;
+                const target = try std.fs.path.resolveAllocPosix(a, &.{ std.fs.path.dirname(path) orelse ".", entry.link_name });
+                relative(target) catch return error.UnsafeLink;
+                if (links.contains(path)) return error.UnsafeLink;
+                try links.put(a, try a.dupe(u8, path), target);
+            },
             .directory => try dir.createDirPath(io, path),
             .file => {
                 if (entry.size > 2 << 30) return error.ArchiveTooLarge;
@@ -69,12 +104,71 @@ fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8) !void {
                 var writer = file.writer(io, &buf);
                 try tar.streamRemaining(entry, &writer.interface);
                 try writer.interface.flush();
-                try file.setPermissions(io, .fromMode(if (entry.mode & 0o111 != 0) 0o555 else 0o444));
+                try file.setPermissions(io, .fromMode(if (entry.mode & 0o111 != 0) 0o755 else 0o644));
+                try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
             },
         }
     }
-    _ = try stream.interface.discardRemaining();
+    // Zig 0.17's XZ reader does not implement discard.
+    var tail: [4096]u8 = undefined;
+    while (try stream.interface.readSliceShort(&tail) == tail.len) {}
     if (stream.remaining == .nothing) return error.ArchiveTooLarge;
+    // Resolve chains without ever creating a host symlink. A directory
+    // containing another link could expand recursively or depend on order.
+    for (links.keys(), links.values()) |path, first| {
+        var target = first;
+        var hops: usize = 0;
+        while (links.get(target)) |next| {
+            hops += 1;
+            if (hops > 40) return error.UnsafeLink;
+            target = next;
+        }
+        if ((try dir.statFile(io, target, .{})).kind == .directory) {
+            for (links.keys()) |p| if (std.mem.startsWith(u8, p, target) and p.len > target.len and p[target.len] == '/') return error.UnsafeLink;
+        }
+        if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
+        try transfer(io, dir, target, dir, path, .archive, 0);
+    }
+}
+
+const Transfer = enum { archive, link, copy, publish };
+
+fn normalizeDirs(io: Io, alloc: Allocator, dir: Dir) !void {
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    const epoch: Dir.SetTimestampsOptions = .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } };
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) try dir.setTimestamps(io, entry.path, epoch);
+    }
+    try dir.setTimestamps(io, ".", epoch);
+}
+
+fn transfer(io: Io, src: Dir, from: Str, dst: Dir, to: Str, mode: Transfer, depth: usize) anyerror!void {
+    if (depth > 128) return error.TreeTooDeep;
+    const st = try src.statFile(io, from, .{ .follow_symlinks = false });
+    switch (st.kind) {
+        .directory => {
+            const in = try src.openDir(io, from, .{ .iterate = true, .follow_symlinks = false });
+            defer in.close(io);
+            if (mode == .archive) try dst.createDir(io, to, .default_dir) else try dst.createDirPath(io, to);
+            const out = try dst.openDir(io, to, .{ .follow_symlinks = false });
+            defer out.close(io);
+            var it = in.iterate();
+            while (try it.next(io)) |entry| try transfer(io, in, entry.name, out, entry.name, mode, depth + 1);
+            if (mode == .publish) try dst.setTimestamps(io, to, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
+        },
+        .file => {
+            if (mode == .archive) return src.hardLink(from, dst, to, io, .{});
+            if (mode == .link) {
+                dst.deleteFile(io, to) catch |err| if (err != error.FileNotFound) return err;
+                return src.hardLink(from, dst, to, io, .{});
+            }
+            const permissions: Io.File.Permissions = .fromMode(if (st.permissions.toMode() & 0o111 != 0) 0o755 else 0o644);
+            try src.copyFile(from, dst, to, io, .{ .permissions = permissions, .replace = mode == .copy });
+            try dst.setTimestamps(io, to, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
+        },
+        else => return error.InvalidTreeEntry,
+    }
 }
 
 fn restoreAccess(io: Io, parent: Dir, path: Str) !void {
@@ -143,6 +237,7 @@ const Store = struct {
     io: Io,
     alloc: Allocator,
     dir: Dir,
+    copy_root: bool = false,
 
     fn download(s: Store, req: Request, dest: Dir) !void {
         const f = req.fetch;
@@ -157,14 +252,16 @@ const Store = struct {
         defer client.deinit();
         var buf = Io.Writer.fixed(try std.heap.page_allocator.alloc(u8, 512 << 20));
         defer std.heap.page_allocator.free(buf.buffer);
-        const response = try client.fetch(.{ .location = .{ .url = f.url }, .response_writer = &buf, .redirect_behavior = .unhandled });
+        const response = try client.fetch(.{ .location = .{ .url = f.url }, .response_writer = &buf, .redirect_behavior = .init(5) });
         if (response.status != .ok) return error.DownloadFailed;
         var hash: [32]u8 = undefined;
         Sha.hash(buf.buffered(), &hash, .{});
         if (!eql(u8, &std.fmt.bytesToHex(hash, .lower), f.sha256)) return error.HashMismatch;
-        const src = try dest.createDirPathOpen(s.io, "source", .{});
+        if (f.format == .file) return dest.writeFile(s.io, .{ .sub_path = "source", .data = buf.buffered() });
+        const src = try dest.createDirPathOpen(s.io, "source", .{ .open_options = .{ .iterate = true } });
         defer src.close(s.io);
-        try unpack(s.io, src, buf.buffered(), f.strip);
+        try unpack(s.io, src, buf.buffered(), f.strip, f.format);
+        try normalizeDirs(s.io, s.alloc, src);
     }
 
     fn run(s: Store, req: Request, tmp: Dir, dest: Dir) !void {
@@ -174,6 +271,7 @@ const Store = struct {
         try relative(a.output);
         if (std.mem.indexOfScalar(u8, a.output, '/') != null) return error.InvalidOutput;
         if (a.argv.len == 0) return error.NoCommand;
+        if (a.tree != null and (a.capture or a.root == .work)) return error.InvalidTreeOutput;
         // A sandbox still starting after its parent dies must never bind a retry's output.
         var nonce: [16]u8 = undefined;
         try io.randomSecure(&nonce);
@@ -182,11 +280,45 @@ const Store = struct {
         var args: std.ArrayList(Str) = .empty;
         try args.appendSlice(gpa, &.{ "bwrap", "--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--clearenv" });
         try args.appendSlice(gpa, &.{ "--hostname", "six", "--uid", "0", "--gid", "0", "--cap-drop", "ALL" });
-        try args.appendSlice(gpa, &.{ "--tmpfs", "/tmp", "--dir", "/tmp/work", "--chdir", "/tmp/work", "--bind", try out.realPathFileAlloc(io, ".", gpa), "/tmp/out" });
-        for (a.inputs) |input| {
-            const src = try std.fs.path.join(gpa, &.{ input.key, input.output });
-            const dst = try std.fs.path.join(gpa, &.{ "/tmp/work", input.path });
-            try args.appendSlice(gpa, &.{ "--ro-bind", try s.dir.realPathFileAlloc(io, src, gpa), dst });
+        if (a.root != .work) {
+            const root = try tmp.createDirPathOpen(io, "root-" ++ std.fmt.bytesToHex(nonce, .lower), .{ .open_options = .{ .iterate = true } });
+            defer root.close(io);
+            const path = try root.realPathFileAlloc(io, ".", gpa);
+            const upper = "upper-" ++ std.fmt.bytesToHex(nonce, .lower);
+            const work = "work-" ++ std.fmt.bytesToHex(nonce, .lower);
+            var copy = a.root == .writable and s.copy_root;
+            if (a.root == .writable and !copy) {
+                try tmp.createDir(io, upper, .default_dir);
+                try tmp.createDir(io, work, .default_dir);
+                const overlay = [_]Str{ "--overlay-src", path, "--overlay", try tmp.realPathFileAlloc(io, upper, gpa), try tmp.realPathFileAlloc(io, work, gpa), "/" };
+                const probe = try std.process.run(gpa, io, .{ .argv = &.{ "bwrap", "--die-with-parent", "--unshare-all", "--unshare-user", "--disable-userns", "--overlay-src", path, "--tmp-overlay", "/", "--ro-bind", try std.process.executablePathAlloc(io, gpa), "/probe", "--", "/probe", "probe" } });
+                copy = !probe.term.success();
+                if (!copy) try args.appendSlice(gpa, &overlay);
+            }
+            for (a.inputs) |input| {
+                const src = try std.fs.path.join(gpa, &.{ input.key, input.output });
+                if (std.fs.path.dirname(input.path)) |parent| try root.createDirPath(io, parent);
+                try transfer(io, s.dir, src, root, input.path, if (copy) .copy else .link, 0);
+            }
+            for ([_]Str{ "dev", "proc", "tmp" }) |mount| try root.createDirPath(io, mount);
+            if (a.tree) |tree| {
+                try relative(tree);
+                try root.createDirPath(io, tree);
+            }
+            try normalizeDirs(io, gpa, root);
+            if (a.root == .readonly or copy) {
+                try args.appendSlice(gpa, &.{ if (copy) "--bind" else "--ro-bind", path, "/" });
+            }
+        }
+        try args.appendSlice(gpa, &.{ "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/tmp/work", "--chdir", if (a.root == .work) "/tmp/work" else "/" });
+        const target = if (a.tree) |tree| try std.fs.path.join(gpa, &.{ "/", tree }) else "/tmp/out";
+        try args.appendSlice(gpa, &.{ "--bind", try out.realPathFileAlloc(io, ".", gpa), target });
+        if (a.root == .work) {
+            for (a.inputs) |input| {
+                const src = try std.fs.path.join(gpa, &.{ input.key, input.output });
+                const dst = try std.fs.path.join(gpa, &.{ "/tmp/work", input.path });
+                try args.appendSlice(gpa, &.{ "--ro-bind", try s.dir.realPathFileAlloc(io, src, gpa), dst });
+            }
         }
         for (a.env) |v| {
             if (v.name.len == 0 or std.mem.indexOfScalar(u8, v.name, '=') != null) return error.InvalidEnvironment;
@@ -195,6 +327,11 @@ const Store = struct {
         try args.append(gpa, "--");
         try args.appendSlice(gpa, a.argv);
         for (args.items) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArgument;
+        if (a.tree != null) {
+            var child = try std.process.spawn(io, .{ .argv = args.items, .stdin = .ignore, .stdout = .{ .file = Io.File.stderr() } });
+            if (!(try child.wait(io)).success()) return error.ActionFailed;
+            return transfer(io, out, ".", dest, a.output, .publish, 0);
+        }
         const result = try std.process.run(gpa, io, .{ .argv = args.items, .stdout_limit = .limited(16 << 20), .stderr_limit = .limited(16 << 20) });
         if (result.stderr.len != 0) try Io.File.stderr().writeStreamingAll(io, result.stderr);
         if (result.term != .exited or result.term.exited != 0) return error.ActionFailed;
@@ -206,7 +343,7 @@ const Store = struct {
             executable = stat.permissions.toMode() & 0o111 != 0;
             break :blk try out.readFileAlloc(io, a.output, gpa, .limited(512 << 20));
         };
-        try dest.writeFile(io, .{ .sub_path = a.output, .data = bytes, .flags = .{ .exclusive = true, .permissions = .fromMode(if (executable) 0o555 else 0o444) } });
+        try dest.writeFile(io, .{ .sub_path = a.output, .data = bytes, .flags = .{ .exclusive = true, .permissions = .fromMode(if (executable) 0o755 else 0o644) } });
     }
 
     fn execute(s: Store, req: Request) ![64]u8 {
@@ -225,8 +362,10 @@ const Store = struct {
         defer dest.close(io);
         switch (req) {
             .fetch => try s.download(req, dest),
+            .text => |t| try dest.writeFile(io, .{ .sub_path = "source", .data = t.bytes, .flags = .{ .permissions = .fromMode(if (t.executable) 0o755 else 0o644) } }),
             .run => try s.run(req, tmp, dest),
         }
+        try dest.setTimestamps(io, if (req == .run) req.run.output else "source", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
         try tmp.rename("result", dir, &key, io);
         return key;
     }
@@ -234,22 +373,29 @@ const Store = struct {
 
 fn actionKey(s: Store, req: Request) ![64]u8 {
     var hash = Sha.init(.{});
-    hash.update("six:1:linux:" ++ @tagName(@import("builtin").cpu.arch) ++ ":");
+    hash.update("six:2:linux:" ++ @tagName(@import("builtin").cpu.arch) ++ ":");
     switch (req) {
+        .text => |t| {
+            hash.update(if (t.executable) "executable:" else "text:");
+            hash.update(t.bytes);
+        },
         .fetch => |f| {
             try digest(f.sha256);
-            hash.update("tar.gz:");
+            if (f.format == .file and f.strip != 0) return error.InvalidStrip;
+            hash.update(@tagName(f.format));
+            hash.update(":");
             hash.update(&.{f.strip});
             hash.update(f.sha256);
         },
         .run => |a| {
+            hash.update("run:");
             var command = a;
             command.inputs = &.{};
             hash.update(try std.json.Stringify.valueAlloc(s.alloc, command, .{}));
             for (a.inputs) |input| {
                 try digest(input.key);
                 try relative(input.output);
-                try relative(input.path);
+                if (a.root == .work or !eql(u8, input.path, ".")) try relative(input.path);
                 const src = try std.fs.path.join(s.alloc, &.{ input.key, input.output });
                 hash.update(input.path);
                 hash.update("\x00");
@@ -261,14 +407,21 @@ fn actionKey(s: Store, req: Request) ![64]u8 {
 }
 
 pub fn main(init: std.process.Init) !void {
+    _ = std.os.linux.syscall1(.umask, 0o022);
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
-    if (args.len != 3) return error.ExpectedStoreAndRequestFile;
+    if (args.len == 2 and eql(u8, args[1], "probe")) return;
+    const copy = args.len == 4 and eql(u8, args[3], "--copy-root");
+    if (args.len != 3 and !copy) return error.ExpectedStoreAndRequestFile;
     const dir = try Dir.cwd().createDirPathOpen(init.io, args[1], .{});
     defer dir.close(init.io);
-    const json = try Dir.cwd().readFileAlloc(init.io, args[2], alloc, .limited(16 << 20));
-    const req = try std.json.parseFromSliceLeaky(Request, alloc, json, .{});
-    const store: Store = .{ .dir = dir, .io = init.io, .alloc = alloc };
+    const data = try Dir.cwd().readFileAlloc(init.io, args[2], alloc, .limited((512 << 20) + 1));
+    // Project files use a one-byte mode header and unescaped binary data.
+    const req: Request = if (data.len != 0 and data[0] <= 1)
+        .{ .text = .{ .bytes = data[1..], .executable = data[0] == 1 } }
+    else
+        try std.json.parseFromSliceLeaky(Request, alloc, data, .{});
+    const store: Store = .{ .dir = dir, .io = init.io, .alloc = alloc, .copy_root = copy or init.environ_map.get("SIX_COPY_ROOT") != null };
     const key = try store.execute(req);
     try Io.File.stdout().writeStreamingAll(init.io, &key);
 }
@@ -277,7 +430,7 @@ test "archive keys pin content and strip count, independent of mirror" {
     const store: Store = .{ .dir = Dir.cwd(), .io = std.testing.io, .alloc = std.testing.allocator };
     var req: Request = .{ .fetch = .{ .url = "https://a", .sha256 = "b01db7535d2b3389ebfe386d693a69e6e4c0e070f6d238fd27dc071ce7656414", .strip = 1 } };
     const key = try actionKey(store, req);
-    if (@import("builtin").cpu.arch == .x86_64) try std.testing.expectEqualStrings("d45980aaabf76afd6cdade62af808a989f11642427329ae6bd741910723d04ca", &key);
+    if (@import("builtin").cpu.arch == .x86_64) try std.testing.expectEqualStrings("68dba0b26de4e5f5fe1b64e2e5a3f3df2d3c01b29179ae60925347acc35a7bfd", &key);
     req.fetch.url = "https://b";
     try std.testing.expectEqual(key, try actionKey(store, req));
     req.fetch.strip = 0;
@@ -310,7 +463,26 @@ test "action keys depend on file bytes and executable mode" {
     try std.testing.expect(!eql(u8, &second, &try actionKey(store, req)));
 }
 
-test "reject archive traversal and symlinks before extraction" {
+test "materialize forward link chains without creating filesystem symlinks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [8192]u8 = undefined;
+    var out = Io.Writer.fixed(&buf);
+    var window: [65536]u8 = undefined;
+    var gzip = try std.compress.flate.Compress.Raw.init(&out, &window, .gzip);
+    var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
+    try tar.writeLink("src/bin/first", "../second", .{});
+    try tar.writeLink("src/second", "target", .{});
+    try tar.writeFileBytes("src/target", "content", .{});
+    try tar.finishPedantically();
+    try gzip.finish();
+    try unpack(std.testing.io, tmp.dir, out.buffered(), 1, .@"tar.gz");
+    const st = try tmp.dir.statFile(std.testing.io, "bin/first", .{ .follow_symlinks = false });
+    try std.testing.expect(st.kind == .file);
+    try std.testing.expectEqualStrings("content", try tmp.dir.readFile(std.testing.io, "bin/first", &buf));
+}
+
+test "reject archive traversal and escaping symlinks" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_]Str{ "src/../outside", "src/link" }, 0..) |path, i| {
@@ -322,6 +494,6 @@ test "reject archive traversal and symlinks before extraction" {
         if (i == 0) try tar.writeFileBytes(path, "data", .{}) else try tar.writeLink(path, "..", .{});
         try tar.finishPedantically();
         try gzip.finish();
-        try std.testing.expectError(if (i == 0) error.InvalidPath else error.UnsafeLink, unpack(std.testing.io, tmp.dir, out.buffered(), 1));
+        try std.testing.expectError(if (i == 0) error.InvalidPath else error.UnsafeLink, unpack(std.testing.io, tmp.dir, out.buffered(), 1, .@"tar.gz"));
     }
 }
