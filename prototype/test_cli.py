@@ -3247,9 +3247,9 @@ fi
             '../two/Cargo.toml': '[workspace]\nmembers = ["a", "b"]\nresolver = "2"\n',
             '../two/Cargo.lock': 'version = 3\n\n[[package]]\nname = "a"\nversion = "0.1.0"\n\n[[package]]\nname = "b"\nversion = "0.1.0"\ndependencies = [\n "a",\n]\n',
             '../two/a/Cargo.toml': '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n[features]\nextra = []\n',
-            '../two/a/src/lib.rs': '#[test]\nfn extra() {\n    assert!(cfg!(feature = "extra"));\n}\n',
+            '../two/a/src/lib.rs': '#[test]\nfn extra() {\n    assert!(cfg!(feature = "extra"));\n}\n\npub fn one() -> i32 {\n    1\n}\n',
             '../two/b/Cargo.toml': '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\na = { path = "../a", features = ["extra"] }\n',
-            '../two/b/src/lib.rs': '',
+            '../two/b/src/lib.rs': '#[test]\nfn one() {\n    assert_eq!(a::one(), 1);\n}\n',
         }.items():
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             (root / path).write_text(textwrap.dedent(text).lstrip('\n'))
@@ -3271,7 +3271,7 @@ fi
 
             plan : Plan
             plan = {
-                outputs: [check("alone", Cargo.test(first)), check("shared", Cargo.test({ ..first, name: "//shared", settings: ["resolver.feature-unification=\\"workspace\\""] })), check("test", Cargo.test(sum)), check("three", Cargo.test_with(sum, { threads: 3 })), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum)), check("musl", Cargo.test({ ..sum, name: "//musl", libc: Musl })), check("musl-clippy", Cargo.clippy({ ..sum, name: "//musl", libc: Musl })), check("plain", Cargo.test({ ..sum, name: "//plain", settings: ["profile.dev.debug-assertions=false"] }))],
+                outputs: [check("alone", Cargo.test(first)), check("shared", Cargo.test({ ..first, name: "//shared", settings: ["resolver.feature-unification=\\"workspace\\""] })), check("test", Cargo.test(sum)), check("three", Cargo.test_with(sum, { threads: 3 })), check("clippy", Cargo.clippy(sum)), check("format", Cargo.format(sum)), check("musl", Cargo.test({ ..sum, name: "//musl", libc: Musl })), check("musl-clippy", Cargo.clippy({ ..sum, name: "//musl", libc: Musl })), check("plain", Cargo.test({ ..sum, name: "//plain", settings: ["profile.dev.debug-assertions=false"] })), Cargo.coverage(sum), Cargo.coverage({ ..first, name: "//second", member: "b" })],
                 workflows: [Ci.workflow("ci", { on: [], jobs: [Cargo.ci_defaults(sum)] })],
             }
             """))
@@ -3351,6 +3351,20 @@ fi
         self.assertIn('pkg/tests/file.rs:3', log)
         source.write_text(text.replace('a + b', 'a+b'))
         self.assertIn('format(a + b)', self.cli('build', 'format', code=1))
+
+        # Coverage counts the lines of the workspace's members, and not those of test
+        # files or of what the members depend on. Nothing calls `idle`.
+        source.write_text(text + '\npub fn idle() -> i32 {\n    1\n}\n')
+        self.cli('build', 'coverage')
+        covered = {}
+        for name in ('sum', 'b'):
+            for report in (self.work / f'result/{name}.info').read_text().split('end_of_record')[:-1]:
+                path = re.search('^SF:(.*)$', report, re.M)[1]
+                covered[path] = {int(line): int(count) > 0 for line, count in re.findall(r'^DA:(\d+),(\d+)', report, re.M)}
+        self.assertEqual(sorted(covered), ['pkg/src/lib.rs', 'two/a/src/lib.rs', 'two/b/src/lib.rs'])
+        self.assertEqual({line: ran for line, ran in covered['pkg/src/lib.rs'].items() if line < 8 or line > 17},
+                         {4: True, 5: True, 6: True, 19: False, 20: False, 21: False})
+        self.assertEqual(covered['two/a/src/lib.rs'], {6: True, 7: True, 8: True})
 
         # Only `test_with` chooses how many tests run at once.
         manifest.write_text(before)

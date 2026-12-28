@@ -582,6 +582,21 @@ refuses the integration tests of a package that also has programs.
 A test program runs one test per CPU at once. If your tests mostly wait, let more run
 with `Cargo.test_with(core, { threads: 8 })`.
 
+`Cargo.coverage` runs the unit and integration tests of a package and writes which lines
+they ran, in lcov's format. In the `outputs` of a plan it makes the group `coverage`, and
+`six build coverage` leaves `result/core.info` for CI to upload:
+
+```roc
+outputs: [Cargo.coverage(core)],
+```
+
+It counts the lines of every workspace member that the tests link, and none of other
+crates, even those in the repository. Like `cargo llvm-cov`, it sets `cfg(coverage)`,
+does not run documentation tests, and leaves out test files: those in directories named
+`tests`, `examples` or `benches`, and those named `tests.rs`, `*_tests.rs` or
+`*-tests.rs`. The tests compile again for this, but the dependencies outside the
+workspace do not. `Cargo.coverage_with` takes `threads` too.
+
 On your own machine, rustc and Clippy reuse their work from the last build of each
 workspace member, as in Cargo, unless the profile sets `incremental = false`. The first
 build of a member takes longer, and the state can take a gigabyte for a large one.

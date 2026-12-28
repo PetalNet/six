@@ -106,10 +106,23 @@ Cargo := [].{
 	test : Member -> Build(Build.Built)
 	test = |member| checked_with(member, [])
 
+	## Runs the member's unit and integration tests, and writes which lines of the
+	## workspace's own crates they ran to the output `MEMBER.info`, in lcov's
+	## format. `six build coverage` builds it. Like `cargo llvm-cov`, it sets
+	## `cfg(coverage)`, and leaves out test files: those in a directory `tests`,
+	## `examples` or `benches`, and those named `tests.rs`, `*_tests.rs` or
+	## `*-tests.rs`. Paths start at the top of the repository.
+	coverage : Member -> Build(Build.Built)
+	coverage = |member| covered_with(member, [])
+
+	## Like `coverage`, with `threads` as in `test_with`.
+	coverage_with : Member, { threads : U64 } -> Build(Build.Built)
+	coverage_with = |member, { threads }| covered_with(member, at_once(threads))
+
 	## Like `test`, but each test program runs `threads` tests at once instead of
 	## one per CPU. More helps tests that mostly wait.
 	test_with : Member, { threads : U64 } -> Build(Build.Built)
-	test_with = |member, { threads }| checked_with(member, [{ name: "RUST_TEST_THREADS", value: threads.to_str() }])
+	test_with = |member, { threads }| checked_with(member, at_once(threads))
 
 	## Does what `cargo clippy --all-targets -- -D warnings` does for the member,
 	## on the libraries that `test` builds. Any warning fails, so a package that
@@ -180,7 +193,7 @@ under = |root, path| if (root.is_empty()) path else "${root}/${path}"
 
 ## A workspace whose `directory`, under `root`, holds Cargo.toml and
 ## Cargo.lock. It is empty unless some sources lie outside of it.
-Placed : { name : Str, root : Str, directory : Str, sources : List(Str), member : Str, features : List(Str), settings : List(Str), target : Target }
+Placed : { name : Str, root : Str, directory : Str, sources : List(Str), member : Str, features : List(Str), settings : List(Str), target : Target, covers : Bool }
 
 ## What the crates run on, unlike the scripts and macros that build them.
 Target : [Host, X64Musl, Arm64Linux, Android({ cpu : [Arm64, X64], api : U16, ndk : { release : Str, sha256 : Str } })]
@@ -305,6 +318,7 @@ place = |{ name, root, sources, member, features, libc, settings, .. }| {
 		features,
 		settings,
 		target: native(libc),
+		covers: Bool.False,
 	}
 }
 
@@ -318,6 +332,21 @@ checked_with = |member, env| located(whole(member), |placed| plan_units(placed, 
 	.and_then(|graph| Build.all(graph.roots.map(|root| (root.check)(env))))
 	.and_then(|checks| Build.group("${member.name}:test", "cargo", checks))
 
+at_once : U64 -> List(Build.Env)
+at_once = |threads| [{ name: "RUST_TEST_THREADS", value: threads.to_str() }]
+
+## Runs the member's tests with `env`, and reports the lines that they ran.
+covered_with : Cargo.Member, List(Build.Env) -> Build(Build.Built)
+covered_with = |member, env| Build.target(
+	{ name: "${member.name}:coverage", group: "coverage", outputs: [report_name(member.member)] },
+	located(
+		whole(member),
+		|placed| plan_units({ ..placed, covers: Bool.True }, "${member.name}:coverage", ["test", "--tests"].concat(target_flags(placed.target)), [])
+			.and_then(|graph| Build.all(graph.roots.map(|root| (root.check)(env).and_then(|ran| root.unit.build.map(|program| { ran, program, output: root.unit.output })))))
+			.and_then(|tests| llvm_tools.and_then(|tools| Oils.task("${member.name}:lcov", "cargo", lcov(placed, tools, tests)))),
+	),
+)
+
 ## `check` runs a unit's tests with more variables, or only builds it when it has
 ## none. `lint` takes the lint levels of the package in `directory`.
 Checked : { directory : Str, unit : Cargo.Unit, check : (List(Build.Env) -> Build(Build.Built)), lint : (List(Str) -> Build(Build.Built)) }
@@ -326,6 +355,51 @@ only_root : Planning -> Build(Cargo.UnitGraph)
 only_root = |{ units, roots, .. }| match roots {
 	[root] => Build.ready({ units, root: root.unit })
 	_ => Build.fail("Cargo planned ${roots.len().to_str()} root units instead of one")
+}
+
+report_name : Str -> Str
+report_name = |member| "${member}.info"
+
+## What reads the profiles that instrumented programs write. It must be of the
+## same release as `toolchain.lock`.
+llvm_tools : Build(Build.Built)
+llvm_tools = Build.fetch({
+	name: "//rust:llvm-tools",
+	group: "cargo",
+	url: "${rust_dist}/dist/llvm-tools-1.100.1-${triple}.tar.gz",
+	digest: Sha256("71920493e4c45bf936db5885b47974317f9cff4cb0fa947c8daf5073a40336b3"),
+	unpack: TarGz({ strip: 1 }),
+})
+
+## Turns what test programs recorded into one report.
+lcov : Placed, Build.Built, List({ ran : Build.Built, program : Build.Built, output : Str }) -> Build.Action
+lcov = |workspace, tools, tests| {
+	bin = Build.input_path("llvm/llvm-tools-preview/lib/rustlib/${triple}/bin")
+	top = Build.input_path(workspace.directory).drop_suffix("/").replace_each(".", "\\.")
+	# Rust's own macros, what build scripts wrote, and downloaded crates.
+	foreign = "^(/rustc|${Build.input_path("build")}/[^/]+/out|${Build.input_path("\\.six")})/"
+	test_files = "^${top}/(.*/)?((tests|examples|benches)/|([0-9A-Za-z_-]+[_-])?tests\\.rs\$)"
+	Run({
+		toolchain,
+		argv: [
+			shell,
+			"-ec",
+			Str.join_with(
+				[
+					"${bin}/llvm-profdata merge -sparse -o /tmp/profile profiles/*/*",
+					"${bin}/llvm-cov export --format=lcov --instr-profile=/tmp/profile --ignore-filename-regex=\"\$0\" \"\$@\" >/tmp/lcov",
+					"sed 's|^SF:${Build.input_path("")}|SF:${under(workspace.root, "")}|' /tmp/lcov >${Build.output_path(report_name(workspace.member))}",
+				],
+				"\n",
+			),
+			"${foreign}|${test_files}",
+		].concat(tests.map_with_index(|_, i| ["--object", "programs/${i.to_str()}"]).join()),
+		env: script_env,
+		inputs: [Build.artifact(tools, "source", "llvm")].concat(
+			tests.map_with_index(|{ ran, program, output }, i| [Build.artifact(ran, "profile", "profiles/${i.to_str()}"), Build.artifact(program, output, "programs/${i.to_str()}")]).join(),
+		),
+		outputs: [Build.output(report_name(workspace.member), report_name(workspace.member))],
+	})
 }
 
 lockfile : Placed -> Str
@@ -835,6 +909,9 @@ Crate : {
 
 	## rustc's options for link-time optimization.
 	lto : List(Str),
+
+	## Whether it counts which of its lines run.
+	covered : Bool,
 }
 
 ## `artifact` tells whether the plan is for one program or static library.
@@ -854,7 +931,7 @@ parse_units = |workspace, artifact, units_json, metadata_json, cfg| {
 	crates = plan.units.map_with_index(|unit, i| (unit, i)).map_try(
 		|(unit, i)| {
 			info = infos.get(unit.pkg_id).map_err(|_| "Cargo's metadata lacks ${unit.pkg_id}")?
-			describe(workspace, checkouts, if (metadata.workspace_members.contains(unit.pkg_id)) outside else [], unit, info, targeted.contains(i), on_host.contains(i), artifact and plan.roots.contains(i))
+			describe(workspace, checkouts, metadata.workspace_members.contains(unit.pkg_id), outside, unit, info, targeted.contains(i), on_host.contains(i), artifact and plan.roots.contains(i))
 		},
 	)?
 	context = { crates, cfg, members: metadata.workspace_members }
@@ -943,10 +1020,10 @@ directory_of = |info| info.manifest_path.drop_prefix(Build.input_path("")).drop_
 within : Str, Str -> Bool
 within = |directory, path| directory.is_empty() or path == directory or path.starts_with("${directory}/")
 
-## Finds a unit's sources, with `outside` among them, or explains why Six
-## cannot build it.
-describe : Placed, List(Str), List(Str), Planned, Package, Bool, Bool, Bool -> Try(Crate, Str)
-describe = |workspace, checkouts, outside, unit, package_info, targeted, on_host, is_root| {
+## Finds a unit's sources, with `outside` among them for a workspace member, or
+## explains why Six cannot build it.
+describe : Placed, List(Str), Bool, List(Str), Planned, Package, Bool, Bool, Bool -> Try(Crate, Str)
+describe = |workspace, checkouts, is_member, outside, unit, package_info, targeted, on_host, is_root| {
 	name = unit.target.name.replace_each("-", "_")
 	{ name: member, version, source, .. } = package_info
 	reject = |reason| Err("${member} ${version}: ${reason}")
@@ -996,10 +1073,11 @@ describe = |workspace, checkouts, outside, unit, package_info, targeted, on_host
 	listed = workspace.sources.keep_if(|path| path != directory and within(directory, path) and !inner.any(|other| within(other, path)))
 	sources = match from {
 		Registry => [Artifact({ producer: download_name(member, version), output: "source", path: directory, overlay: Bool.False })]
-		Checkout => (if (listed.is_empty()) [directory] else listed).concat(outside).map(|path| Build.source(under(workspace.root, path), path))
+		Checkout => (if (listed.is_empty()) [directory] else listed).concat(if (is_member) outside else []).map(|path| Build.source(under(workspace.root, path), path))
 	}
 	lto = link_time(unit.profile.lto, kind, targeted, on_host)
-	Ok({ member, version, directory, name, from, kind, output, task, sources, unit, package_info, target, lto })
+	covered = workspace.covers and is_member and kind != ProcMacro and kind != BuildScript
+	Ok({ member, version, directory, name, from, kind, output, task, sources, unit, package_info, target, lto, covered })
 }
 
 ## Whether an integration test could ask for a program of its package.
@@ -1076,7 +1154,7 @@ assemble = |context, start, i| if start.contains(i) {
 	link = |libraries| making(libraries, [])
 	build = link([])
 	check = |env| match crate.kind {
-		Test => build.and_then(|_| step("${crate.task}/run", ["log"], |name, told| Oils.task(name, "cargo", with_env(run_tests(crate, runs, told), env))))
+		Test => build.and_then(|_| step("${crate.task}/run", if (crate.covered) ["log", "profile"] else ["log"], |name, told| Oils.task(name, "cargo", with_env(run_tests(crate, runs, told), env))))
 		Doctest => making([], env)
 		_ => build
 	}
@@ -1104,14 +1182,15 @@ with_env = |action, env| match action {
 
 ## Lets rustc reuse its work on the workspace's members, where Cargo would. Other
 ## crates with a path, such as patched ones, rarely change, and state would only
-## slow their first build and keep CI from sharing what uses them.
+## slow their first build and keep CI from sharing what uses them. Nor does it
+## for coverage, as `cargo llvm-cov` does not either.
 ##
 ## One crate can link others with different features, and rustc reuses little
 ## between those, so each such build has a state of its own. Cargo lists crates in
 ## no fixed order, so a sum tells the features apart. If two agree, rustc copes.
 incremental : List(Str), Crate, [Rustc, Clippy(List(Str)), Rustdoc], List(Crate), Build.Action -> Build.Action
 incremental = |members, crate, tool, linked, action| match action {
-	Run({ toolchain: lock, argv, env, inputs, outputs }) if members.contains(crate.package_info.id) and crate.unit.profile.incremental and tool != Rustdoc => {
+	Run({ toolchain: lock, argv, env, inputs, outputs }) if members.contains(crate.package_info.id) and crate.unit.profile.incremental and tool != Rustdoc and !crate.covered => {
 		verb = if (tool == Rustc) "build" else "clippy"
 		features = linked.fold(0, |sum, one| one.unit.features.fold(sum, |total, feature| feature.to_utf8().fold(total, |bytes, byte| bytes + byte.to_u64())))
 		RunAgain({
@@ -1479,9 +1558,9 @@ run_tests = |crate, runs, told| RunIn({
 	stdout: "log",
 	toolchain,
 	argv: [shell, "-c", "exec \"\$0\" --color always 2>&1", Build.input_path("build/test")],
-	env: tool_env.concat(package_env(crate)).concat(out_directory(runs)).concat(told.take_first(runs.len()).map(|asked| asked.env).join()),
+	env: tool_env.concat(package_env(crate)).concat(out_directory(runs)).concat(told.take_first(runs.len()).map(|asked| asked.env).join()).concat(if (crate.covered) [{ name: "LLVM_PROFILE_FILE", value: Build.output_path("profile/%m.profraw") }] else []),
 	inputs: crate.sources.concat(script_outputs(runs)).append(Artifact({ producer: crate.task, output: crate.output, path: "build/test", overlay: Bool.False })),
-	outputs: [],
+	outputs: if (crate.covered) [Build.output("profile", "profile")] else [],
 })
 
 out_directory : List(Crate) -> List(Build.Env)
@@ -1541,7 +1620,7 @@ rustc = |tool, crate, externs, linked, runs, inherited, told| {
 	# Like Cargo, name a downloaded crate's file in full. A script may use its
 	# `file!()` to find others, and does not run where rustc does.
 	source = if (crate.from == Registry) unit.target.src_path else unit.target.src_path.drop_prefix(Build.input_path(""))
-	compiled = |emit, levels| ["--crate-type", crate_type, "--emit=${emit}"].concat(common).concat(codegen.map(|option| "-C${option}")).concat(kind_flags).concat(if (unit.mode == "test") ["--test"] else []).concat(natives).concat(link_args).concat(foreign).concat(levels)
+	compiled = |emit, levels| ["--crate-type", crate_type, "--emit=${emit}"].concat(common).concat(codegen.map(|option| "-C${option}")).concat(kind_flags).concat(if (crate.covered) ["-Cinstrument-coverage", "--cfg", "coverage"] else []).concat(if (unit.mode == "test") ["--test"] else []).concat(natives).concat(link_args).concat(foreign).concat(levels)
 	(argv, outputs) = match tool {
 		Rustc if crate.kind == Lib or crate.kind == SharedLib or crate.kind == ProcMacro => ([rustc_path].concat(compiled("link", lints)).concat(["-o", library_file(crate), source]), [Build.tree("library", library_place(crate))])
 		Rustc => ([rustc_path].concat(compiled("link", lints)).concat(["-o", Build.output_path(crate.output), source]), [Build.output(crate.output, crate.output)])
