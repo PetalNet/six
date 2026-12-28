@@ -189,7 +189,11 @@ fn handle(io: Io, alloc: Allocator, dir: Io.Dir, public: Ed.PublicKey, fd: linux
             file.link(io) catch |err| {
                 if (err != error.PathAlreadyExists) return err;
                 // The first result stays, unless what is there could never be served.
-                const kept = stored(io, alloc, dir, key) catch "";
+                const kept = stored(io, alloc, dir, key) catch |unreadable| switch (unreadable) {
+                    error.InvalidEntry, error.FileNotFound => "",
+                    // Too busy to look is no reason to drop a result that may be good.
+                    else => return unreadable,
+                };
                 if (kept.len <= 64 or std.meta.isError(verify(public, key, kept))) {
                     // Whatever is there, and whoever else is repairing it at the same time.
                     try dir.deleteTree(io, &key);

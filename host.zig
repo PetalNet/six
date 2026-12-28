@@ -37,6 +37,12 @@ fn entry(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
         std.debug.print("usage: six build|lock|update|cache\n", .{});
         return 2;
     }
+    // Reading a deep project directory keeps one directory open for each level.
+    var files: std.os.linux.rlimit = undefined;
+    if (std.os.linux.getrlimit(.NOFILE, &files) == 0) {
+        files.cur = @min(files.max, 65536);
+        _ = std.os.linux.setrlimit(.NOFILE, &files);
+    }
     const arg = std.mem.span(argv[1]);
     guest = std.mem.eql(u8, arg, "guest") or std.mem.startsWith(u8, arg, "guest:");
     var threaded = std.Io.Threaded.init(std.heap.c_allocator, .{});

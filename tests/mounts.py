@@ -1,6 +1,9 @@
 """A step in the plain sandbox mounts inputs read-only at absolute paths and can publish a tree."""
+import ctypes
 import os
 from pathlib import Path
+import resource
+import select
 import shutil
 import subprocess
 import tempfile
@@ -12,9 +15,14 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['cc', '-static', '-x', 'c', '-', '-o', 'probe'], cwd=project, check=True, text=True, input=r'''
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     char cwd[64], text[64] = "";
+    if (!strcmp(argv[1], "limits")) {
+        struct rlimit files;
+        return getrlimit(RLIMIT_NOFILE, &files) || printf("%lu %lu\n", (unsigned long)files.rlim_cur, (unsigned long)files.rlim_max) < 0;
+    }
     FILE *in = fopen(argv[1], "r");
     if (!in || !fgets(text, sizeof text, in)) return 2;
     text[strcspn(text, "\n")] = 0;
@@ -90,12 +98,32 @@ BODY
     assert build(listing, '0 choices, 4 steps') == 1
     (package / 'bin/extra').chmod(0o755)
     assert build(listing, '0 choices, 4 steps') == 1
+    # Times alone change nothing, and a file that goes away does.
+    os.utime(package / 'notes', (1, 1))
+    assert build(listing, '0 choices, 4 steps') == 0
+    (package / 'notes').unlink()
+    assert build(listing, '0 choices, 4 steps') == 1
     # A link is not followed out of the project, wherever on the path it is.
     (package / 'bin/link').symlink_to('/etc/hostname')
     assert build(listing, 'NotRegular') == 0
     (package / 'bin/link').unlink()
     (project / 'outside').symlink_to(package)
+    assert build([line.replace('source:package', 'source:outside').replace('"package"', '"outside"') for line in listing], 'NotRegular') == 0
     assert build([line.replace('source:package', 'source:outside/bin').replace('"package"', '"outside/bin"') for line in listing], 'NotDir') == 0
+
+    # Every step gets the same limits on open files, whatever the shell allows.
+    build(['Build.action!("limits", ["/opt/tool/probe", "limits"], [probe], { root: Work, env: [], result: Stdout, output: "limits" })'], '0 choices, 3 steps')
+    hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    seen = set()
+    for soft in (256, 4096):
+        home = project / f'home-{soft}'
+        result = subprocess.run([root / '.six/six', 'build'], cwd=project, env={**os.environ, 'HOME': str(home)}, capture_output=True, text=True,
+                                timeout=120, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard)))
+        assert result.returncode == 0, result.stderr
+        output, = home.glob('.cache/six-0.2/*/store/*/limits')
+        seen.add(output.read_text())
+    expected = min(hard, 65536)
+    assert seen == {f'{expected} {expected}\n'}, seen
 
     for body, error in [
         ([tree(), read.replace('"tree", "tree"', '"tree", "digest"')], 'InvalidInput'),
@@ -109,3 +137,35 @@ BODY
         ([tree(output='digest')], 'InvalidOutput'),
     ]:
         assert build(body, error) == 0
+
+    # A file rewritten while the driver reads it never becomes a result that the
+    # next build calls unchanged. The last write lands as the driver closes the
+    # file, in the same clock tick as the driver's look at it when it can.
+    libc = ctypes.CDLL('libc.so.6')
+    watch = libc.inotify_init1(os.O_NONBLOCK)
+    data = project / 'data'
+    data.write_bytes(b'%016d' % 0)
+    libc.inotify_add_watch(watch, os.fsencode(data), 0x10)  # IN_CLOSE_NOWRITE
+    writer = os.open(data, os.O_WRONLY)
+    env = {**os.environ, 'HOME': tmp}
+    for trial in range(8):
+        (project / 'plan.roc').write_text(header.replace('BODY', f'    # {trial}\n    ' + tree()))
+        try:
+            os.read(watch, 4096)
+        except BlockingIOError:
+            pass
+        build_ = subprocess.Popen([root / '.six/six', 'build'], cwd=project, env=env, stderr=subprocess.PIPE, text=True)
+        count = 0
+        while build_.poll() is None:
+            count += 1
+            os.pwrite(writer, b'%016d' % count, 0)
+            if select.select([watch], [], [], 0)[0]:
+                os.pwrite(writer, b'last-%011d' % trial, 0)
+                break
+        errors = build_.communicate()[1]
+        if build_.returncode != 0:
+            assert 'InputChanged' in errors, errors
+            continue
+        again = subprocess.run([root / '.six/six', 'build'], cwd=project, env=env, capture_output=True, text=True)
+        if 'unchanged' in again.stderr:
+            assert any(p.read_bytes() == data.read_bytes() + b' seen' for p in store.glob('*/tree/note')), trial

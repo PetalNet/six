@@ -74,10 +74,27 @@ fn launch(s: *Session, path: Str, arg: Str) !Child {
 }
 
 fn stamp(s: *Session, path: Str) !Record {
-    const st = try cwd.statFile(s.io, path, .{ .follow_symlinks = false });
+    var st = try cwd.statFile(s.io, path, .{ .follow_symlinks = false });
     if (st.kind != .file and st.kind != .directory) return error.NotRegular;
     // Linking immutable store files into sandbox roots changes their ctime.
     const stored = std.mem.startsWith(u8, path, s.root) and std.mem.startsWith(u8, path[s.root.len..], "/store/");
+    // A file gets the time of the kernel's clock tick. One written in the tick
+    // that is still running could be written again and keep the same times, so
+    // wait for the next tick and look again before trusting what is there.
+    var waits: usize = 0;
+    while (!stored) : (waits += 1) {
+        var now: std.os.linux.timespec = undefined;
+        if (std.os.linux.clock_gettime(.REALTIME_COARSE, &now) != 0) break;
+        const tick = @as(i96, now.sec) * std.time.ns_per_s + now.nsec;
+        const latest = @max(st.mtime.nanoseconds, st.ctime.nanoseconds);
+        // A time well ahead of the clock was set by hand and will not pass.
+        if (latest < tick or latest > tick + std.time.ns_per_s) break;
+        if (waits == 100) return error.InputChanged;
+        var pause: std.os.linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&pause, null);
+        st = try cwd.statFile(s.io, path, .{ .follow_symlinks = false });
+        if (st.kind != .file and st.kind != .directory) return error.NotRegular;
+    }
     return .{ .path = path, .size = st.size, .inode = st.inode, .mtime = st.mtime.nanoseconds, .ctime = if (stored) 0 else st.ctime.nanoseconds };
 }
 
@@ -117,7 +134,7 @@ fn restore(s: *Session, build: bool) !Str {
     if (source != null) s.program = try s.cache("compiled-plan");
     try s.files.append(s.alloc, try s.stamp(if (source != null) "plan.roc" else "plan"));
     if (!build) return "miss";
-    const data = cwd.readFileAlloc(s.io, try s.cache("snapshot"), s.alloc, .limited(64 << 20)) catch |e| switch (e) {
+    const data = cwd.readFileAlloc(s.io, try s.cache("snapshot"), s.alloc, .unlimited) catch |e| switch (e) {
         error.FileNotFound => return "miss",
         else => return e,
     };
@@ -289,6 +306,9 @@ fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executa
     return .{ .bytes = try reader.interface.allocRemaining(s.alloc, .limited(limit)), .executable = stat.permissions.toMode() & 0o111 != 0 };
 }
 
+/// What a directory source may still hold: the worker unpacks no more entries, and no step takes a larger input.
+const Budget = struct { entries: usize = 200_000, bytes: usize = 448 << 20 };
+
 fn less(_: void, a: Str, b: Str) bool {
     return std.mem.lessThan(u8, a, b);
 }
@@ -296,15 +316,20 @@ fn less(_: void, a: Str, b: Str) bool {
 /// Adds what the open project directory `dir`, found at `path`, holds to `tar`
 /// under `prefix`, in name order. Every directory and file is recorded, so a
 /// later build sees any change.
-fn pack(s: *Session, tar: *std.tar.Writer, dir: Io.Dir, path: Str, prefix: Str) anyerror!void {
+fn pack(s: *Session, tar: *std.tar.Writer, dir: Io.Dir, path: Str, prefix: Str, left: *Budget) anyerror!void {
     const record = try s.stamp(path);
     if ((try dir.stat(s.io)).inode != record.inode) return error.InputChanged;
     try s.files.append(s.alloc, record);
     var names: std.ArrayList(Str) = .empty;
     var it = dir.iterate();
-    while (try it.next(s.io)) |entry| try names.append(s.alloc, try s.alloc.dupe(u8, entry.name));
+    while (try it.next(s.io)) |entry| {
+        if (names.items.len == left.entries) return error.TooManyFiles;
+        try names.append(s.alloc, try s.alloc.dupe(u8, entry.name));
+    }
     std.mem.sort(Str, names.items, {}, less);
     for (names.items) |name| {
+        if (left.entries == 0) return error.TooManyFiles;
+        left.entries -= 1;
         const child = try std.fs.path.join(s.alloc, &.{ path, name });
         const inner = if (prefix.len == 0) name else try std.fs.path.join(s.alloc, &.{ prefix, name });
         switch ((try dir.statFile(s.io, name, .{ .follow_symlinks = false })).kind) {
@@ -312,7 +337,7 @@ fn pack(s: *Session, tar: *std.tar.Writer, dir: Io.Dir, path: Str, prefix: Str) 
                 var sub = try dir.openDir(s.io, name, .{ .iterate = true, .follow_symlinks = false });
                 defer sub.close(s.io);
                 try tar.writeDir(inner, .{ .mode = 0o755 });
-                try s.pack(tar, sub, child, inner);
+                try s.pack(tar, sub, child, inner, left);
             },
             .file => {
                 const seen = try s.stamp(child);
@@ -321,9 +346,12 @@ fn pack(s: *Session, tar: *std.tar.Writer, dir: Io.Dir, path: Str, prefix: Str) 
                 const stat = try file.stat(s.io);
                 if (stat.inode != seen.inode) return error.InputChanged;
                 try s.files.append(s.alloc, seen);
+                if (stat.size > left.bytes) return error.StreamTooLong;
                 var reader = file.reader(s.io, &.{});
-                const bytes = try reader.interface.allocRemaining(s.alloc, .limited(512 << 20));
+                const bytes = try reader.interface.allocRemaining(s.alloc, .limited(left.bytes));
+                left.bytes -= bytes.len;
                 try tar.writeFileBytes(inner, bytes, .{ .mode = if (stat.permissions.toMode() & 0o111 != 0) 0o755 else 0o644 });
+                s.alloc.free(bytes);
             },
             else => return error.NotRegular,
         }
@@ -418,7 +446,8 @@ fn start(s: *Session, id: usize) !void {
             defer dir.close(s.io);
             var archive: Io.Writer.Allocating = .init(s.alloc);
             var tar: std.tar.Writer = .{ .underlying_writer = &archive.writer };
-            try s.pack(&tar, dir, path, "");
+            var left: Budget = .{};
+            try s.pack(&tar, dir, path, "", &left);
             try tar.finishPedantically();
             if (archive.written().len > 512 << 20) return error.StreamTooLong;
             try task.writeStreamingAll(s.io, &.{2});

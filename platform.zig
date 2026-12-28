@@ -144,6 +144,14 @@ fn unpack(io: Io, dir: Dir, archive: Str, strip: u8, outer: Format) !void {
     if (stream.remaining == .nothing) return error.ArchiveTooLarge;
     // Resolve chains without ever creating a host symlink. A directory
     // containing another link could expand recursively or depend on order.
+    // An entry below a link would be written through it, and where it lands would
+    // depend on which of the two the archive lists first.
+    for (links.keys()) |path| {
+        var parent = std.fs.path.dirname(path);
+        while (parent) |above| : (parent = std.fs.path.dirname(above)) {
+            if (links.contains(above)) return error.UnsafeLink;
+        }
+    }
     // A link whose target appears only once another link exists waits for a
     // later pass, so the order of the archive does not decide the result.
     var waiting = links.count();
@@ -531,7 +539,11 @@ fn actionKey(s: Store, req: Request) ![64]u8 {
                     const top = parts.first();
                     inline for (.{ "proc", "dev", "tmp" }) |own| if (eql(u8, top, own)) return error.InvalidPath;
                     // A mount in the tree a step publishes would leave an entry the step did not write.
-                    if (a.tree) |tree| if (std.mem.startsWith(u8, path, tree) and (path.len == tree.len or path[tree.len] == '/')) return error.InvalidPath;
+                    // One above it would hide the tree from the step altogether.
+                    if (a.tree) |tree| {
+                        const longer, const shorter = if (path.len >= tree.len) .{ path, tree } else .{ tree, path };
+                        if (std.mem.startsWith(u8, longer, shorter) and (longer.len == shorter.len or longer[shorter.len] == '/')) return error.InvalidPath;
+                    }
                 } else if (a.root == .work or !eql(u8, input.path, ".")) try relative(input.path);
                 hash.update(input.path);
                 hash.update("\x00");
@@ -610,10 +622,11 @@ fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, op: Str) !void {
 
 pub fn main(init: std.process.Init) !void {
     _ = std.os.linux.syscall1(.umask, 0o022);
-    // Every sandbox gets the same limit on open files, whatever the caller's shell had.
+    // Every sandbox gets the same limits on open files, whatever the caller's shell had.
     var files: std.os.linux.rlimit = undefined;
     if (std.os.linux.getrlimit(.NOFILE, &files) == 0) {
         files.cur = @min(files.max, 65536);
+        files.max = files.cur;
         _ = std.os.linux.setrlimit(.NOFILE, &files);
     }
     const alloc = init.arena.allocator();
@@ -723,6 +736,15 @@ test "action keys depend on file bytes and executable mode" {
         source.run.output = name;
         try std.testing.expectError(error.InvalidOutput, actionKey(store, source));
     }
+    // A name the sandbox could not set, or a NUL it could not pass on, is refused before anything runs.
+    for ([_]struct { Str, Str }{ .{ "", "v" }, .{ "A=B", "v" }, .{ "A\x00", "v" }, .{ "A", "v\x00" } }) |pair| {
+        source = req;
+        source.run.env = &.{.{ .name = pair[0], .value = pair[1] }};
+        try std.testing.expectError(error.InvalidEnvironment, actionKey(store, source));
+    }
+    source = req;
+    source.run.argv = &.{ "tool", "a\x00b" };
+    try std.testing.expectError(error.InvalidArgument, actionKey(store, source));
     // The stored digest cannot be mounted in place of the output it describes.
     source = req;
     source.run.inputs = &.{.{ .path = "tool", .key = key, .output = "digest" }};
@@ -731,7 +753,7 @@ test "action keys depend on file bytes and executable mode" {
     source = req;
     source.run.capture = false;
     source.run.tree = "out/tree";
-    for ([_]Str{ "/out/tree", "/out/tree/lib" }) |mount| {
+    for ([_]Str{ "/out/tree", "/out/tree/lib", "/out" }) |mount| {
         source.run.inputs = &.{.{ .path = mount, .key = key, .output = "file" }};
         try std.testing.expectError(error.InvalidPath, actionKey(store, source));
     }
@@ -764,6 +786,22 @@ test "materialize forward link chains without creating filesystem symlinks" {
     const st = try tmp.dir.statFile(std.testing.io, "bin/first", .{ .follow_symlinks = false });
     try std.testing.expect(st.kind == .file);
     try std.testing.expectEqualStrings("content", try tmp.dir.readFile(std.testing.io, "bin/first", &buf));
+    // An entry below a link is refused in either order, whether or not the link leads anywhere.
+    for ([_][2]Str{ .{ "src/l", "src/l/x" }, .{ "src/l/x", "src/l" } }) |order| {
+        for ([_]Str{ "real", "missing" }) |target| {
+            out = Io.Writer.fixed(&buf);
+            gzip = try std.compress.flate.Compress.Raw.init(&out, &window, .gzip);
+            tar = .{ .underlying_writer = &gzip.writer };
+            for (order) |path| try tar.writeLink(path, if (path.len == 5) target else "../y", .{});
+            try tar.writeFileBytes("src/real/inner", "inside", .{});
+            try tar.writeFileBytes("src/y", "y", .{});
+            try tar.finishPedantically();
+            try gzip.finish();
+            var again = std.testing.tmpDir(.{});
+            defer again.cleanup();
+            try std.testing.expectError(error.UnsafeLink, unpack(std.testing.io, again.dir, out.buffered(), 1, .@"tar.gz"));
+        }
+    }
 }
 
 test "unpack the data member of a Debian package and refuse one without it" {

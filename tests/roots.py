@@ -5,10 +5,12 @@ import io
 import os
 from pathlib import Path
 import re
+import resource
 import socket
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 
 root = Path(__file__).resolve().parents[1]
@@ -95,10 +97,10 @@ run! = |_| {
         assert (store / keys[0][1] / 'message').read_bytes() == b'read only\n'
         return result.stderr
 
-    def upload(key, blob):
+    def upload(key, blob, directory=cache):
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(10)
-            client.connect(str(cache / 'socket'))
+            client.connect(str(directory / 'socket'))
             client.sendall(b'P' + key.encode() + len(blob).to_bytes(4, 'little') + blob)
             return client.recv(1)
 
@@ -164,6 +166,65 @@ run! = |_| {
         server.terminate()
         server.wait(timeout=5)
     fresh('offline', 2)
+
+    # A server short of file descriptors keeps serving, and keeps the first result.
+    crowded = project / 'crowded'
+    crowded.mkdir()
+    limit = 40
+    server = subprocess.Popen([root / '.six/six', 'cache'], cwd=project, env=dict(env, SIX_CACHE=str(crowded)),
+                              preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit)))
+    try:
+        while not (crowded / 'socket').is_socket():
+            assert server.poll() is None
+            time.sleep(0.01)
+        key = 'a' * 64
+        first, second = signed(key, 'first'), signed(key, 'second')
+        entry = crowded / key
+        assert upload(key, first, crowded) == b'\x01' and upload(key, second, crowded) == b'\x01' and entry.read_bytes() == first
+        idle = []
+        for _ in range(3 * limit):
+            client = socket.socket(socket.AF_UNIX)
+            client.setblocking(False)
+            try:
+                client.connect(str(crowded / 'socket'))
+            except BlockingIOError:
+                pass
+            idle.append(client)
+        time.sleep(0.5)
+        for client in idle:
+            client.close()
+        time.sleep(0.3)
+        assert server.poll() is None and upload(key, second, crowded) == b'\x01' and entry.read_bytes() == first
+        # With every number of descriptors left, a second result never takes the place of the first.
+        for spare in range(6):
+            idle = []
+            while len(os.listdir(f'/proc/{server.pid}/fd')) < limit - 1 - spare:
+                client = socket.socket(socket.AF_UNIX)
+                client.connect(str(crowded / 'socket'))
+                idle.append(client)
+                time.sleep(0.01)
+            try:
+                upload(key, second, crowded)
+            except OSError:
+                pass
+            assert entry.read_bytes() == first, spare
+            for client in idle:
+                client.close()
+            time.sleep(0.3)
+        # Whatever is in an entry's place, clients that repair it at once leave one valid result.
+        for damage in (lambda: entry.write_bytes(b'x' * 200), lambda: (entry / 'sub').mkdir(parents=True), lambda: os.mkfifo(entry)):
+            entry.unlink()
+            damage()
+            clients = [threading.Thread(target=upload, args=(key, blob, crowded)) for blob in [first, second] * 6]
+            for client in clients:
+                client.start()
+            for client in clients:
+                client.join()
+            assert entry.is_file() and entry.read_bytes() in (first, second)
+            assert {p.name for p in crowded.iterdir()} - {'lock'} == {key, 'socket'}
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
 
     # A server that accepts connections and never answers costs time, not the build.
     silent = project / 'silent'
