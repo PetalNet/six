@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 const eql = std.mem.eql;
 const Cache = @import("cache.zig").Client;
 
-const Format = enum { @"tar.gz", @"tar.xz", @"tar.zst", file, tar };
+const Format = enum { @"tar.gz", @"tar.xz", @"tar.zst", file, tar, deb };
 pub const Request = union(enum) {
     fetch: struct { url: Str, sha256: Str, strip: u8 = 0, format: Format = .@"tar.gz" },
     text: struct { path: ?Str = null, bytes: Str = "", executable: bool = false },
@@ -38,7 +38,27 @@ fn digest(s: Str) !void {
     };
 }
 
-fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8, format: Format) !void {
+/// The files of a Debian package: the member `data.tar*` of its `ar` archive.
+fn debian(bytes: Str) !struct { Str, Format } {
+    if (!std.mem.startsWith(u8, bytes, "!<arch>\n")) return error.InvalidArchive;
+    var at: usize = 8;
+    while (at + 60 <= bytes.len) {
+        const header = bytes[at..][0..60];
+        if (!eql(u8, header[58..], "`\n")) return error.InvalidArchive;
+        const size = std.fmt.parseInt(usize, std.mem.trimEnd(u8, header[48..58], " "), 10) catch return error.InvalidArchive;
+        at += 60;
+        if (size > bytes.len - at) return error.InvalidArchive;
+        const name = std.mem.trimEnd(u8, header[0..16], " /");
+        inline for (.{ Format.tar, Format.@"tar.gz", Format.@"tar.xz", Format.@"tar.zst" }, .{ "data.tar", "data.tar.gz", "data.tar.xz", "data.tar.zst" }) |inner, member| {
+            if (eql(u8, name, member)) return .{ bytes[at..][0..size], inner };
+        }
+        at += size + (size & 1);
+    }
+    return error.InvalidArchive;
+}
+
+fn unpack(io: Io, dir: Dir, archive: Str, strip: u8, outer: Format) !void {
+    const bytes, const format = if (outer == .deb) try debian(archive) else .{ archive, outer };
     var compressed = Io.Reader.fixed(bytes);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var gzip: std.compress.flate.Decompress = undefined;
@@ -61,7 +81,7 @@ fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8, format: Format) !void {
             zstd = std.compress.zstd.Decompress.init(&compressed, buffer, .{});
             break :blk &zstd.reader;
         },
-        .file => unreachable,
+        .file, .deb => unreachable,
     };
     defer if (format == .@"tar.xz") xz.deinit();
     var name: [4096]u8 = undefined;
@@ -77,7 +97,10 @@ fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8, format: Format) !void {
     while (try tar.next()) |entry| {
         entries += 1;
         if (entries > 200_000) return error.ArchiveTooLarge;
+        // Archives made from inside a directory name every entry `./…`.
         var path = std.mem.trimEnd(u8, entry.name, "/");
+        if (eql(u8, path, ".")) continue;
+        if (std.mem.startsWith(u8, path, "./")) path = path[2..];
         try relative(path);
         for (0..strip) |_| {
             const i = std.mem.indexOfScalar(u8, path, '/') orelse {
@@ -125,7 +148,12 @@ fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8, format: Format) !void {
             if (hops > 40) return error.UnsafeLink;
             target = next;
         }
-        if ((try dir.statFile(io, target, .{})).kind == .directory) {
+        // A link to a path the archive does not hold stays absent: it could not be read either.
+        const stat = dir.statFile(io, target, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (stat.kind == .directory) {
             for (links.keys()) |p| if (std.mem.startsWith(u8, p, target) and p.len > target.len and p[target.len] == '/') return error.UnsafeLink;
         }
         if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
@@ -134,6 +162,11 @@ fn unpack(io: Io, dir: Dir, bytes: Str, strip: u8, format: Format) !void {
 }
 
 const Transfer = enum { archive, link, copy, publish };
+/// Names in a store entry that no step may give its output: a download or a
+/// text, and the content digest stored next to a step's output.
+const reserved = [_]Str{ "source", "digest" };
+/// Set when the cache let an exchange time out; the worker says so after the key.
+var stalled = false;
 
 fn normalizeDirs(io: Io, alloc: Allocator, dir: Dir) !void {
     var walker = try dir.walk(alloc);
@@ -271,10 +304,6 @@ const Store = struct {
         const a = req.run;
         const io = s.io;
         const gpa = s.alloc;
-        try relative(a.output);
-        if (std.mem.indexOfScalar(u8, a.output, '/') != null) return error.InvalidOutput;
-        if (a.argv.len == 0) return error.NoCommand;
-        if (a.tree != null and (a.capture or a.root == .work)) return error.InvalidTreeOutput;
         // A sandbox still starting after its parent dies must never bind a retry's output.
         var nonce: [16]u8 = undefined;
         try io.randomSecure(&nonce);
@@ -304,10 +333,7 @@ const Store = struct {
                 try transfer(io, s.dir, src, root, input.path, if (copy) .copy else .link, 0);
             }
             for ([_]Str{ "dev", "proc", "tmp" }) |mount| try root.createDirPath(io, mount);
-            if (a.tree) |tree| {
-                try relative(tree);
-                try root.createDirPath(io, tree);
-            }
+            if (a.tree) |tree| try root.createDirPath(io, tree);
             try normalizeDirs(io, gpa, root);
             if (a.root == .readonly or copy) {
                 try args.appendSlice(gpa, &.{ if (copy) "--bind" else "--ro-bind", path, "/" });
@@ -319,7 +345,7 @@ const Store = struct {
         if (a.root == .work) {
             for (a.inputs) |input| {
                 const src = try std.fs.path.join(gpa, &.{ input.key, input.output });
-                const dst = try std.fs.path.join(gpa, &.{ "/tmp/work", input.path });
+                const dst = if (input.path[0] == '/') input.path else try std.fs.path.join(gpa, &.{ "/tmp/work", input.path });
                 try args.appendSlice(gpa, &.{ "--ro-bind", try s.dir.realPathFileAlloc(io, src, gpa), dst });
             }
         }
@@ -354,10 +380,36 @@ const Store = struct {
         const dest = try tmp.createDirPathOpen(s.io, "result", .{ .open_options = .{ .iterate = true } });
         defer dest.close(s.io);
         try unpack(s.io, dest, bytes, 0, .tar);
+        var it = dest.iterate();
+        while (try it.next(s.io)) |entry| if (!eql(u8, entry.name, output)) return error.InvalidOutput;
         const stat = try dest.statFile(s.io, output, .{ .follow_symlinks = false });
         if (stat.kind != if (tree) Io.File.Kind.directory else Io.File.Kind.file) return error.InvalidOutput;
         try normalizeDirs(s.io, s.alloc, dest);
         return true;
+    }
+
+    /// What an action can see of an input, as 32 bytes for its key.
+    fn content(s: Store, key: Str, output: Str) ![32]u8 {
+        // The key of a download or a text already names its bytes, so an action
+        // can be found in a cache before its toolchain is on this machine.
+        if (eql(u8, output, "source") or std.mem.startsWith(u8, output, "source/")) {
+            var hash = Sha.init(.{});
+            hash.update("source:");
+            hash.update(key);
+            hash.update(output);
+            return hash.finalResult();
+        }
+        const path = try std.fs.path.join(s.alloc, &.{ key, output });
+        // The whole output of a step was hashed once, when it was stored.
+        if (std.mem.indexOfScalar(u8, output, '/') == null) {
+            try s.dir.access(s.io, path, .{});
+            var hex: [64]u8 = undefined;
+            var bytes: [32]u8 = undefined;
+            if (s.dir.readFile(s.io, try std.fs.path.join(s.alloc, &.{ key, "digest" }), &hex)) |found| {
+                if (found.len == 64) return (try std.fmt.hexToBytes(&bytes, found))[0..32].*;
+            } else |err| if (err != error.FileNotFound) return err;
+        }
+        return visible(s.alloc, s.io, s.dir, path);
     }
 
     fn execute(s: Store, req: Request) ![64]u8 {
@@ -373,7 +425,15 @@ const Store = struct {
         defer clean(io, dir, stage) catch {};
         defer tmp.close(io);
         // A cache that fails in any way, or a result that does not unpack, is a miss.
-        const restored = req == .run and s.cache != null and (s.restore(s.cache.?, key, tmp, req.run.output, req.run.tree != null) catch false);
+        // One that stalls is not asked again, by this step or by the rest of the build.
+        var cache = if (req == .run) s.cache else null;
+        const restored = if (cache) |c| s.restore(c, key, tmp, req.run.output, req.run.tree != null) catch |err| blk: {
+            if (err == error.Timeout) {
+                stalled = true;
+                cache = null;
+            }
+            break :blk false;
+        } else false;
         if (!restored) try clean(io, tmp, "result");
         const dest = try tmp.createDirPathOpen(io, "result", .{ .open_options = .{ .iterate = true } });
         defer dest.close(io);
@@ -382,10 +442,17 @@ const Store = struct {
             .text => |t| try dest.writeFile(io, .{ .sub_path = "source", .data = t.bytes, .flags = .{ .permissions = .fromMode(if (t.executable) 0o755 else 0o644) } }),
             .run => {
                 try s.run(req, tmp, dest);
-                if (s.cache) |cache| cache.put(key, dest) catch |err| std.debug.print("cache upload: {s}\n", .{@errorName(err)});
+                if (cache) |c| c.put(key, dest) catch |err| {
+                    std.debug.print("cache upload: {s}\n", .{@errorName(err)});
+                    if (err == error.Timeout) stalled = true;
+                };
             },
         };
         try dest.setTimestamps(io, if (req == .run) req.run.output else "source", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 0 } } });
+        if (req == .run) {
+            const seen = try visible(s.alloc, io, dest, req.run.output);
+            try dest.writeFile(io, .{ .sub_path = "digest", .data = &std.fmt.bytesToHex(seen, .lower), .flags = .{ .exclusive = true } });
+        }
         try tmp.rename("result", dir, &key, io);
         return key;
     }
@@ -412,14 +479,32 @@ fn actionKey(s: Store, req: Request) ![64]u8 {
             var command = a;
             command.inputs = &.{};
             hash.update(try std.json.Stringify.valueAlloc(s.alloc, command, .{}));
+            // Checked here, before a result for this request could come from a cache.
+            try relative(a.output);
+            if (std.mem.indexOfScalar(u8, a.output, '/') != null) return error.InvalidOutput;
+            for (reserved) |name| if (eql(u8, a.output, name)) return error.InvalidOutput;
+            if (a.argv.len == 0) return error.NoCommand;
+            if (a.tree) |tree| {
+                if (a.capture) return error.InvalidTreeOutput;
+                try relative(tree);
+                var parts = std.mem.splitScalar(u8, tree, '/');
+                const top = parts.first();
+                inline for (.{ "proc", "dev" }) |own| if (eql(u8, top, own)) return error.InvalidTreeOutput;
+                if (a.root == .work and eql(u8, top, "tmp")) return error.InvalidTreeOutput;
+            }
             for (a.inputs) |input| {
                 try digest(input.key);
                 try relative(input.output);
-                if (a.root == .work or !eql(u8, input.path, ".")) try relative(input.path);
-                const src = try std.fs.path.join(s.alloc, &.{ input.key, input.output });
+                if (a.root == .work and std.mem.startsWith(u8, input.path, "/")) {
+                    // An absolute path is a read-only mount outside the work directory.
+                    try relative(input.path[1..]);
+                    var parts = std.mem.splitScalar(u8, input.path[1..], '/');
+                    const top = parts.first();
+                    inline for (.{ "proc", "dev", "tmp" }) |own| if (eql(u8, top, own)) return error.InvalidPath;
+                } else if (a.root == .work or !eql(u8, input.path, ".")) try relative(input.path);
                 hash.update(input.path);
                 hash.update("\x00");
-                hash.update(&try visible(s.alloc, s.io, s.dir, src));
+                hash.update(&try s.content(input.key, input.output));
             }
         },
     }
@@ -522,6 +607,7 @@ pub fn main(init: std.process.Init) !void {
     };
     const key = try store.execute(req);
     try Io.File.stdout().writeStreamingAll(init.io, &key);
+    if (stalled) try Io.File.stdout().writeStreamingAll(init.io, "T");
 }
 
 test "archive keys pin content and strip count, independent of mirror" {
@@ -558,7 +644,38 @@ test "action keys depend on file bytes and executable mode" {
     const second = try actionKey(store, req);
     try std.testing.expect(!eql(u8, &first, &second));
     try tmp.dir.setFilePermissions(io, path, .fromMode(0o755), .{});
-    try std.testing.expect(!eql(u8, &second, &try actionKey(store, req)));
+    const third = try actionKey(store, req);
+    try std.testing.expect(!eql(u8, &second, &third));
+    // The digest stored with a step's output stands in for its bytes.
+    try tmp.dir.writeFile(io, .{ .sub_path = key ++ "/digest", .data = &@as([64]u8, @splat('0')) });
+    const stored = try actionKey(store, req);
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "other" });
+    try std.testing.expect(!eql(u8, &third, &stored) and eql(u8, &stored, &try actionKey(store, req)));
+
+    // A download or a text is keyed by its own key and the path, present or not.
+    var source = req;
+    source.run.inputs = &.{.{ .path = "/usr/bin/tool", .key = key, .output = "source/bin/tool" }};
+    const absent = try actionKey(store, source);
+    try tmp.dir.createDirPath(io, key ++ "/source/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = key ++ "/source/bin/tool", .data = "tool" });
+    try std.testing.expect(eql(u8, &absent, &try actionKey(store, source)));
+    source.run.inputs = &.{.{ .path = "/usr/bin/tool", .key = key, .output = "source/bin/other" }};
+    try std.testing.expect(!eql(u8, &absent, &try actionKey(store, source)));
+
+    // No step may write where a download goes, mount over the sandbox's own
+    // directories, or use an absolute path in an assembled root.
+    for ([_]Str{ "/tmp/out/log", "/proc/1", "/dev", "//usr", "/usr/../tmp" }) |mount| {
+        source.run.inputs = &.{.{ .path = mount, .key = key, .output = "file" }};
+        try std.testing.expectError(error.InvalidPath, actionKey(store, source));
+    }
+    source.run.inputs = &.{.{ .path = "/usr", .key = key, .output = "file" }};
+    source.run.root = .readonly;
+    try std.testing.expectError(error.InvalidPath, actionKey(store, source));
+    for (reserved) |name| {
+        source = req;
+        source.run.output = name;
+        try std.testing.expectError(error.InvalidOutput, actionKey(store, source));
+    }
 }
 
 test "materialize forward link chains without creating filesystem symlinks" {
@@ -572,12 +689,41 @@ test "materialize forward link chains without creating filesystem symlinks" {
     try tar.writeLink("src/bin/first", "../second", .{});
     try tar.writeLink("src/second", "target", .{});
     try tar.writeFileBytes("src/target", "content", .{});
+    try tar.writeLink("src/share/doc", "../another-package/doc", .{});
     try tar.finishPedantically();
     try gzip.finish();
     try unpack(std.testing.io, tmp.dir, out.buffered(), 1, .@"tar.gz");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "share", .{}));
     const st = try tmp.dir.statFile(std.testing.io, "bin/first", .{ .follow_symlinks = false });
     try std.testing.expect(st.kind == .file);
     try std.testing.expectEqualStrings("content", try tmp.dir.readFile(std.testing.io, "bin/first", &buf));
+}
+
+test "unpack the data member of a Debian package and refuse one without it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var data: [4096]u8 = undefined;
+    var out = Io.Writer.fixed(&data);
+    var tar: std.tar.Writer = .{ .underlying_writer = &out };
+    try tar.writeFileBytes("./usr/lib/libc.so.6", "libc", .{});
+    try tar.finishPedantically();
+    var buf: [8192]u8 = undefined;
+    var deb = Io.Writer.fixed(&buf);
+    try deb.writeAll("!<arch>\n");
+    // The odd-sized member is followed by one byte of padding.
+    for ([_]Str{ "debian-binary", "control.tar.xz", "data.tar" }, [_]Str{ "2.0\n", "odd", out.buffered() }) |name, member| {
+        try deb.print("{s:<16}{s:<12}{s:<6}{s:<6}{s:<8}{d:<10}`\n", .{ name, "0", "0", "0", "100644", member.len });
+        try deb.writeAll(member);
+        if (member.len % 2 == 1) try deb.writeByte('\n');
+    }
+    const io = std.testing.io;
+    try unpack(io, tmp.dir, deb.buffered(), 0, .deb);
+    var read: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("libc", try tmp.dir.readFile(io, "usr/lib/libc.so.6", &read));
+    const without_data = 8 + 60 + 4 + 60 + 4;
+    try std.testing.expectError(error.InvalidArchive, unpack(io, tmp.dir, deb.buffered()[0..without_data], 0, .deb));
+    try std.testing.expectError(error.InvalidArchive, unpack(io, tmp.dir, deb.buffered()[0 .. without_data + 60 + 100], 0, .deb));
+    try std.testing.expectError(error.InvalidArchive, unpack(io, tmp.dir, out.buffered(), 0, .deb));
 }
 
 test "reject archive traversal and escaping symlinks" {
