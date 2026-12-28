@@ -40,11 +40,13 @@ BODY
 '''
 
     def build(body, expected):
-        (project / 'plan.roc').write_text(header.replace('BODY', '\n'.join('    ' + line for line in body)))
+        text = header.replace('BODY', '\n'.join('    ' + line for line in body))
+        if not (project / 'plan.roc').exists() or (project / 'plan.roc').read_text() != text:
+            (project / 'plan.roc').write_text(text)
         result = subprocess.run(['strace', '-qq', '-f', '-e', 'execve', '-o', 'trace', root / '.six/six', 'build'],
                                 cwd=project, env={**os.environ, 'HOME': tmp}, capture_output=True, text=True, timeout=120)
         assert expected in result.stderr, result.stderr
-        assert (result.returncode == 0) == expected.endswith('steps'), result.stderr
+        assert (result.returncode == 0) == (expected.endswith('steps') or expected == 'unchanged'), result.stderr
         return (project / 'trace').read_text().count('execve("/opt/tool/probe"')
 
     def tree(path='out/tree', output='tree', data='"/opt/share/data"'):
@@ -66,6 +68,34 @@ BODY
     # the same tree, so it does not run again.
     (project / 'data').write_text('first\nand more')
     assert build([tree(), read], '0 choices, 4 steps') == 1
+
+    # A project directory is one input: its files, their modes and nothing else.
+    package = project / 'package'
+    (package / 'bin').mkdir(parents=True)
+    (package / 'bin/tool').write_text('nested')
+    (package / 'bin/tool').chmod(0o755)
+    (package / 'notes').write_text('plain')
+    listing = ['_ = Build.source!("package")',
+               'Build.action!("nested", ["/opt/tool/probe", "/opt/package/bin/tool"], [probe, Build.input("source:package", "source", "/opt/package")], '
+               '{ root: Work, env: [], result: Stdout, output: "nested" })']
+    assert build(listing, '0 choices, 4 steps') == 1
+    stored, = store.glob('*/source/bin/tool')
+    assert stored.stat().st_mode & 0o777 == 0o755 and (stored.parents[1] / 'notes').stat().st_mode & 0o777 == 0o644
+    assert sorted(p.name for p in stored.parents[1].iterdir()) == ['bin', 'notes']
+    assert build(listing, 'unchanged') == 0
+    # An edit, a new file and a changed mode each give the step a different input.
+    (package / 'notes').write_text('other')
+    assert build(listing, '0 choices, 4 steps') == 1
+    (package / 'bin/extra').write_text('')
+    assert build(listing, '0 choices, 4 steps') == 1
+    (package / 'bin/extra').chmod(0o755)
+    assert build(listing, '0 choices, 4 steps') == 1
+    # A link is not followed out of the project, wherever on the path it is.
+    (package / 'bin/link').symlink_to('/etc/hostname')
+    assert build(listing, 'NotRegular') == 0
+    (package / 'bin/link').unlink()
+    (project / 'outside').symlink_to(package)
+    assert build([line.replace('source:package', 'source:outside/bin').replace('"package"', '"outside/bin"') for line in listing], 'NotDir') == 0
 
     for body, error in [
         ([tree(), read.replace('"tree", "tree"', '"tree", "digest"')], 'InvalidInput'),

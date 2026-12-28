@@ -11,6 +11,8 @@ const Format = enum { @"tar.gz", @"tar.xz", @"tar.zst", file, tar, deb };
 pub const Request = union(enum) {
     fetch: struct { url: Str, sha256: Str, strip: u8 = 0, format: Format = .@"tar.gz" },
     text: struct { path: ?Str = null, bytes: Str = "", executable: bool = false },
+    /// A project directory, as the archive the driver made of it.
+    tree: struct { bytes: Str },
     run: struct {
         argv: []const Str,
         env: []const struct { name: Str, value: Str },
@@ -450,6 +452,12 @@ const Store = struct {
         if (!restored) switch (req) {
             .fetch => try s.download(req, dest),
             .text => |t| try dest.writeFile(io, .{ .sub_path = "source", .data = t.bytes, .flags = .{ .permissions = .fromMode(if (t.executable) 0o755 else 0o644) } }),
+            .tree => |t| {
+                const source = try dest.createDirPathOpen(io, "source", .{ .open_options = .{ .iterate = true } });
+                defer source.close(io);
+                try unpack(io, source, t.bytes, 0, .tar);
+                try normalizeDirs(io, s.alloc, source);
+            },
             .run => {
                 try s.run(req, tmp, dest);
                 if (cache) |c| c.put(key, dest) catch |err| {
@@ -474,6 +482,10 @@ fn actionKey(s: Store, req: Request) ![64]u8 {
     switch (req) {
         .text => |t| {
             hash.update(if (t.executable) "executable:" else "text:");
+            hash.update(t.bytes);
+        },
+        .tree => |t| {
+            hash.update("tree:");
             hash.update(t.bytes);
         },
         .fetch => |f| {
@@ -596,6 +608,12 @@ fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, op: Str) !void {
 
 pub fn main(init: std.process.Init) !void {
     _ = std.os.linux.syscall1(.umask, 0o022);
+    // Every sandbox gets the same limit on open files, whatever the caller's shell had.
+    var files: std.os.linux.rlimit = undefined;
+    if (std.os.linux.getrlimit(.NOFILE, &files) == 0) {
+        files.cur = @min(files.max, 65536);
+        _ = std.os.linux.setrlimit(.NOFILE, &files);
+    }
     const alloc = init.arena.allocator();
     const args = try init.minimal.args.toSlice(alloc);
     if (args.len == 2 and eql(u8, args[1], "probe")) return;
@@ -610,9 +628,12 @@ pub fn main(init: std.process.Init) !void {
     const dir = try Dir.cwd().createDirPathOpen(init.io, args[1], .{});
     defer dir.close(init.io);
     const data = try Dir.cwd().readFileAlloc(init.io, args[2], alloc, .limited((512 << 20) + 1));
-    // Project files use a one-byte mode header and unescaped binary data.
+    // Project files use a one-byte header and unescaped binary data: a file's
+    // mode, or 2 for the archive of a directory.
     const req: Request = if (data.len != 0 and data[0] <= 1)
         .{ .text = .{ .bytes = data[1..], .executable = data[0] == 1 } }
+    else if (data.len != 0 and data[0] == 2)
+        .{ .tree = .{ .bytes = data[1..] } }
     else
         try std.json.parseFromSliceLeaky(Request, alloc, data, .{});
     const store: Store = .{

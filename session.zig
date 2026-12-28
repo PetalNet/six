@@ -255,10 +255,12 @@ fn compilePlan(s: *Session) !void {
     if (s.candidate == null) try s.write("compiled-inputs", try std.json.Stringify.valueAlloc(alloc, s.files.items, .{}));
 }
 
-fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executable: bool } {
+/// The directory that holds the project path `path` and its last name, with no
+/// link followed on the way. The caller closes a directory other than `cwd`.
+fn locate(s: *Session, path: Str) !struct { parent: Io.Dir, name: Str } {
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidRead;
     var parent = cwd;
-    defer if (parent.handle != cwd.handle) parent.close(s.io);
+    errdefer if (parent.handle != cwd.handle) parent.close(s.io);
     var components = std.mem.splitScalar(u8, path, '/');
     var name = components.next().?;
     while (true) {
@@ -269,6 +271,14 @@ fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executa
         parent = child;
         name = next;
     }
+    return .{ .parent = parent, .name = name };
+}
+
+fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executable: bool } {
+    const at = try s.locate(path);
+    const parent = at.parent;
+    defer if (parent.handle != cwd.handle) parent.close(s.io);
+    const name = at.name;
     const record = try s.stamp(path);
     const file = try parent.openFile(s.io, name, .{ .follow_symlinks = false, .allow_directory = false });
     defer file.close(s.io);
@@ -277,6 +287,47 @@ fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executa
     try s.files.append(s.alloc, record);
     var reader = file.reader(s.io, &.{});
     return .{ .bytes = try reader.interface.allocRemaining(s.alloc, .limited(limit)), .executable = stat.permissions.toMode() & 0o111 != 0 };
+}
+
+fn less(_: void, a: Str, b: Str) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+/// Adds what the open project directory `dir`, found at `path`, holds to `tar`
+/// under `prefix`, in name order. Every directory and file is recorded, so a
+/// later build sees any change.
+fn pack(s: *Session, tar: *std.tar.Writer, dir: Io.Dir, path: Str, prefix: Str) anyerror!void {
+    const record = try s.stamp(path);
+    if ((try dir.stat(s.io)).inode != record.inode) return error.InputChanged;
+    try s.files.append(s.alloc, record);
+    var names: std.ArrayList(Str) = .empty;
+    var it = dir.iterate();
+    while (try it.next(s.io)) |entry| try names.append(s.alloc, try s.alloc.dupe(u8, entry.name));
+    std.mem.sort(Str, names.items, {}, less);
+    for (names.items) |name| {
+        const child = try std.fs.path.join(s.alloc, &.{ path, name });
+        const inner = if (prefix.len == 0) name else try std.fs.path.join(s.alloc, &.{ prefix, name });
+        switch ((try dir.statFile(s.io, name, .{ .follow_symlinks = false })).kind) {
+            .directory => {
+                var sub = try dir.openDir(s.io, name, .{ .iterate = true, .follow_symlinks = false });
+                defer sub.close(s.io);
+                try tar.writeDir(inner, .{ .mode = 0o755 });
+                try s.pack(tar, sub, child, inner);
+            },
+            .file => {
+                const seen = try s.stamp(child);
+                const file = try dir.openFile(s.io, name, .{ .follow_symlinks = false, .allow_directory = false });
+                defer file.close(s.io);
+                const stat = try file.stat(s.io);
+                if (stat.inode != seen.inode) return error.InputChanged;
+                try s.files.append(s.alloc, seen);
+                var reader = file.reader(s.io, &.{});
+                const bytes = try reader.interface.allocRemaining(s.alloc, .limited(512 << 20));
+                try tar.writeFileBytes(inner, bytes, .{ .mode = if (stat.permissions.toMode() & 0o111 != 0) 0o755 else 0o644 });
+            },
+            else => return error.NotRegular,
+        }
+    }
 }
 
 fn identify(s: *Session, query: Str, scan: bool) !Str {
@@ -337,11 +388,27 @@ fn start(s: *Session, id: usize) !void {
     }
     const file = try s.cache(try std.fmt.allocPrint(s.alloc, "task-{d}", .{id}));
     if (req == .text and req.text.path != null) {
-        const input = try s.readInput(req.text.path.?, 512 << 20);
+        const path = req.text.path.?;
         const task = try cwd.createFile(s.io, file, .{});
         defer task.close(s.io);
-        try task.writeStreamingAll(s.io, &.{@intFromBool(input.executable)});
-        try task.writeStreamingAll(s.io, input.bytes);
+        const at = try s.locate(path);
+        defer if (at.parent.handle != cwd.handle) at.parent.close(s.io);
+        if ((try at.parent.statFile(s.io, at.name, .{ .follow_symlinks = false })).kind == .directory) {
+            // A directory goes to the worker as an archive of its files.
+            var dir = try at.parent.openDir(s.io, at.name, .{ .iterate = true, .follow_symlinks = false });
+            defer dir.close(s.io);
+            var archive: Io.Writer.Allocating = .init(s.alloc);
+            var tar: std.tar.Writer = .{ .underlying_writer = &archive.writer };
+            try s.pack(&tar, dir, path, "");
+            try tar.finishPedantically();
+            if (archive.written().len > 512 << 20) return error.StreamTooLong;
+            try task.writeStreamingAll(s.io, &.{2});
+            try task.writeStreamingAll(s.io, archive.written());
+        } else {
+            const input = try s.readInput(path, 512 << 20);
+            try task.writeStreamingAll(s.io, &.{@intFromBool(input.executable)});
+            try task.writeStreamingAll(s.io, input.bytes);
+        }
     } else {
         try cwd.writeFile(s.io, .{ .sub_path = file, .data = try std.json.Stringify.valueAlloc(s.alloc, req, .{}) });
     }
