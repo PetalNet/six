@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run with Zig 0.17.1 and Roc 0.1.0 on PATH.
 # `build.sh bundle [VERSION]` builds the host for both Linux targets and the
-# release bundle; tests/lock.py needs both hosts.
+# release bundles: the platform that plans name, and in .six/release/library
+# the one that library programs name. tests/lock.py needs both hosts.
 set -euo pipefail
 mkdir -p .six
 arches=("$(uname -m)")
@@ -32,6 +33,13 @@ if [[ ${1-} == bundle ]]; then
     rm -f .six/release/*.tar.zst
     (cd runtime && roc bundle main.roc Build.roc Kernel.roc targets/{arm64musl,x64musl}/{libc.a,libhost.a,libzigc.a,rcrt1.o} --output-dir ../.six/release)
     printf '%s/%s\n' "${2:-0.2.0}" "$(basename .six/release/*.tar.zst)" > .six/release/six-package
+    # A bundle is one platform with its main.roc, so the library platform gets its own.
+    rm -rf .six/library .six/release/library
+    mkdir -p .six/library .six/release/library
+    cp runtime/library.roc .six/library/main.roc
+    cp runtime/Kernel.roc .six/library/
+    cp -r runtime/targets .six/library/
+    (cd .six/library && roc bundle main.roc Kernel.roc targets/{arm64musl,x64musl}/{libc.a,libhost.a,libzigc.a,rcrt1.o} --output-dir ../release/library)
     exit 0
 fi
 roc test driver/Scheduler.roc
