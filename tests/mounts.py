@@ -23,6 +23,7 @@ int main(int argc, char **argv) {
         struct rlimit files;
         return getrlimit(RLIMIT_NOFILE, &files) || printf("%lu %lu\n", (unsigned long)files.rlim_cur, (unsigned long)files.rlim_max) < 0;
     }
+    if (!strcmp(argv[1], "fail")) return puts("said before failing") < 0 || fflush(stdout) || 5;
     FILE *in = fopen(argv[1], "r");
     if (!in || !fgets(text, sizeof text, in)) return 2;
     text[strcspn(text, "\n")] = 0;
@@ -110,6 +111,10 @@ BODY
     (project / 'outside').symlink_to(package)
     assert build([line.replace('source:package', 'source:outside').replace('"package"', '"outside"') for line in listing], 'NotRegular') == 0
     assert build([line.replace('source:package', 'source:outside/bin').replace('"package"', '"outside/bin"') for line in listing], 'NotDir') == 0
+
+    # A step that fails is named, and what it wrote to a captured output is shown.
+    failing = ['Build.action!("complain", ["/opt/tool/probe", "fail"], [probe], { root: Work, env: [], result: Stdout, output: "log" })']
+    assert build(failing, 'said before failing\nerror: ActionFailed\nsix: step complain failed\nsix: WorkerFailed') == 1
 
     # Every step gets the same limits on open files, whatever the shell allows.
     build(['Build.action!("limits", ["/opt/tool/probe", "limits"], [probe], { root: Work, env: [], result: Stdout, output: "limits" })'], '0 choices, 3 steps')

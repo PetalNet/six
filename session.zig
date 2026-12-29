@@ -482,7 +482,11 @@ fn wait(s: *Session) !Str {
         _ = s.jobs.swapRemove(i);
         const pipe = job.child.stdout.?;
         defer pipe.close(s.io);
-        if (status != 0) return error.WorkerFailed;
+        if (status != 0) {
+            var names = s.names.iterator();
+            while (names.next()) |entry| if (entry.value_ptr.* == job.id) std.debug.print("six: step {s} failed\n", .{entry.key_ptr.*});
+            return error.WorkerFailed;
+        }
         const key = try s.alloc.alloc(u8, 64);
         var reader = pipe.readerStreaming(s.io, &.{});
         try reader.interface.readSliceAll(key);

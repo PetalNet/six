@@ -385,7 +385,11 @@ const Store = struct {
         }
         const result = try std.process.run(gpa, io, .{ .argv = args.items, .stdout_limit = .limited(16 << 20), .stderr_limit = .limited(16 << 20) });
         if (result.stderr.len != 0) try Io.File.stderr().writeStreamingAll(io, result.stderr);
-        if (result.term != .exited or result.term.exited != 0) return error.ActionFailed;
+        if (result.term != .exited or result.term.exited != 0) {
+            // What a failed step wrote to its output is often all it said about why.
+            if (result.stdout.len != 0) try Io.File.stderr().writeStreamingAll(io, result.stdout);
+            return error.ActionFailed;
+        }
         // Never publish the directory the guest could write to.
         var executable = false;
         const bytes = if (a.capture) result.stdout else blk: {
