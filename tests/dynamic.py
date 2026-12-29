@@ -117,3 +117,9 @@ BODY
     # cannot take an input from a step declared after the read.
     forward = [emit('early', 'Build.input("later", "later", "in")'), *listed, emit('later', 'Build.input("source:words", "source", "in")')]
     build(forward, 'MissingDependency')
+
+    # A line that is no step is a library's reason for giving none. The build
+    # ends with it, without what could steer a terminal.
+    compile_library('app [choose] { pf: platform "runtime/library.roc", roc: "0.1.0" }\n'
+                    'choose : Str -> Str\nchoose = |_| "expand: these words are refused\\u(1b)[2J"\n')
+    build(reading('"host"'), 'six: expand: these words are refused [2J\nsix: InvalidGraph')

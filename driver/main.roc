@@ -66,7 +66,8 @@ run! = |command| {
 				parts = line.split_on("\t")
 				name = parts.first() ?? ""
 				if parts.len() != 2 or name == "" {
-					_ = Kernel.call!("invalid")
+					# A line that is no step is how a library says why it has none to give.
+					_ = Kernel.call!("invalid\t${line}")
 					return 1
 				}
 				action = parts.last() ?? ""

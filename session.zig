@@ -624,7 +624,18 @@ pub fn call(s: *Session, message: Str) !Str {
         const key = parts.next().?;
         try s.pending.put(s.alloc, try s.alloc.dupe(u8, key), try s.alloc.dupe(u8, parts.rest()));
     }
-    if (eql(u8, op, "invalid")) return error.InvalidGraph;
+    if (eql(u8, op, "invalid")) {
+        // The line a library gave in place of a step, without what could steer a terminal.
+        const line = parts.rest();
+        if (line.len != 0) {
+            const shown = try s.alloc.dupe(u8, line[0..@min(line.len, 1000)]);
+            for (shown) |*c| if (c.* < 0x20 or c.* == 0x7f) {
+                c.* = ' ';
+            };
+            std.debug.print("six: {s}\n", .{shown});
+        }
+        return error.InvalidGraph;
+    }
     if (eql(u8, op, "declare")) {
         const name = try s.alloc.dupe(u8, parts.next().?);
         if (s.names.get(name)) |id| {
