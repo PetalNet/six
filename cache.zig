@@ -190,7 +190,8 @@ fn handle(io: Io, alloc: Allocator, dir: Io.Dir, public: Ed.PublicKey, fd: linux
                 if (err != error.PathAlreadyExists) return err;
                 // The first result stays, unless what is there could never be served.
                 const kept = stored(io, alloc, dir, key) catch |unreadable| switch (unreadable) {
-                    error.InvalidEntry, error.FileNotFound => "",
+                    // An entry this server may not read can never be served either.
+                    error.InvalidEntry, error.FileNotFound, error.AccessDenied, error.PermissionDenied => "",
                     // Too busy to look is no reason to drop a result that may be good.
                     else => return unreadable,
                 };

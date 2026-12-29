@@ -80,16 +80,20 @@ fn stamp(s: *Session, path: Str) !Record {
     const stored = std.mem.startsWith(u8, path, s.root) and std.mem.startsWith(u8, path[s.root.len..], "/store/");
     // A file gets the time of the kernel's clock tick. One written in the tick
     // that is still running could be written again and keep the same times, so
-    // wait for the next tick and look again before trusting what is there.
-    var waits: usize = 0;
-    while (!stored) : (waits += 1) {
+    // wait until that time has passed and look again before trusting what is
+    // there. Some filesystems keep whole seconds, or only even ones, and there
+    // a second write could hide for that long.
+    var waited: usize = 0;
+    while (!stored) : (waited += 1) {
         var now: std.os.linux.timespec = undefined;
         if (std.os.linux.clock_gettime(.REALTIME_COARSE, &now) != 0) break;
         const tick = @as(i96, now.sec) * std.time.ns_per_s + now.nsec;
         const latest = @max(st.mtime.nanoseconds, st.ctime.nanoseconds);
+        const quiet = if (@mod(latest, std.time.ns_per_s) == 0) latest + 2 * std.time.ns_per_s else latest;
         // A time well ahead of the clock was set by hand and will not pass.
-        if (latest < tick or latest > tick + std.time.ns_per_s) break;
-        if (waits == 100) return error.InputChanged;
+        if (quiet < tick or latest > tick + 3 * std.time.ns_per_s) break;
+        // Each look takes a millisecond or more, so this is a file that kept changing for seconds.
+        if (waited == 5000) return error.InputChanged;
         var pause: std.os.linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
         _ = std.os.linux.nanosleep(&pause, null);
         st = try cwd.statFile(s.io, path, .{ .follow_symlinks = false });
@@ -307,7 +311,16 @@ fn readInput(s: *Session, path: Str, limit: usize) !struct { bytes: Str, executa
 }
 
 /// What a directory source may still hold: the worker unpacks no more entries, and no step takes a larger input.
-const Budget = struct { entries: usize = 200_000, bytes: usize = 448 << 20 };
+const Budget = struct {
+    entries: usize = 200_000,
+    /// Bytes of the archive, without the two blocks that end it.
+    bytes: usize = (512 << 20) - 1024,
+
+    fn take(left: *Budget, bytes: usize) !void {
+        if (bytes > left.bytes) return error.StreamTooLong;
+        left.bytes -= bytes;
+    }
+};
 
 fn less(_: void, a: Str, b: Str) bool {
     return std.mem.lessThan(u8, a, b);
@@ -332,6 +345,8 @@ fn pack(s: *Session, tar: *std.tar.Writer, dir: Io.Dir, path: Str, prefix: Str, 
         left.entries -= 1;
         const child = try std.fs.path.join(s.alloc, &.{ path, name });
         const inner = if (prefix.len == 0) name else try std.fs.path.join(s.alloc, &.{ prefix, name });
+        // An entry's header takes a block of the archive, and a long name some more.
+        try left.take(if (inner.len > 100) 2048 + inner.len else 512);
         switch ((try dir.statFile(s.io, name, .{ .follow_symlinks = false })).kind) {
             .directory => {
                 var sub = try dir.openDir(s.io, name, .{ .iterate = true, .follow_symlinks = false });
@@ -348,10 +363,11 @@ fn pack(s: *Session, tar: *std.tar.Writer, dir: Io.Dir, path: Str, prefix: Str, 
                 try s.files.append(s.alloc, seen);
                 if (stat.size > left.bytes) return error.StreamTooLong;
                 var reader = file.reader(s.io, &.{});
-                const bytes = try reader.interface.allocRemaining(s.alloc, .limited(left.bytes));
-                left.bytes -= bytes.len;
+                // The arena would keep every file until the build ends.
+                const bytes = try reader.interface.allocRemaining(std.heap.page_allocator, .limited(left.bytes));
+                defer std.heap.page_allocator.free(bytes);
+                try left.take(std.mem.alignForward(usize, bytes.len, 512));
                 try tar.writeFileBytes(inner, bytes, .{ .mode = if (stat.permissions.toMode() & 0o111 != 0) 0o755 else 0o644 });
-                s.alloc.free(bytes);
             },
             else => return error.NotRegular,
         }
@@ -373,7 +389,8 @@ fn identify(s: *Session, query: Str, scan: bool) !Str {
     const name = s.library[@intFromBool(produced)..];
     if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null or (!produced and std.mem.indexOfScalar(u8, name, '/') != null)) return error.InvalidLibrary;
     const inside = if (produced) fields.next() orelse return error.InvalidLibrary else "";
-    if (produced and scan) return error.InvalidLibrary;
+    // A scan runs during `six lock`, where no step has run that could have made its program.
+    if (scan and (produced or std.mem.startsWith(u8, name, "@"))) return error.InvalidLibrary;
     const args = fields.next() orelse return error.NoArguments;
     if (produced) {
         try contained(inside);

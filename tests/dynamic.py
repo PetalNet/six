@@ -20,16 +20,21 @@ int main(int argc, char **argv) {
 }
 ''')
     # One text step for each line of the file it is given.
-    (project / 'expand.roc').write_text(r'''app [choose] { pf: platform "runtime/library.roc", roc: "0.1.0" }
+    library = r'''app [choose] { pf: platform "runtime/library.roc", roc: "0.1.0" }
 choose : Str -> Str
 choose = |input| {
     text = input.split_on("\"bytes\":\"").last() ?? ""
     words = (text.split_on("\"").first() ?? "").split_on("\\n").drop_if(|word| word == "")
     Str.join_with(words.map(|word| "word:${word}\t{\"text\":{\"bytes\":\"${word}\"}}"), "\n")
 }
-''')
-    subprocess.run(['roc', 'build', 'expand.roc', '--output=expand'], cwd=project, check=True, stdout=subprocess.DEVNULL)
-    (project / 'expand.roc').unlink()
+'''
+
+    def compile_library(source):
+        (project / 'expand.roc').write_text(source)
+        subprocess.run(['roc', 'build', 'expand.roc', '--output=expand'], cwd=project, check=True, stdout=subprocess.DEVNULL)
+        (project / 'expand.roc').unlink()
+
+    compile_library(library)
     header = '''app [run!] { pf: platform "runtime/main.roc", roc: "0.1.0" }
 import pf.Build
 run! : Str => I32
@@ -93,6 +98,12 @@ BODY
                 f'Build.choose!(Build.produced("{step}", "{path}"), "{argument}", [Build.produced("list", "list")])']
     assert build(staged(''), '0 choices, 6 steps')[0] == 0
     assert build(staged('other'), '1 choices, 6 steps')[0] == 0
+    assert build(staged('other'), 'unchanged')[0] == 0
+    # A program that changes is asked again, though it gives the same steps.
+    compile_library(library.replace('"\\n")\n}', '"\\n").concat("\\n")\n}'))
+    assert build(staged('other'), '1 choices, 6 steps')[0] == 0
+    compile_library(library)
+    assert build(staged('other'), '0 choices, 6 steps')[0] == 0
     build(staged('', step='absent'), 'MissingDependency')
     build(staged('', path='../source'), 'InvalidRead')
 

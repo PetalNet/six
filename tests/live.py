@@ -1,4 +1,5 @@
 """Compile a plan and a library, then exercise cold, saved and renamed builds."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -110,3 +111,13 @@ with tempfile.TemporaryDirectory() as temp:
         assert '/worker"' not in (project / 'exec.log').read_text()
         assert snapshot.read_bytes() == saved
         assert set(store.parent.glob('choice-*')) == graphs
+
+    # A download kept whole is one file, and one kept as a program can be run.
+    url = 'https://raw.githubusercontent.com/roc-lang/roc/0.1.0/src/glue/src/ZigGlue.roc'
+    digest = '1863ef8ed10f4222f8ca4147fe8548c69cdb6618e380f7029df235704c1ca33b'
+    kinds = [f'{kind}|' + json.dumps({'fetch': dict(url=url, sha256=digest, format=kind, strip=0)}) for kind in ('file', 'executable')]
+    query = 'actions\t' + '\n'.join(['kinds', *kinds])
+    compile_program(project, 'plan', f'    _ = Kernel.call!({json.dumps(query)})\n    _ = Kernel.call!("done")')
+    build(project, '1 choices, 2 steps')
+    kept = [p for p in store.glob('*/source') if p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == digest]
+    assert sorted(p.stat().st_mode & 0o777 for p in kept) == [0o644, 0o755]

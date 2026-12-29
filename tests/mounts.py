@@ -114,6 +114,33 @@ BODY
     assert build([line.replace('source:package', 'source:outside').replace('"package"', '"outside"') for line in listing], 'NotRegular') == 0
     assert build([line.replace('source:package', 'source:outside/bin').replace('"package"', '"outside/bin"') for line in listing], 'NotDir') == 0
 
+    # A directory too large or with too many files is refused before it is all read.
+    def other(name):
+        return [line.replace('package/bin/tool', f'{name}/first').replace('package', name) for line in listing]
+
+    (project / 'large').mkdir()
+    (project / 'large/first').write_text('small')
+    os.truncate(os.open(project / 'large/second', os.O_CREAT | os.O_WRONLY), 600 << 20)
+    start = time.monotonic()
+    assert build(other('large'), 'StreamTooLong') == 0 and time.monotonic() - start < 20
+    (project / 'many').mkdir()
+    for i in range(200_001):
+        os.close(os.open(project / f'many/{i}', os.O_CREAT | os.O_WRONLY))
+    assert build(other('many'), 'TooManyFiles') == 0
+    shutil.rmtree(project / 'many')
+    # A deep directory builds whatever number of open files the shell allows at first.
+    deep = project / 'deep'
+    bottom = deep / '/'.join('d' * 300)
+    bottom.mkdir(parents=True)
+    (deep / 'first').write_text('top')
+    (bottom / 'file').write_text('bottom')
+    (project / 'plan.roc').write_text(header.replace('BODY', '\n'.join('    ' + line for line in other('deep'))))
+    result = subprocess.run([root / '.six/six', 'build'], cwd=project, env={**os.environ, 'HOME': tmp}, capture_output=True, text=True, timeout=120,
+                            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (256, resource.getrlimit(resource.RLIMIT_NOFILE)[1])))
+    assert result.returncode == 0 and '0 choices, 4 steps' in result.stderr, result.stderr
+    kept, = store.glob('*/source/' + '/'.join('d' * 300) + '/file')
+    assert kept.read_text() == 'bottom'
+
     # A step that fails is named, and what it wrote to a captured output is shown.
     failing = ['Build.action!("complain", ["/opt/tool/probe", "fail"], [probe], { root: Work, env: [], result: Stdout, output: "log" })']
     assert build(failing, 'said before failing\nerror: ActionFailed\nsix: step complain failed\nsix: WorkerFailed') == 1
@@ -172,31 +199,32 @@ BODY
         assert build(body, error) == 0
 
     # A file rewritten while the driver reads it never becomes a result that the
-    # next build calls unchanged. The last write lands as the driver closes the
-    # file, in the same clock tick as the driver's look at it when it can.
+    # next build calls unchanged. The writer pauses between writes, so the driver
+    # sees a quiet file, and writes once more the moment the driver opens or
+    # closes it: in the same clock tick as the driver's look, when it can.
     libc = ctypes.CDLL('libc.so.6')
     watch = libc.inotify_init1(os.O_NONBLOCK)
     data = project / 'data'
     data.write_bytes(b'%016d' % 0)
-    libc.inotify_add_watch(watch, os.fsencode(data), 0x10)  # IN_CLOSE_NOWRITE
+    libc.inotify_add_watch(watch, os.fsencode(data), 0x30)  # IN_OPEN | IN_CLOSE_NOWRITE
     writer = os.open(data, os.O_WRONLY)
     env = {**os.environ, 'HOME': tmp}
-    for trial in range(8):
+    for trial in range(12):
         (project / 'plan.roc').write_text(header.replace('BODY', f'    # {trial}\n    ' + tree()))
         try:
             os.read(watch, 4096)
         except BlockingIOError:
             pass
-        build_ = subprocess.Popen([root / '.six/six', 'build'], cwd=project, env=env, stderr=subprocess.PIPE, text=True)
+        driver = subprocess.Popen([root / '.six/six', 'build'], cwd=project, env=env, stderr=subprocess.PIPE, text=True)
         count = 0
-        while build_.poll() is None:
+        while driver.poll() is None:
             count += 1
             os.pwrite(writer, b'%016d' % count, 0)
-            if select.select([watch], [], [], 0)[0]:
+            if select.select([watch], [], [], 0.02)[0]:
                 os.pwrite(writer, b'last-%011d' % trial, 0)
                 break
-        errors = build_.communicate()[1]
-        if build_.returncode != 0:
+        errors = driver.communicate()[1]
+        if driver.returncode != 0:
             assert 'InputChanged' in errors, errors
             continue
         again = subprocess.run([root / '.six/six', 'build'], cwd=project, env=env, capture_output=True, text=True)

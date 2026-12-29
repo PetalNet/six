@@ -212,7 +212,11 @@ run! = |_| {
                 client.close()
             time.sleep(0.3)
         # Whatever is in an entry's place, clients that repair it at once leave one valid result.
-        for damage in (lambda: entry.write_bytes(b'x' * 200), lambda: (entry / 'sub').mkdir(parents=True), lambda: os.mkfifo(entry)):
+        def unreadable():
+            entry.write_bytes(first)
+            entry.chmod(0)
+
+        for damage in (lambda: entry.write_bytes(b'x' * 200), lambda: (entry / 'sub').mkdir(parents=True), lambda: os.mkfifo(entry), unreadable):
             entry.unlink()
             damage()
             clients = [threading.Thread(target=upload, args=(key, blob, crowded)) for blob in [first, second] * 6]

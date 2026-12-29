@@ -87,6 +87,10 @@ run! = |arch| {
         module.write_text(source.replace('oriansj/bootstrap-seeds', repo))
         run('lock', 'InvalidPackage')
         run('build', 'InvalidPackage')
+    # A scan runs while locking, so its program cannot be the output of a step.
+    module.write_text(source.replace('Build.github!("src", "oriansj/bootstrap-seeds", "master")',
+                                     'Build.scan!("src", Build.produced("step", "scan"), "", ["main.c"])'))
+    run('lock', 'InvalidLibrary')
     module.write_text(source.replace('master', '^99999.0.0'))
     run('lock', 'NoMatchingVersion')
     assert lock.read_text() == f'six 1\n{arm}\n'
