@@ -36,6 +36,8 @@ def build(project, expected, trace=False):
         calls = (project / 'exec.log').read_text()
         assert 'execve("./seed"' not in calls
         assert calls.count('execve("/app"') == 2
+        # A step whose result is in the store starts no worker.
+        assert '/worker"' not in calls
     return elapsed
 
 

@@ -293,7 +293,7 @@ fn visible(alloc: Allocator, io: Io, dir: Dir, path: Str) anyerror![32]u8 {
     return hash.finalResult();
 }
 
-const Store = struct {
+pub const Store = struct {
     io: Io,
     alloc: Allocator,
     dir: Dir,
@@ -492,7 +492,7 @@ const Store = struct {
     }
 };
 
-fn actionKey(s: Store, req: Request) ![64]u8 {
+pub fn actionKey(s: Store, req: Request) ![64]u8 {
     var hash = Sha.init(.{});
     hash.update("six:2:linux:" ++ @tagName(@import("builtin").cpu.arch) ++ ":");
     switch (req) {

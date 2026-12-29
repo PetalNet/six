@@ -9,7 +9,8 @@ const eql = std.mem.eql;
 const Record = struct { path: Str, size: u64, inode: u64, mtime: i96, ctime: i96 };
 const Snapshot = struct { files: []const Record, graphs: []const Str };
 const Job = struct { id: usize, child: Child, output: Str };
-const Request = @import("platform.zig").Request;
+const platform = @import("platform.zig");
+const Request = platform.Request;
 names: std.StringHashMapUnmanaged(usize) = .empty,
 declarations: std.ArrayList(Str) = .empty,
 requests: std.ArrayList(Request) = .empty,
@@ -33,6 +34,9 @@ jobs: std.ArrayList(Job) = .empty,
 results: std.AutoHashMapUnmanaged(usize, Str) = .empty,
 choices: usize = 0,
 stalled: bool = false,
+store: ?Io.Dir = null,
+/// Steps whose result the store already held when they were started.
+stored: std.ArrayList(struct { id: usize, key: Str, output: Str }) = .empty,
 
 pub fn close(s: *Session) void {
     if (s.plan) |*p| p.kill(s.io);
@@ -240,7 +244,9 @@ fn compilePlan(s: *Session) !void {
         const source = if (s.candidate != null and eql(u8, name, "plan.roc")) try s.cache("candidate.roc") else name;
         try args.appendSlice(alloc, &.{ "--ro-bind", source, try std.fs.path.join(alloc, &.{ "/src", name }) });
     }
-    try args.appendSlice(alloc, &.{ "--chdir", "/src", "--", "/roc", "build", "plan.roc", "--opt=speed", "--output=/out/plan" });
+    // A plan runs once per edit and only declares steps, so compiling it quickly
+    // counts for more than running it quickly: optimizing takes seconds.
+    try args.appendSlice(alloc, &.{ "--chdir", "/src", "--", "/roc", "build", "plan.roc", "--opt=dev", "--output=/out/plan" });
     const original = args.items.len;
     while (true) {
         const result = try std.process.run(alloc, io, .{ .argv = args.items });
@@ -450,33 +456,41 @@ fn start(s: *Session, id: usize) !void {
             input.key = s.results.get(producer) orelse return error.MissingDependency;
         }
     }
-    const file = try s.cache(try std.fmt.allocPrint(s.alloc, "task-{d}", .{id}));
-    if (req == .text and req.text.path != null) {
+    // What the worker gets: the request, or for a project path its bytes behind
+    // a one-byte header, which is the file's mode or 2 for a directory's archive.
+    var task: Str = "";
+    const keyed: Request = if (req == .text and req.text.path != null) blk: {
         const path = req.text.path.?;
-        const task = try cwd.createFile(s.io, file, .{});
-        defer task.close(s.io);
         const at = try s.locate(path);
         defer if (at.parent.handle != cwd.handle) at.parent.close(s.io);
         if ((try at.parent.statFile(s.io, at.name, .{ .follow_symlinks = false })).kind == .directory) {
-            // A directory goes to the worker as an archive of its files.
             var dir = try at.parent.openDir(s.io, at.name, .{ .iterate = true, .follow_symlinks = false });
             defer dir.close(s.io);
             var archive: Io.Writer.Allocating = .init(s.alloc);
+            try archive.writer.writeByte(2);
             var tar: std.tar.Writer = .{ .underlying_writer = &archive.writer };
             var left: Budget = .{};
             try s.pack(&tar, dir, path, "", &left);
             try tar.finishPedantically();
-            if (archive.written().len > 512 << 20) return error.StreamTooLong;
-            try task.writeStreamingAll(s.io, &.{2});
-            try task.writeStreamingAll(s.io, archive.written());
-        } else {
-            const input = try s.readInput(path, 512 << 20);
-            try task.writeStreamingAll(s.io, &.{@intFromBool(input.executable)});
-            try task.writeStreamingAll(s.io, input.bytes);
+            task = archive.written();
+            if (task.len - 1 > 512 << 20) return error.StreamTooLong;
+            break :blk .{ .tree = .{ .bytes = task[1..] } };
         }
-    } else {
-        try cwd.writeFile(s.io, .{ .sub_path = file, .data = try std.json.Stringify.valueAlloc(s.alloc, req, .{}) });
-    }
+        const input = try s.readInput(path, 512 << 20);
+        task = try std.mem.concat(s.alloc, u8, &.{ &.{@intFromBool(input.executable)}, input.bytes });
+        break :blk .{ .text = .{ .bytes = input.bytes, .executable = input.executable } };
+    } else req;
+    const output = if (req == .run) try s.alloc.dupe(u8, req.run.output) else "source";
+    // A step whose result is in the store needs no worker: its key says so.
+    // Whatever is wrong with a request, the worker is the one to say it.
+    if (s.store == null) s.store = try cwd.createDirPathOpen(s.io, try s.cache("store"), .{});
+    if (platform.actionKey(.{ .io = s.io, .alloc = s.alloc, .dir = s.store.? }, keyed)) |key| {
+        if (s.store.?.access(s.io, &key, .{})) |_| {
+            return s.stored.append(s.alloc, .{ .id = id, .key = try s.alloc.dupe(u8, &key), .output = output });
+        } else |_| {}
+    } else |_| {}
+    const file = try s.cache(try std.fmt.allocPrint(s.alloc, "task-{d}", .{id}));
+    try cwd.writeFile(s.io, .{ .sub_path = file, .data = if (task.len != 0) task else try std.json.Stringify.valueAlloc(s.alloc, req, .{}) });
     try s.jobs.ensureUnusedCapacity(s.alloc, 1);
     const args = [_]Str{ s.worker, try s.cache("store"), file, "--copy-root" };
     const argc: usize = if (std.c.getenv("SIX_COPY_ROOT") != null) 4 else 3;
@@ -487,10 +501,17 @@ fn start(s: *Session, id: usize) !void {
         }
     }
     const child = try std.process.spawn(s.io, .{ .argv = args[0..argc], .stdout = .pipe, .stdin = .ignore, .environ_map = &env });
-    s.jobs.appendAssumeCapacity(.{ .id = id, .child = child, .output = if (req == .run) try s.alloc.dupe(u8, req.run.output) else "source" });
+    s.jobs.appendAssumeCapacity(.{ .id = id, .child = child, .output = output });
+}
+
+fn finished(s: *Session, id: usize, key: Str, output: Str) !Str {
+    try s.files.append(s.alloc, try s.stamp(try std.fs.path.join(s.alloc, &.{ s.root, "store", key, output })));
+    try s.results.put(s.alloc, id, key);
+    return std.fmt.allocPrint(s.alloc, "{d}", .{id});
 }
 
 fn wait(s: *Session) !Str {
+    if (s.stored.pop()) |step| return s.finished(step.id, step.key, step.output);
     const linux = std.os.linux;
     var status: i32 = undefined;
     const pid = linux.wait4(-1, &status, 0, null);
@@ -513,10 +534,7 @@ fn wait(s: *Session) !Str {
             s.stalled = true;
             std.debug.print("six: the cache did not answer in time; the rest of this build runs without it\n", .{});
         }
-        const output = try std.fs.path.join(s.alloc, &.{ s.root, "store", key, job.output });
-        try s.files.append(s.alloc, try s.stamp(output));
-        try s.results.put(s.alloc, job.id, key);
-        return std.fmt.allocPrint(s.alloc, "{d}", .{job.id});
+        return s.finished(job.id, key, job.output);
     }
     return error.UnexpectedChild;
 }
