@@ -402,7 +402,9 @@ const Store = struct {
     }
 
     fn restore(s: Store, cache: Cache, key: [64]u8, tmp: Dir, output: Str, tree: bool) !bool {
-        const bytes = try cache.get(key);
+        defer tmp.deleteFile(s.io, "download") catch {};
+        const bytes = try cache.get(key, tmp);
+        defer std.posix.munmap(@alignCast(bytes));
         const dest = try tmp.createDirPathOpen(s.io, "result", .{ .open_options = .{ .iterate = true } });
         defer dest.close(s.io);
         try unpack(s.io, dest, bytes, 0, .tar);
@@ -474,7 +476,7 @@ const Store = struct {
             },
             .run => {
                 try s.run(req, tmp, dest);
-                if (cache) |c| c.put(key, dest) catch |err| {
+                if (cache) |c| c.put(key, dest, tmp) catch |err| {
                     std.debug.print("cache upload: {s}\n", .{@errorName(err)});
                     if (err == error.Timeout) stalled = true;
                 };

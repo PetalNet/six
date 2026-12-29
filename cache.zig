@@ -5,11 +5,13 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const Ed = std.crypto.sign.Ed25519;
 const Sha = std.crypto.hash.sha2.Sha256;
-const limit = 256 << 20;
+// The largest archive of a result: what a store unpacks. Results pass through
+// files a piece at a time, so their size costs disk and not memory.
+const limit = 2 << 30;
 // Archives with more entries are refused when a result is unpacked.
 const max_entries = 200_000;
 // A cache that takes longer than this counts as a miss; the step then runs here.
-// A blob adds one second for every 8 MiB it announces.
+// A result adds one second for every 8 MiB it announces.
 const header_ms = 2_000;
 const exchange_ms = 5_000;
 
@@ -80,22 +82,43 @@ const Conn = struct {
         }
     }
 
-    // A signature followed by an archive, behind its length.
-    fn readBlob(c: Conn, alloc: Allocator) !Str {
+    // What comes before a result: the length of its signature and archive.
+    fn readSize(c: Conn) !usize {
         var size: [4]u8 = undefined;
         try c.read(&size);
         const n = std.mem.readInt(u32, &size, .little);
-        if (n <= 64 or n > limit) return error.BadSize;
-        const bytes = try alloc.alloc(u8, n);
-        try c.extended(n).read(bytes);
-        return bytes;
+        if (n <= 64 or n > limit + 64) return error.BadSize;
+        return n - 64;
     }
 
-    fn writeBlob(c: Conn, blob: Str) !void {
+    fn writeSize(c: Conn, archive: usize) !void {
         var size: [4]u8 = undefined;
-        std.mem.writeInt(u32, &size, @intCast(blob.len), .little);
+        std.mem.writeInt(u32, &size, @intCast(archive + 64), .little);
         try c.write(&size);
-        try c.extended(blob.len).write(blob);
+    }
+
+    // The next `size` bytes go to the file and into the hash.
+    fn readTo(c: Conn, io: Io, file: Io.File, size: usize, hash: *Sha) !void {
+        var buf: [1 << 16]u8 = undefined;
+        var left = size;
+        while (left != 0) {
+            const piece = buf[0..@min(left, buf.len)];
+            try c.read(piece);
+            hash.update(piece);
+            try file.writeStreamingAll(io, piece);
+            left -= piece.len;
+        }
+    }
+
+    fn writeFrom(c: Conn, source: *Io.Reader, size: usize) !void {
+        var buf: [1 << 16]u8 = undefined;
+        var left = size;
+        while (left != 0) {
+            const piece = buf[0..@min(left, buf.len)];
+            try source.readSliceAll(piece);
+            try c.write(piece);
+            left -= piece.len;
+        }
     }
 };
 
@@ -107,16 +130,27 @@ fn publicKey(hex: Str) !Ed.PublicKey {
 }
 
 // The signature covers the action key, so a result cannot be served for another action.
-fn message(key: [64]u8, payload: Str) [32]u8 {
+fn message(key: [64]u8) Sha {
     var hash = Sha.init(.{});
     hash.update("six:cache:v1:");
     hash.update(&key);
-    hash.update(payload);
-    return hash.finalResult();
+    return hash;
 }
 
-fn verify(public: Ed.PublicKey, key: [64]u8, blob: Str) !void {
-    try Ed.Signature.fromBytes(blob[0..64].*).verifyStrict(&message(key, blob[64..]), public);
+fn verify(public: Ed.PublicKey, signature: [64]u8, hash: *Sha) !void {
+    try Ed.Signature.fromBytes(signature).verifyStrict(&hash.finalResult(), public);
+}
+
+// The rest of what the reader holds, into the hash.
+fn digest(source: *Io.Reader, hash: *Sha) !usize {
+    var buf: [1 << 16]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = try source.readSliceShort(&buf);
+        hash.update(buf[0..n]);
+        total += n;
+        if (n < buf.len) return total;
+    }
 }
 
 // Serves one request per connection, each on its own thread: `G` or `P`, a hex
@@ -153,22 +187,36 @@ pub fn serve(io: Io, alloc: Allocator, path: Str, public_hex: Str) !void {
 
 fn connected(io: Io, dir: Io.Dir, public: Ed.PublicKey, connection: Io.net.Stream) void {
     defer connection.close(io);
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    handle(io, arena.allocator(), dir, public, connection.socket.handle) catch {};
+    handle(io, dir, public, connection.socket.handle) catch {};
 }
 
 // Whoever can write the directory must not make the server read elsewhere or wait.
-fn stored(io: Io, alloc: Allocator, dir: Io.Dir, key: [64]u8) !Str {
+fn stored(io: Io, dir: Io.Dir, key: [64]u8) !struct { Io.File, usize } {
     const stat = try dir.statFile(io, &key, .{ .follow_symlinks = false });
-    if (stat.kind != .file or stat.size > limit) return error.InvalidEntry;
-    const file = try dir.openFile(io, &key, .{ .follow_symlinks = false, .allow_directory = false });
-    defer file.close(io);
-    var reader = file.reader(io, &.{});
-    return reader.interface.allocRemaining(alloc, .limited(limit + 1));
+    if (stat.kind != .file or stat.size <= 64 or stat.size > limit + 64) return error.InvalidEntry;
+    return .{ try dir.openFile(io, &key, .{ .follow_symlinks = false, .allow_directory = false }), @intCast(stat.size - 64) };
 }
 
-fn handle(io: Io, alloc: Allocator, dir: Io.Dir, public: Ed.PublicKey, fd: linux.fd_t) !void {
+// Whether the entry in place is a result the trusted key signed for the action.
+fn kept(io: Io, dir: Io.Dir, public: Ed.PublicKey, key: [64]u8) !bool {
+    const file, _ = stored(io, dir, key) catch |unreadable| switch (unreadable) {
+        // An entry this server may not read can never be served either.
+        error.InvalidEntry, error.FileNotFound, error.AccessDenied, error.PermissionDenied => return false,
+        // Too busy to look is no reason to drop a result that may be good.
+        else => return unreadable,
+    };
+    defer file.close(io);
+    var buf: [1 << 16]u8 = undefined;
+    var reader = file.reader(io, &buf);
+    var signature: [64]u8 = undefined;
+    reader.interface.readSliceAll(&signature) catch return false;
+    var hash = message(key);
+    _ = try digest(&reader.interface, &hash);
+    verify(public, signature, &hash) catch return false;
+    return true;
+}
+
+fn handle(io: Io, dir: Io.Dir, public: Ed.PublicKey, fd: linux.fd_t) !void {
     var conn: Conn = .{ .fd = fd, .deadline = Conn.now() + header_ms };
     var head: [65]u8 = undefined;
     try conn.read(&head);
@@ -179,23 +227,28 @@ fn handle(io: Io, alloc: Allocator, dir: Io.Dir, public: Ed.PublicKey, fd: linux
         else => return error.InvalidKey,
     };
     switch (head[0]) {
-        'G' => try conn.writeBlob(try stored(io, alloc, dir, key)),
+        'G' => {
+            const file, const size = try stored(io, dir, key);
+            defer file.close(io);
+            var buf: [1 << 16]u8 = undefined;
+            var reader = file.reader(io, &buf);
+            try conn.writeSize(size);
+            try conn.extended(size).writeFrom(&reader.interface, size + 64);
+        },
         'P' => {
-            const blob = try conn.readBlob(alloc);
-            try verify(public, key, blob);
+            const size = try conn.readSize();
+            var signature: [64]u8 = undefined;
+            try conn.read(&signature);
             var file = try dir.createFileAtomic(io, &key, .{});
             defer file.deinit(io);
-            try file.file.writeStreamingAll(io, blob);
+            try file.file.writeStreamingAll(io, &signature);
+            var hash = message(key);
+            try conn.extended(size).readTo(io, file.file, size, &hash);
+            try verify(public, signature, &hash);
             file.link(io) catch |err| {
                 if (err != error.PathAlreadyExists) return err;
                 // The first result stays, unless what is there could never be served.
-                const kept = stored(io, alloc, dir, key) catch |unreadable| switch (unreadable) {
-                    // An entry this server may not read can never be served either.
-                    error.InvalidEntry, error.FileNotFound, error.AccessDenied, error.PermissionDenied => "",
-                    // Too busy to look is no reason to drop a result that may be good.
-                    else => return unreadable,
-                };
-                if (kept.len <= 64 or std.meta.isError(verify(public, key, kept))) {
+                if (!try kept(io, dir, public, key)) {
                     // Whatever is there, and whoever else is repairing it at the same time.
                     try dir.deleteTree(io, &key);
                     file.link(io) catch |again| if (again != error.PathAlreadyExists) return again;
@@ -229,22 +282,35 @@ pub const Client = struct {
         return .{ .io = io, .alloc = alloc, .socket = socket, .public = public, .signer = signer };
     }
 
-    // The archive of a result this client's key signed for `key`.
-    pub fn get(c: Client, key: [64]u8) !Str {
+    // The archive of a result this client's key signed for `key`. It passes
+    // through the file `download` in `tmp`, which the caller removes.
+    pub fn get(c: Client, key: [64]u8, tmp: Io.Dir) !Str {
         const conn = try Conn.connect(c.socket);
         defer _ = linux.close(conn.fd);
         try conn.write("G" ++ key);
-        const blob = try conn.readBlob(c.alloc);
-        try verify(c.public, key, blob);
-        return blob[64..];
+        const size = try conn.readSize();
+        var signature: [64]u8 = undefined;
+        try conn.read(&signature);
+        const file = try tmp.createFile(c.io, "download", .{ .read = true });
+        defer file.close(c.io);
+        var hash = message(key);
+        try conn.extended(size).readTo(c.io, file, size, &hash);
+        try verify(c.public, signature, &hash);
+        return std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     }
 
-    pub fn put(c: Client, key: [64]u8, dir: Io.Dir) !void {
+    // Publishes the result in `dir`. Its archive passes through the file
+    // `upload` in `tmp`.
+    pub fn put(c: Client, key: [64]u8, dir: Io.Dir, tmp: Io.Dir) !void {
         const signer = c.signer orelse return;
-        const mem = try std.heap.page_allocator.alloc(u8, limit);
-        defer std.heap.page_allocator.free(mem);
-        var archive = Io.Writer.fixed(mem[64..]);
-        var tar: std.tar.Writer = .{ .underlying_writer = &archive };
+        const file = try tmp.createFile(c.io, "upload", .{ .read = true });
+        defer {
+            file.close(c.io);
+            tmp.deleteFile(c.io, "upload") catch {};
+        }
+        var out: [1 << 16]u8 = undefined;
+        var writer = file.writer(c.io, &out);
+        var tar: std.tar.Writer = .{ .underlying_writer = &writer.interface };
         var walker = try dir.walk(c.alloc);
         defer walker.deinit();
         var buf: [8192]u8 = undefined;
@@ -255,26 +321,34 @@ pub const Client = struct {
             switch (entry.kind) {
                 .directory => try tar.writeDir(entry.path, .{ .mode = 0o755 }),
                 .file => {
-                    const file = try dir.openFile(c.io, entry.path, .{ .follow_symlinks = false });
-                    defer file.close(c.io);
-                    const st = try file.stat(c.io);
-                    var reader = file.reader(c.io, &buf);
+                    const member = try dir.openFile(c.io, entry.path, .{ .follow_symlinks = false });
+                    defer member.close(c.io);
+                    const st = try member.stat(c.io);
+                    var reader = member.reader(c.io, &buf);
                     try tar.writeFileStream(entry.path, st.size, &reader.interface, .{ .mode = st.permissions.toMode() });
                 },
                 else => return error.InvalidTreeEntry,
             }
         }
         try tar.finishPedantically();
-        const payload = archive.buffered();
-        const signature = try signer.sign(&message(key, payload), null);
-        @memcpy(mem[0..64], &signature.toBytes());
+        try writer.interface.flush();
+        var in: [1 << 16]u8 = undefined;
+        var archive = file.reader(c.io, &in);
+        var hash = message(key);
+        const size = try digest(&archive.interface, &hash);
+        // A result the cache would refuse is not sent.
+        if (size > limit) return error.TooLarge;
+        const signature = try signer.sign(&hash.finalResult(), null);
+        try archive.seekTo(0);
         const conn = try Conn.connect(c.socket);
         defer _ = linux.close(conn.fd);
         try conn.write("P" ++ key);
-        try conn.writeBlob(mem[0 .. 64 + payload.len]);
+        try conn.writeSize(size);
+        try conn.write(&signature.toBytes());
+        try conn.extended(size).writeFrom(&archive.interface, size);
         // The server verifies and stores the result before it answers.
         var reply: [1]u8 = undefined;
-        try conn.extended(payload.len).read(&reply);
+        try conn.extended(size).read(&reply);
         if (reply[0] != 1) return error.UploadFailed;
     }
 };
