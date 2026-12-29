@@ -625,6 +625,11 @@ fn resolve(io: Io, alloc: Allocator, repo: Str, selector: Str, op: Str) !void {
 }
 
 pub fn main(init: std.process.Init) !void {
+    // A driver that is killed takes its steps with it: this process, and through
+    // it the sandbox, which dies with its parent in turn.
+    const driver = std.os.linux.getppid();
+    _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_PDEATHSIG), @intFromEnum(std.os.linux.SIG.KILL), 0, 0, 0);
+    if (std.os.linux.getppid() != driver) return error.DriverGone;
     _ = std.os.linux.syscall1(.umask, 0o022);
     // Every sandbox gets the same limits on open files, whatever the caller's shell had.
     var files: std.os.linux.rlimit = undefined;

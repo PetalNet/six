@@ -7,6 +7,7 @@ import select
 import shutil
 import subprocess
 import tempfile
+import time
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as tmp:
@@ -23,6 +24,7 @@ int main(int argc, char **argv) {
         struct rlimit files;
         return getrlimit(RLIMIT_NOFILE, &files) || printf("%lu %lu\n", (unsigned long)files.rlim_cur, (unsigned long)files.rlim_max) < 0;
     }
+    if (!strncmp(argv[1], "sleep", 5)) return sleep(60);
     if (!strcmp(argv[1], "fail")) return puts("said before failing") < 0 || fflush(stdout) || 5;
     FILE *in = fopen(argv[1], "r");
     if (!in || !fgets(text, sizeof text, in)) return 2;
@@ -115,6 +117,32 @@ BODY
     # A step that fails is named, and what it wrote to a captured output is shown.
     failing = ['Build.action!("complain", ["/opt/tool/probe", "fail"], [probe], { root: Work, env: [], result: Stdout, output: "log" })']
     assert build(failing, 'said before failing\nerror: ActionFailed\nsix: step complain failed\nsix: WorkerFailed') == 1
+
+    # A driver that is killed leaves no step running.
+    marker = f'sleep-{os.getpid()}'
+
+    def sleeping():
+        found = []
+        for entry in Path('/proc').iterdir():
+            try:
+                if entry.name.isdigit() and marker.encode() in (entry / 'cmdline').read_bytes().split(b'\0'):
+                    found.append(entry.name)
+            except OSError:
+                pass
+        return found
+
+    (project / 'plan.roc').write_text(header.replace('BODY', f'    Build.action!("wait", ["/opt/tool/probe", "{marker}"], [probe], {{ root: Work, env: [], result: Stdout, output: "log" }})'))
+    driver = subprocess.Popen([root / '.six/six', 'build'], cwd=project, env={**os.environ, 'HOME': tmp}, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 60
+    while not sleeping():
+        assert driver.poll() is None and time.monotonic() < deadline
+        time.sleep(0.05)
+    driver.kill()
+    driver.wait()
+    deadline = time.monotonic() + 5
+    while sleeping():
+        assert time.monotonic() < deadline, 'the step outlived its driver'
+        time.sleep(0.05)
 
     # Every step gets the same limits on open files, whatever the shell allows.
     build(['Build.action!("limits", ["/opt/tool/probe", "limits"], [probe], { root: Work, env: [], result: Stdout, output: "limits" })'], '0 choices, 3 steps')
