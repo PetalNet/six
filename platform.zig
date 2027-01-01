@@ -402,7 +402,6 @@ pub const Store = struct {
     }
 
     fn restore(s: Store, cache: Cache, key: [64]u8, tmp: Dir, output: Str, tree: bool) !bool {
-        defer tmp.deleteFile(s.io, "download") catch {};
         const bytes = try cache.get(key, tmp);
         defer std.posix.munmap(@alignCast(bytes));
         const dest = try tmp.createDirPathOpen(s.io, "result", .{ .open_options = .{ .iterate = true } });

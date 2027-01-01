@@ -33,7 +33,12 @@ int main(int argc, char **argv) {
     }
     if (!edit || fputs("edited", edit) < 0 || mkdir("/usr/bin", 0755)) return 4;
     FILE *out = fopen("/usr/bin/result", "w");
-    return !out || fputs("result", out) < 0;
+    if (!out || fputs("result", out) < 0) return 5;
+    /* Longer than the pieces a cache passes a result in. */
+    FILE *large = fopen("/usr/bin/large", "w");
+    if (!large) return 6;
+    for (int i = 0; i < 200000; i++) fputc(i * 31 % 251, large);
+    return fclose(large) != 0;
 }
 ''')
     (project / 'start').write_bytes(b'A\0\xff')
@@ -70,6 +75,8 @@ run! = |_| {
         store, = home.glob('.cache/six-0.2/*/store')
         tree, = store.glob('*/usr')
         assert (tree / 'bin/result').read_text() == 'result'
+        large = bytes(i * 31 % 251 for i in range(200000))
+        assert (tree / 'bin/large').read_bytes() == large
         assert (tree / 'bin').stat().st_mtime_ns == 0
         message, = store.glob('*/message')
         assert message.read_bytes() == b'read only\n'
@@ -94,6 +101,7 @@ run! = |_| {
         assert (project / 'trace').read_text().count('execve("/bin/check"') == tools, result.stderr
         store, = home.glob('.cache/six-0.2/*/store')
         assert (store / keys[0][0] / 'usr/bin/result').read_bytes() == b'result'
+        assert (store / keys[0][0] / 'usr/bin/large').read_bytes() == large
         assert (store / keys[0][1] / 'message').read_bytes() == b'read only\n'
         return result.stderr
 
@@ -104,11 +112,13 @@ run! = |_| {
             client.sendall(b'P' + key.encode() + len(blob).to_bytes(4, 'little') + blob)
             return client.recv(1)
 
-    def signed(key, name):
+    def signed(key, name, data=b''):
         """A result that the trusted key signed for `key`, holding one file called `name`."""
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w', format=tarfile.USTAR_FORMAT) as tar:
-            tar.addfile(tarfile.TarInfo(name))
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
         pem = project / 'test-key.pem'
         der = bytes.fromhex('302e020100300506032b657004220420') + seed
         pem.write_text('-----BEGIN PRIVATE KEY-----\n' + base64.b64encode(der).decode() + '\n-----END PRIVATE KEY-----\n')
@@ -136,6 +146,20 @@ run! = |_| {
         assert upload(unused, published) == b'' and upload(unused, b'x' * 100) == b''
         assert upload(keys[0][0], signed(keys[0][0], 'other')) == b'\x01'
         assert tree.read_bytes() == published and not (cache / unused).exists()
+
+        # A result of several pieces is stored and sent whole, and repaired once it no longer verifies.
+        long = '1' * 64
+        blob = signed(long, 'long', os.urandom(2 * 65536 + 1))
+        assert upload(long, blob) == b'\x01' and (cache / long).read_bytes() == blob
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(10)
+            client.connect(str(cache / 'socket'))
+            client.sendall(b'G' + long.encode())
+            sent = b''.join(iter(lambda: client.recv(1 << 16), b''))
+            assert sent == len(blob).to_bytes(4, 'little') + blob
+        (cache / long).write_bytes(blob[:-1] + bytes([blob[-1] ^ 1]))
+        assert upload(long, blob) == b'\x01' and (cache / long).read_bytes() == blob
+        (cache / long).unlink()
 
         # Connections that say nothing do not hold up one that asks.
         idle = [socket.socket(socket.AF_UNIX) for _ in range(3)]
@@ -240,3 +264,26 @@ run! = |_| {
         start = time.monotonic()
         assert 'did not answer in time' in fresh('stalled', 2, silent)
         assert 5 < time.monotonic() - start < 12
+
+    # Nor does one that announces a result and sends none of it, however long the result it announces.
+    announcing = project / 'announcing'
+    announcing.mkdir()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(announcing / 'socket'))
+        listener.listen()
+        held = []
+
+        def announce():
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                held.append(client)
+                client.recv(65, socket.MSG_WAITALL)
+                client.sendall((1 << 30).to_bytes(4, 'little') + bytes(64))
+
+        threading.Thread(target=announce, daemon=True).start()
+        start = time.monotonic()
+        assert 'did not answer in time' in fresh('announced', 2, announcing)
+        assert 5 < time.monotonic() - start < 12 and len(held) == 1

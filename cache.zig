@@ -5,20 +5,30 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const Ed = std.crypto.sign.Ed25519;
 const Sha = std.crypto.hash.sha2.Sha256;
-// The largest archive of a result: what a store unpacks. Results pass through
-// files a piece at a time, so their size costs disk and not memory.
+// An archive of a result must be smaller than this: what a store unpacks.
+// Results pass through files a piece at a time, so their size costs disk and
+// not memory.
 const limit = 2 << 30;
 // Archives with more entries are refused when a result is unpacked.
 const max_entries = 200_000;
-// A cache that takes longer than this counts as a miss; the step then runs here.
-// A result adds one second for every 8 MiB it announces.
+// A peer that moves no byte for this long has stalled: `Timeout`. A result may
+// take one second more for every 8 MiB it announces; one that keeps moving and
+// still takes longer is `TooSlow`. Either way the step then runs here.
 const header_ms = 2_000;
 const exchange_ms = 5_000;
+// What uploads may hold on the server's disk, all together, before the key has
+// vouched for them.
+const unverified_limit = 2 * limit;
 
-// A socket whose every read and write gives up at one deadline.
+// A socket whose reads and writes give up at one deadline, or sooner when the
+// peer goes quiet.
 const Conn = struct {
     fd: linux.fd_t,
     deadline: i64,
+    /// How long the peer may move no byte.
+    quiet: i64 = exchange_ms,
+    /// Whether the deadline allows for the size of a result.
+    sized: bool = false,
 
     fn now() i64 {
         var ts: linux.timespec = undefined;
@@ -39,16 +49,27 @@ const Conn = struct {
         return .{ .fd = fd, .deadline = now() + exchange_ms };
     }
 
+    // For a result of `size` bytes on its way.
     fn extended(c: Conn, size: usize) Conn {
-        return .{ .fd = c.fd, .deadline = now() + exchange_ms + @as(i64, @intCast(size >> 13)) };
+        return .{ .fd = c.fd, .deadline = now() + exchange_ms + @as(i64, @intCast(size >> 13)), .sized = true };
     }
 
-    fn wait(c: Conn, events: i16) !void {
+    // For the answer of a peer that first goes through `size` bytes without a word.
+    fn answer(c: Conn, size: usize) Conn {
+        const patience = exchange_ms + @as(i64, @intCast(size >> 13));
+        return .{ .fd = c.fd, .deadline = now() + patience, .quiet = patience };
+    }
+
+    fn wait(c: Conn, events: i16) error{ Timeout, TooSlow, PollFailed }!void {
         const left = c.deadline - now();
-        if (left <= 0) return error.Timeout;
+        if (left <= 0) return if (c.sized) error.TooSlow else error.Timeout;
+        const quiet = @min(left, c.quiet);
         var fds = [_]linux.pollfd{.{ .fd = c.fd, .events = events }};
-        switch (linux.errno(linux.poll(&fds, 1, @intCast(left)))) {
-            .SUCCESS, .INTR => {},
+        const ready = linux.poll(&fds, 1, @intCast(quiet));
+        switch (linux.errno(ready)) {
+            // Out of time for the size is slow only if the peer was not quiet that long too.
+            .SUCCESS => if (ready == 0) return if (quiet == c.quiet or !c.sized) error.Timeout else error.TooSlow,
+            .INTR => {},
             else => return error.PollFailed,
         }
     }
@@ -87,7 +108,7 @@ const Conn = struct {
         var size: [4]u8 = undefined;
         try c.read(&size);
         const n = std.mem.readInt(u32, &size, .little);
-        if (n <= 64 or n > limit + 64) return error.BadSize;
+        if (n <= 64 or n >= limit + 64) return error.BadSize;
         return n - 64;
     }
 
@@ -97,13 +118,14 @@ const Conn = struct {
         try c.write(&size);
     }
 
-    // The next `size` bytes go to the file and into the hash.
-    fn readTo(c: Conn, io: Io, file: Io.File, size: usize, hash: *Sha) !void {
+    // The next `size` bytes go to the file and into the hash, within `budget` if there is one.
+    fn readTo(c: Conn, io: Io, file: Io.File, size: usize, hash: *Sha, budget: ?*Budget) !void {
         var buf: [1 << 16]u8 = undefined;
         var left = size;
         while (left != 0) {
             const piece = buf[0..@min(left, buf.len)];
             try c.read(piece);
+            if (budget) |b| try b.take(piece.len);
             hash.update(piece);
             try file.writeStreamingAll(io, piece);
             left -= piece.len;
@@ -119,6 +141,22 @@ const Conn = struct {
             try c.write(piece);
             left -= piece.len;
         }
+    }
+};
+
+var unverified: std.atomic.Value(u64) = .init(0);
+
+// One upload's share of the bytes the server holds unverified.
+const Budget = struct {
+    held: u64 = 0,
+
+    fn take(b: *Budget, n: usize) !void {
+        b.held += n;
+        if (unverified.fetchAdd(n, .monotonic) + n > unverified_limit) return error.Busy;
+    }
+
+    fn release(b: *Budget) void {
+        _ = unverified.fetchSub(b.held, .monotonic);
     }
 };
 
@@ -192,9 +230,14 @@ fn connected(io: Io, dir: Io.Dir, public: Ed.PublicKey, connection: Io.net.Strea
 
 // Whoever can write the directory must not make the server read elsewhere or wait.
 fn stored(io: Io, dir: Io.Dir, key: [64]u8) !struct { Io.File, usize } {
-    const stat = try dir.statFile(io, &key, .{ .follow_symlinks = false });
-    if (stat.kind != .file or stat.size <= 64 or stat.size > limit + 64) return error.InvalidEntry;
-    return .{ try dir.openFile(io, &key, .{ .follow_symlinks = false, .allow_directory = false }), @intCast(stat.size - 64) };
+    // Opening something that is not a file could wait for ever.
+    if ((try dir.statFile(io, &key, .{ .follow_symlinks = false })).kind != .file) return error.InvalidEntry;
+    const file = try dir.openFile(io, &key, .{ .follow_symlinks = false, .allow_directory = false });
+    errdefer file.close(io);
+    // The size is that of the file now open, whatever has taken its name since.
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size <= 64 or stat.size >= limit + 64) return error.InvalidEntry;
+    return .{ file, @intCast(stat.size - 64) };
 }
 
 // Whether the entry in place is a result the trusted key signed for the action.
@@ -209,7 +252,11 @@ fn kept(io: Io, dir: Io.Dir, public: Ed.PublicKey, key: [64]u8) !bool {
     var buf: [1 << 16]u8 = undefined;
     var reader = file.reader(io, &buf);
     var signature: [64]u8 = undefined;
-    reader.interface.readSliceAll(&signature) catch return false;
+    reader.interface.readSliceAll(&signature) catch |err| switch (err) {
+        error.EndOfStream => return false,
+        // A disk that fails now says nothing about the entry.
+        else => return err,
+    };
     var hash = message(key);
     _ = try digest(&reader.interface, &hash);
     verify(public, signature, &hash) catch return false;
@@ -243,7 +290,9 @@ fn handle(io: Io, dir: Io.Dir, public: Ed.PublicKey, fd: linux.fd_t) !void {
             defer file.deinit(io);
             try file.file.writeStreamingAll(io, &signature);
             var hash = message(key);
-            try conn.extended(size).readTo(io, file.file, size, &hash);
+            var budget: Budget = .{};
+            defer budget.release();
+            try conn.extended(size).readTo(io, file.file, size, &hash, &budget);
             try verify(public, signature, &hash);
             file.link(io) catch |err| {
                 if (err != error.PathAlreadyExists) return err;
@@ -283,7 +332,8 @@ pub const Client = struct {
     }
 
     // The archive of a result this client's key signed for `key`. It passes
-    // through the file `download` in `tmp`, which the caller removes.
+    // through a file in `tmp` that has no name by then, so that nothing can
+    // change what was verified and nothing is left behind.
     pub fn get(c: Client, key: [64]u8, tmp: Io.Dir) !Str {
         const conn = try Conn.connect(c.socket);
         defer _ = linux.close(conn.fd);
@@ -293,21 +343,20 @@ pub const Client = struct {
         try conn.read(&signature);
         const file = try tmp.createFile(c.io, "download", .{ .read = true });
         defer file.close(c.io);
+        try tmp.deleteFile(c.io, "download");
         var hash = message(key);
-        try conn.extended(size).readTo(c.io, file, size, &hash);
+        try conn.extended(size).readTo(c.io, file, size, &hash, null);
         try verify(c.public, signature, &hash);
         return std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     }
 
-    // Publishes the result in `dir`. Its archive passes through the file
-    // `upload` in `tmp`.
+    // Publishes the result in `dir`. Its archive passes through a file in
+    // `tmp` that has no name by then.
     pub fn put(c: Client, key: [64]u8, dir: Io.Dir, tmp: Io.Dir) !void {
         const signer = c.signer orelse return;
         const file = try tmp.createFile(c.io, "upload", .{ .read = true });
-        defer {
-            file.close(c.io);
-            tmp.deleteFile(c.io, "upload") catch {};
-        }
+        defer file.close(c.io);
+        try tmp.deleteFile(c.io, "upload");
         var out: [1 << 16]u8 = undefined;
         var writer = file.writer(c.io, &out);
         var tar: std.tar.Writer = .{ .underlying_writer = &writer.interface };
@@ -315,15 +364,21 @@ pub const Client = struct {
         defer walker.deinit();
         var buf: [8192]u8 = undefined;
         var entries: usize = 0;
+        // A result the cache would refuse is not sent, nor archived any further
+        // than it takes to know. Every entry has a header, and an archive an end.
+        var total: u64 = 1024;
         while (try walker.next(c.io)) |entry| {
             entries += 1;
             if (entries > max_entries) return error.TooManyEntries;
+            total += 512;
             switch (entry.kind) {
                 .directory => try tar.writeDir(entry.path, .{ .mode = 0o755 }),
                 .file => {
                     const member = try dir.openFile(c.io, entry.path, .{ .follow_symlinks = false });
                     defer member.close(c.io);
                     const st = try member.stat(c.io);
+                    total += std.mem.alignForward(u64, st.size, 512);
+                    if (total >= limit) return error.TooLarge;
                     var reader = member.reader(c.io, &buf);
                     try tar.writeFileStream(entry.path, st.size, &reader.interface, .{ .mode = st.permissions.toMode() });
                 },
@@ -336,8 +391,8 @@ pub const Client = struct {
         var archive = file.reader(c.io, &in);
         var hash = message(key);
         const size = try digest(&archive.interface, &hash);
-        // A result the cache would refuse is not sent.
-        if (size > limit) return error.TooLarge;
+        // Long names take room that the count above leaves out.
+        if (size >= limit) return error.TooLarge;
         const signature = try signer.sign(&hash.finalResult(), null);
         try archive.seekTo(0);
         const conn = try Conn.connect(c.socket);
@@ -348,7 +403,7 @@ pub const Client = struct {
         try conn.extended(size).writeFrom(&archive.interface, size);
         // The server verifies and stores the result before it answers.
         var reply: [1]u8 = undefined;
-        try conn.extended(size).read(&reply);
+        try conn.answer(size).read(&reply);
         if (reply[0] != 1) return error.UploadFailed;
     }
 };
