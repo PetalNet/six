@@ -1,0 +1,62 @@
+#!/bin/sh
+# run-script DIRECTORY OUT BINS [dep NAME FILE]... -- PROGRAM
+# Runs a build script in its package's directory and keeps what it prints in
+# OUT/output. BINS names the package's programs, separated by commas. Each `dep`
+# is the output of a dependency that links NAME; what it told its dependents
+# becomes DEP_NAME_KEY, as Cargo does.
+set -f
+dir=$1 out=$2 bins=$3
+shift 3
+while [ "$1" != -- ]; do
+    name=$2 file=$3
+    shift 3
+    while IFS= read -r line || [ -n "$line" ]; do
+        # Cargo reads each line without the blanks around it, and the last one
+        # whether or not a line break ends it.
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        case $line in
+            cargo::metadata=*) line=${line#cargo::metadata=} ;;
+            cargo::*) continue ;;
+            # The older spelling: any key but the ones Cargo acts on itself.
+            cargo:rustc-flags=*|cargo:rustc-link-lib=*|cargo:rustc-link-search=*|cargo:rustc-link-arg-cdylib=*) continue ;;
+            cargo:rustc-cdylib-link-arg=*|cargo:rustc-link-arg-bins=*|cargo:rustc-link-arg-bin=*|cargo:rustc-link-arg-tests=*) continue ;;
+            cargo:rustc-link-arg-benches=*|cargo:rustc-link-arg-examples=*|cargo:rustc-link-arg=*|cargo:rustc-cfg=*) continue ;;
+            cargo:rustc-check-cfg=*|cargo:rustc-env=*|cargo:warning=*|cargo:rerun-if-changed=*|cargo:rerun-if-env-changed=*) continue ;;
+            cargo:*=*) line=${line#cargo:} ;;
+            *) continue ;;
+        esac
+        key=$(printf %s "${line%%=*}" | tr 'a-z-' 'A-Z_')
+        export "DEP_${name}_${key}=${line#*=}"
+    done < "$file"
+done
+shift
+mkdir -p "$out/out"
+cd "$dir" && "$@" > "$out/output" || exit
+# A script can fail its package without failing itself, and Cargo refuses a
+# line that it cannot act on.
+failed=
+refuse() { echo "run-script: $1: $line" >&2; failed=1; }
+while IFS= read -r line || [ -n "$line" ]; do
+    # Cargo reads each line without the blanks around it, and the last one
+    # whether or not a line break ends it.
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case $line in
+        cargo::error=*) echo "$line" >&2; failed=1 ;;
+        cargo::rustc-link-arg-bins=*|cargo:rustc-link-arg-bins=*)
+            [ -n "$bins" ] || refuse 'the package has no program for' ;;
+        cargo::rustc-link-arg-bin=*=*|cargo:rustc-link-arg-bin=*=*)
+            bin=${line#*=}
+            case ",$bins," in *",${bin%%=*},"*) ;; *) refuse 'the package has no such program for' ;; esac ;;
+        cargo::rustc-link-arg-bin=*|cargo:rustc-link-arg-bin=*) refuse 'expected NAME=ARGUMENT in' ;;
+        cargo::metadata=*|cargo::rustc-flags=*|cargo::rustc-link-lib=*|cargo::rustc-link-search=*) ;;
+        cargo::rustc-link-arg-cdylib=*|cargo::rustc-cdylib-link-arg=*|cargo::rustc-link-arg-tests=*) ;;
+        cargo::rustc-link-arg-benches=*|cargo::rustc-link-arg-examples=*|cargo::rustc-link-arg=*) ;;
+        cargo::rustc-cfg=*|cargo::rustc-check-cfg=*|cargo::rustc-env=*|cargo::warning=*) ;;
+        cargo::rerun-if-changed=*|cargo::rerun-if-env-changed=*) ;;
+        cargo::*=*) refuse 'unknown key in' ;;
+        cargo::*) refuse 'expected cargo::KEY=VALUE in' ;;
+    esac
+done < "$out/output"
+[ -z "$failed" ]

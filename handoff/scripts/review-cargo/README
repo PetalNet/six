@@ -1,0 +1,17 @@
+Probes for the second review round: sixpkgs cargo/ from 94236b0 to 68da0f1, and Six commit 3e67fd8.
+Nothing outside this directory was changed. The Six cache (home/, 1.4 GB) was deleted at the end; seed.sh recreates it.
+
+pkg/                 the cargo package at 68da0f1 (git show) and the runtime it was compiled against; cargo-library is the compiled program
+bin/                 copies of .six/six and .six/worker (built from 4832ea4)
+mkws.sh, sync.sh, seed.sh, six.sh, checks.sh, cases.sh, cases2.sh, cmp.sh, cbox.sh, cc-lld
+                     the fix9 probe set with paths changed (ws/ is the workspace, home/ the cache)
+extra.sh, extra2.sh, extra3.sh   this round's packages: sibling include, shared file, build-script lines (trim, no line break,
+                     unknown key), bench without harness, package outside the workspace, LTO mix, rustflags in two places, native library
+new-cases.sh, batch2.sh, batch3.sh   the Six runs on them; logs/*.out hold the summaries, logs/*.log each build
+cws/, cargo-cases.sh, rc.sh      the same sources for real Cargo 1.100.1 in the sandbox; cargo-logs/ holds its output
+mksingle.sh, single-six.sh, single-cargo.sh   a package at the project's root with one member below it (single/, csingle/)
+argdiff/             collect.sh asks real Cargo for a unit graph and its `-v` commands; diff.py compares the library's flags unit by unit
+shuffle.py           renumbers a unit graph and compares the library's answers
+loom-plan/, loom-check.py        Cargo's recorded answers for Loom (copied from rs/home) and the library's steps over them
+mut/run.py           mutation check of the expects in Graph.roc and of tests/tools.sh; mut/*.out the results
+ask.sh               asks the library program for one check outside Six

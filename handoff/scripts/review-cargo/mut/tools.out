@@ -1,0 +1,7 @@
+STILL PASSES with-scripts: file patterns are expanded (no set -f)
+caught       with-scripts: -Wl, is split only at the first comma
+STILL PASSES with-scripts: rustc-link-arg-cdylib (the newer spelling) ignored
+caught       with-scripts: a dependency's rustc-link-search ignored
+caught       with-scripts: the new spelling cargo:: is ignored for everything
+caught       run-script: a failing script still succeeds when it printed nothing
+caught       run-script: DEP_ key keeps its hyphens

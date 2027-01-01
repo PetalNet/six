@@ -1,0 +1,3 @@
+publish: exit 0 after 501s; 8 choices, 1002 steps; cache holds 482 entries, 2.1G
+reuse: exit 0 after 126s; 8 choices, 1002 steps; tool runs: 0
+finished

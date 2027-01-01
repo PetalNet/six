@@ -1,0 +1,13 @@
+#!/bin/sh
+# skeleton FROM TO: copies the tree with every file empty, except the manifests
+# and lock files that decide what Cargo compiles. For the rest, Cargo only looks
+# at which files exist, so its answer survives an edit to any of them.
+set -e
+cd "$1"
+find . -type d | while IFS= read -r dir; do mkdir -p "$2/$dir"; done
+find . -type f | while IFS= read -r file; do
+    case ${file##*/} in
+        *.toml|Cargo.lock) cp "$file" "$2/$file" ;;
+        *) : > "$2/$file" ;;
+    esac
+done

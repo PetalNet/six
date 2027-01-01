@@ -1,0 +1,59 @@
+#!/bin/sh
+# record RUSTC ARG...: stands in for the compiler while Cargo goes through a
+# whole build, to learn what its unit graph leaves out. Cargo's questions about
+# the compiler go to the real one; each carries the flags that Cargo's
+# configuration adds to every crate, and /tmp/rustflags keeps those of the last
+# question, which Cargo asks once it knows all of them. For anything else this
+# notes in /tmp/lints the lint flags of a package of the project (`L`) and each
+# test that brings its own `main` (`H`), and leaves empty files where Cargo
+# expects results.
+tab=$(printf '\t')
+case " $* " in
+    *" --crate-name ___ "*)
+        state=before
+        : > /tmp/rustflags
+        for arg do
+            case $state:$arg in
+                before:--print=file-names) state=flags ;;
+                flags:--crate-type) state=after ;;
+                flags:*) echo "$arg" >> /tmp/rustflags ;;
+            esac
+        done
+        exec "$@" ;;
+    *" -vV "*) exec "$@" ;;
+esac
+shift
+flags= name= out= extra= kinds= src= harness= test=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --crate-name) name=$2; shift ;;
+        --crate-type) kinds="$kinds $2"; shift ;;
+        --out-dir) out=$2; shift ;;
+        --test) harness=1 ;;
+        --cfg) [ "$2" = test ] && test=1; shift ;;
+        --extern|-L|--emit|--error-format|--json|--edition|--target|--cap-lints) shift ;;
+        -C) case $2 in extra-filename=*) extra=${2#*=} ;; esac; shift ;;
+        --check-cfg)
+            # Every crate gets these two; the rest comes from its manifest.
+            case $2 in 'cfg(docsrs,test)'|'cfg(feature, values('*) ;; *) flags="$flags$tab$1$tab$2" ;; esac
+            shift ;;
+        --allow=*|--warn=*|--deny=*|--forbid=*) flags="$flags$tab$1" ;;
+        -*) ;;
+        *.rs) src=$1 ;;
+    esac
+    shift
+done
+case $CARGO_MANIFEST_DIR in
+    /src|/src/*)
+        echo "L$tab$CARGO_MANIFEST_DIR$flags" >> /tmp/lints
+        if [ -n "$test" ] && [ -z "$harness" ]; then
+            case $src in /*) ;; *) src=$PWD/$src ;; esac
+            echo "H$tab$src" >> /tmp/lints
+        fi ;;
+esac
+for kind in ${kinds:-bin}; do
+    case $kind in
+        bin) echo '#!/bin/sh' > "$out/$name$extra"; chmod +x "$out/$name$extra" ;;
+        *) : > "$out/lib$name$extra.rlib"; : > "$out/lib$name$extra.rmeta" ;;
+    esac
+done

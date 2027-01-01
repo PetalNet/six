@@ -1,0 +1,3 @@
+#!/bin/sh
+# The compiler as a build script calls it, with Rust's own library.
+exec /rust/bin/rustc --sysroot /std "$@"

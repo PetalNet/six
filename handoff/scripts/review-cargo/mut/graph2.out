@@ -1,0 +1,16 @@
+STILL PASSES lto: when_needed always both | All (15) tests passed in 169.3 ms.
+STILL PASSES profile: rpath and strip dropped | All (15) tests passed in 153.8 ms.
+STILL PASSES profile: split-debuginfo and debuginfo dropped | All (15) tests passed in 143.8 ms.
+STILL PASSES roles: every target gets the -l flags | All (15) tests passed in 148.7 ms.
+STILL PASSES CARGO_BIN_NAME never set | All (15) tests passed in 142.7 ms.
+STILL PASSES CARGO_TARGET_TMPDIR never set | All (15) tests passed in 150.8 ms.
+caught       a test without a harness is compiled with --test all the same |     0 compiler errors
+STILL PASSES the configuration's flags do not reach build scripts (CARGO_ENCODED_RUSTFLAGS) | All (15) tests passed in 145.7 ms.
+STILL PASSES the configuration's variables do not reach build scripts | All (15) tests passed in 135.8 ms.
+STILL PASSES a cdylib is not linked (no linker flags) | All (15) tests passed in 139.9 ms.
+STILL PASSES a macro's test program does not get Rust's shared library | All (15) tests passed in 137.2 ms.
+STILL PASSES clippy checks only crates in test mode | All (15) tests passed in 139.2 ms.
+caught       a registry crate is compiled without --cap-lints |     0 compiler errors
+STILL PASSES the cfg query keeps debug_assertions for every profile | All (15) tests passed in 155.7 ms.
+STILL PASSES several F lines: the first one wins instead of the last | All (15) tests passed in 147.3 ms.
+STILL PASSES coverage: the report holds every package (no directories passed) | All (15) tests passed in 147.1 ms.

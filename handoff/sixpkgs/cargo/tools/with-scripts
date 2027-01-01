@@ -1,0 +1,73 @@
+#!/bin/sh
+# with-scripts [dir DIRECTORY] [own ROLES FILE | link FILE | env FILE]... -- COMMAND
+# Applies what build scripts printed to the command, which runs in DIRECTORY.
+# `own` is the script of the package being compiled: its flags and variables,
+# and the linker arguments meant for one of ROLES, the comma-separated ways
+# Cargo addresses the target: bins, bin=NAME, tests, benches, examples, cdylib,
+# and libs for a target that gets the script's `-l` flags. `link` is a script
+# of a dependency: where it put libraries. `env` is the script of the package
+# whose program runs: its variables alone.
+set -f
+extra=
+add() { extra="$extra$1
+"; }
+# The linker runs without a C compiler in front, so an argument addressed to
+# one is taken apart here.
+link() {
+    case $1 in
+        -Wl,*) old=$IFS; IFS=,; for part in ${1#-Wl,}; do add -C; add "link-arg=$part"; done; IFS=$old ;;
+        *) add -C; add "link-arg=$1" ;;
+    esac
+}
+has() { case ",$roles," in *",$1,"*) return 0 ;; esac; return 1; }
+while [ "$1" != -- ]; do
+    mode=$1 roles=
+    case $mode in
+        dir) cd "$2" || exit; shift 2; continue ;;
+        own) roles=$2; shift ;;
+    esac
+    file=$2
+    shift 2
+    while IFS= read -r line || [ -n "$line" ]; do
+        # Cargo reads each line without the blanks around it, and the last one
+        # whether or not a line break ends it.
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line%"${line##*[![:space:]]}"}
+        case $line in cargo::*) line=cargo:${line#cargo::} ;; esac
+        value=${line#*=}
+        case $mode:$line in
+            own:cargo:rustc-cfg=*) add --cfg; add "$value" ;;
+            own:cargo:rustc-check-cfg=*) add --check-cfg; add "$value" ;;
+            own:cargo:rustc-env=*|env:cargo:rustc-env=*) export "$value" ;;
+            own:cargo:rustc-link-lib=*) if has libs; then add -l; add "$value"; fi ;;
+            own:cargo:rustc-link-search=*|link:cargo:rustc-link-search=*) add -L; add "$value" ;;
+            own:cargo:rustc-flags=*|link:cargo:rustc-flags=*)
+                # Only -l and -L, each with its value attached or as the next word.
+                next=
+                for word in $value; do
+                    case $next:$word in
+                        :-l|:-L) next=$word; continue ;;
+                        :-l*) word=${word#-l}; next=-l ;;
+                        :-L*) word=${word#-L}; next=-L ;;
+                    esac
+                    [ -n "$next" ] || continue
+                    if [ "$next" = -L ] || { [ "$mode" = own ] && has libs; }; then add "$next"; add "$word"; fi
+                    next=
+                done ;;
+            own:cargo:rustc-link-arg=*) link "$value" ;;
+            own:cargo:rustc-link-arg-bins=*) if has bins; then link "$value"; fi ;;
+            own:cargo:rustc-link-arg-bin=*) if has "bin=${value%%=*}"; then link "${value#*=}"; fi ;;
+            own:cargo:rustc-link-arg-tests=*) if has tests; then link "$value"; fi ;;
+            own:cargo:rustc-link-arg-benches=*) if has benches; then link "$value"; fi ;;
+            own:cargo:rustc-link-arg-examples=*) if has examples; then link "$value"; fi ;;
+            own:cargo:rustc-link-arg-cdylib=*|own:cargo:rustc-cdylib-link-arg=*) if has cdylib; then link "$value"; fi ;;
+        esac
+    done < "$file"
+done
+shift
+while IFS= read -r line; do
+    [ -n "$line" ] && set -- "$@" "$line"
+done <<END
+$extra
+END
+exec "$@"

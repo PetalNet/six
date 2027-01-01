@@ -1,0 +1,8 @@
+#!/bin/sh
+# The C compiler for build scripts. cc-rs names the target its own way; Zig is
+# told the target and its glibc here, and adds no checks the Rust linker lacks.
+for arg do
+    shift
+    case $arg in --target=*) ;; *) set -- "$@" "$arg" ;; esac
+done
+exec /zig/zig cc -target @ARCH@-linux-gnu.@GLIBC@ -fno-sanitize=undefined "$@"

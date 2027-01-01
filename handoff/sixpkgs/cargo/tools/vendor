@@ -1,0 +1,17 @@
+#!/bin/sh
+# vendor CHECKSUMS: makes /tmp/v a directory of crates that Cargo accepts. Cargo
+# wants a checksum file inside each crate, and the crates are mounted read-only,
+# so each one becomes a directory of links with that file beside them.
+set -e
+while read -r name sum; do
+    mkdir -p "/tmp/v/$name"
+    ln -s "/tmp/work/crates/$name"/* "/tmp/v/$name/"
+    echo "{\"files\":{},\"package\":\"$sum\"}" > "/tmp/v/$name/.cargo-checksum.json"
+done < "$1"
+mkdir -p /tmp/cargo
+cat > /tmp/cargo/config.toml <<END
+[source.crates-io]
+replace-with = "vendored"
+[source.vendored]
+directory = "/tmp/v"
+END

@@ -1,0 +1,30 @@
+#!/bin/sh
+# lcov OUT PACKAGE DIRECTORIES PROGRAM...: merges the profiles under /profiles
+# that the programs wrote and reports the lines they ran, with paths from the
+# project's root. Like `cargo llvm-cov`, the report leaves out code that is not
+# the project's (Rust's own, downloaded crates, what build scripts wrote), its
+# tests, examples and benchmarks, and the other packages of the project:
+# DIRECTORIES holds the directory of each, one to a line, and PACKAGE is the
+# one reported. The project's root is written `.`.
+set -e
+out=$1 keep=$2 dirs=$3 first=$4
+shift 4
+for program do
+    shift
+    set -- "$@" -object "$program"
+done
+/llvm/bin/llvm-profdata merge -sparse -o /tmp/profile /profiles/*/*.profraw
+/llvm/bin/llvm-cov export --format=lcov --instr-profile=/tmp/profile --ignore-filename-regex='^/(rustc|rust|std|crates|out)/|/(tests|examples|benches)/|/([0-9A-Za-z_-]+[_-])?tests\.rs$' "$first" "$@" | sed 's|^SF:/src/|SF:|' | awk -v keep="$keep" -v dirs="$dirs" '
+BEGIN { n = split(dirs, dir, "\n") }
+/^SF:/ {
+    # A file belongs to the innermost package whose directory holds it.
+    path = substr($0, 4); owner = ""; depth = -1
+    for (i = 1; i <= n; i++) {
+        if (dir[i] == "." ? depth < 0 : index(path, dir[i] "/") == 1 && length(dir[i]) > depth) {
+            owner = dir[i]; depth = dir[i] == "." ? 0 : length(dir[i])
+        }
+    }
+    drop = depth >= 0 && owner != keep
+}
+!drop
+/^end_of_record/ { drop = 0 }' > "$out"

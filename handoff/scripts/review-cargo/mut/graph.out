@@ -1,0 +1,26 @@
+STILL PASSES identity ignores the unit line (features, profile, source, edition) | All (15) tests passed in 439.4 ms.
+STILL PASSES identity ignores the link-time optimization mode | All (15) tests passed in 295.7 ms.
+STILL PASSES identity ignores whether a dependency is noprelude and its extern name | All (15) tests passed in 217.0 ms.
+STILL PASSES lto: a test is not treated as a program | All (15) tests passed in 273.2 ms.
+STILL PASSES lto: a root always starts as bitcode | All (15) tests passed in 140.2 ms.
+STILL PASSES lto: a dylib under a bitcode parent keeps the parent mode | All (15) tests passed in 136.7 ms.
+caught       lto: when_needed always both | suppress this warning.
+STILL PASSES lto flags: bitcode gives no flag | All (15) tests passed in 138.1 ms.
+STILL PASSES lto flags: run gives no flag | All (15) tests passed in 169.7 ms.
+STILL PASSES lto flags: off gives only embed-bitcode=no | All (15) tests passed in 146.0 ms.
+caught       profile: rpath, strip and split-debuginfo dropped | suppress this warning.
+STILL PASSES profile: panic and codegen-units dropped | All (15) tests passed in 143.3 ms.
+STILL PASSES inputs: a source directory that holds the package is not mounted | All (15) tests passed in 144.0 ms.
+STILL PASSES inputs: Cargo.lock and every root file goes to every package (near dropped for non-code) | All (15) tests passed in 139.0 ms.
+caught       roles: every target gets the -l flags | suppress this warning.
+STILL PASSES roles: no bin role | All (15) tests passed in 135.3 ms.
+STILL PASSES scripts of dependencies are never given to a link | All (15) tests passed in 137.2 ms.
+STILL PASSES test run: the build script's variables and OUT_DIR are not given | All (15) tests passed in 136.5 ms.
+STILL PASSES build script: DEP_ files of dependencies not passed | All (15) tests passed in 157.8 ms.
+STILL PASSES coverage: the report step drops every program | All (15) tests passed in 130.6 ms.
+STILL PASSES coverage: no instrumentation flags | All (15) tests passed in 162.2 ms.
+STILL PASSES clippy: packages of the project outside the workspace also get -D warnings | All (15) tests passed in 130.1 ms.
+STILL PASSES format: rustfmt runs without --check | All (15) tests passed in 133.9 ms.
+STILL PASSES proc-macro: no --extern proc_macro | All (15) tests passed in 142.1 ms.
+caught       CARGO_BIN_NAME and CARGO_TARGET_TMPDIR never set |    ^^^^^^^^^^
+STILL PASSES PROFILE is always debug | All (15) tests passed in 137.2 ms.
