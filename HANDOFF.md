@@ -10,7 +10,7 @@ The rewrite follows [docs/rewrite-plan.md](docs/rewrite-plan.md): seven steps, e
 | --- | --- | --- |
 | 1. Ship 0.1.2, freeze 0.1 | Done | Released before the rewrite began. |
 | 2. Empty main, Zig platform | Done | All 82 stage0 outputs match stock 0.1.2 (`tests/stage0.sh`). The store survives a kill at every mutating system call of an action (`tests/recovery.py`) and during archive extraction. Reviewed twice. |
-| 3. Roc driver, live and saved plans | Done | `tests/live.py`: a generated plan with 267 choices and 1,670 steps. Unchanged build 0.006 to 0.008 s. A job rename reruns 4 choices, starts no tool and no worker, 0.1 to 0.4 s. Reviewed. |
+| 3. Roc driver, live and saved plans | Done | `tests/live.py`: a generated plan with 267 choices and 1,670 steps. Unchanged build 0.006 to 0.008 s. A job rename reruns 4 choices, starts no tool and no worker, 0.1 to 0.6 s with the run traced. Reviewed. |
 | 4. Toolchains as packages | **One check open** | Six builds itself, byte for byte the same twice. A second repository compiles with the chain's TinyCC in both root modes, same hash. The comparison of all 138 Guix package hashes has never finished: every attempt was cut off by an orb pause or a usage limit. See "Step 4" below. |
 | 5. Packages and the lockfile | Done | `tests/lock.py`, `tests/update.py`. The x86-64 driver and the ARM64 driver under QEMU write identical lockfiles. Reviewed twice. |
 | 6. Cargo library and cache client | **Close-out open** | Loom gate passed on 2026-12-29 (numbers below). Fixes from the last two review rounds are committed but not yet rerun against real Cargo or Loom, and not yet reviewed. See "Step 6" below. |
